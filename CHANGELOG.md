@@ -1,6 +1,143 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-12-02)
+
+The safety-and-accounting round. A review of the README's "Safety defaults
+on" claims against the code found four that did not fully hold, and the
+usage path under-counted the one protocol that caches. All offline-tested;
+the test count goes 624 → 704.
+
+- **security: the workspace walk no longer follows Windows junctions**
+  (`lithe.bundles.workspace`). `walk()` / `list()` only tested
+  `is_symlink()`, which is False for a junction (a mount-point reparse
+  point) on every Python version, while `resolve()` follows it like a
+  symlink — and `mklink /J` needs no privilege. A junction planted in the
+  workspace made `search_files` / `glob_files` read host directories that
+  `read_file` itself refused to serve. `Workspace._tree()` now scans with
+  `os.scandir` and never descends into a link of either kind (junctions via
+  `os.path.isjunction` on 3.12+, `st_reparse_tag` before); `list()` shows a
+  junction as an opaque `symlink` entry like any other link.
+- **security: file I/O is byte-faithful** (`Workspace.read` / `write`).
+  Reads used `errors="replace"` and both sides used platform newline
+  translation: a GBK/Latin-1 file read as replacement characters and the
+  next write made that permanent (undo restored the mojibake too), and
+  every edit rewrote the whole file's line endings to `os.linesep` — an LF
+  file became CRLF on Windows, a CRLF file became LF on POSIX. `read` now
+  decodes UTF-8 strictly (a non-UTF-8 file raises `UnicodeDecodeError`) and
+  returns LF-normalized text; `write` keeps the terminator the file already
+  had (a brand-new file takes the platform default, as before). The text
+  tools turn the decode failure into an actionable refusal (「编码不支持」:
+  transcode first, or delete and recreate) instead of destroying the file.
+  Residual: undoing an `apply_patch` file deletion on Windows restores a
+  deleted LF file with the platform default, since the action carries no
+  terminator.
+- **security: sensitive paths are denied by default** (`Workspace.deny`).
+  The `ignored` list only hid names from listings — `read_file` and
+  `search_files` reached `.git/config` (remote URLs with embedded tokens),
+  `.env`, and key files directly. `safe_path` now refuses, for every tool
+  and for reads *and* writes, any path with a component matching the
+  default deny set (`.git` / `.hg` / `.svn` internals, `.ssh` / `.gnupg` /
+  `.aws` / `.netrc`, `.env` and `.env.*` except the `.example` / `.sample`
+  / `.template` / `.dist` templates, `*.pem` / `*.key` / `*.p12` / `*.pfx`
+  / `*.kdbx`, SSH private keys), at any depth; `walk()` skips them so the
+  search never even opens them. Hosts narrow or drop the set with
+  `Workspace(root, deny=...)` — `deny=frozenset()` restores the old
+  behavior.
+- **fix: the ignore filter is relative to the root**
+  (`lithe.bundles.workspace`). `rglob` yields absolute paths and the
+  filter tested every component of them, so a workspace living *under* a
+  directory named `venv/`, `.git/`, `node_modules/`… listed as empty.
+- **security: the dangerous-command classifier classifies every command
+  position** (`lithe.bundles.command`). `classify_command` folded all
+  whitespace first and matched command words only at the start of the
+  string or right after `; & | (` — so `echo hi\nrm -rf /`, `X=1 rm -rf
+  /`, `if true; then rm -rf /; fi`, `time rm -rf /`, `xargs rm -rf /` all
+  classified as safe and ran unapproved. Newlines are now separators, and
+  wrapper words (`time` / `nice` / `nohup` / `exec` / `command` / `env` /
+  `xargs` / `then` / `do` / `else` / `elif` / `if` / `while` / `until` /
+  `!` / `VAR=value`), their options and assignments are stripped so the
+  command behind them is what gets classified; inline shells (`bash -c`,
+  `powershell -Command`, `cmd /c`, `eval`) and even a PowerShell
+  `-EncodedCommand` payload are classified by their inner text. Also
+  caught: `tee` to a block device, `Format-Volume` / `Clear-Disk`,
+  `Stop-Computer` / `Restart-Computer`, `find <anchor> -delete|-exec`,
+  `git -C <path> clean -f`, `rm -rf ${HOME}`. It remains a speed bump, not
+  a sandbox — `run_command` still runs with the host user's authority.
+- **security: `run_code` says what it is** (`lithe.bundles.sandbox`). The
+  tool description promised 「沙箱内，禁网」 regardless of backend, while
+  the passthrough runner (every Windows host, any host without bwrap) runs
+  a plain subprocess with full file and network access. The description now
+  follows the backend that will actually run. Output is also read through a
+  bounded first+tail window (`_Capped`) instead of `communicate()`: an
+  infinite `print` loop could exhaust host memory inside the timeout, and
+  partial output now survives the kill.
+- **fix: Anthropic cache tokens are counted** (`norm_usage`,
+  `lithe.runtime`). The Messages API reports `input_tokens` *without* the
+  cached prefix and lists `cache_read_input_tokens` /
+  `cache_creation_input_tokens` alongside; the kernel read only
+  `input_tokens`, so — with the transport turning caching on for every
+  call — `prompt_tokens`, context fullness, the chars-per-token trim
+  calibration and cost all under-counted by nearly the whole tool-loop
+  context. Both are added back; `cached_tokens` / `cache_write_tokens`
+  carry the split, `LLMConfig.pricing` accepts `cache_write_prompt` (a
+  cache write bills at a premium; defaults to the `prompt` price),
+  `RunStats` gains `cache_write_tokens`, and the `usage` event carries it.
+- **fix: chat `reasoning_tokens` were never lifted** — only the Responses
+  detail key (`output_tokens_details`) was read, so the chat shape
+  (`completion_tokens_details.reasoning_tokens`) accounted 0.
+- **fix: a Responses stream ending in `response.incomplete` is not a clean
+  finish** (`openai_responses`). The terminal event of a token-capped
+  stream was ignored along with its usage and `incomplete_details`, so a
+  truncated tool call was diagnosed as "invalid JSON" and the call billed
+  nothing. It is now read like `response.completed` (mapping
+  `max_output_tokens` onto `finish_reason="length"`); the stream stops at
+  the terminal event instead of waiting on a held-open proxy, and a stream
+  that ends with neither a terminal event nor any content is a retryable
+  error instead of an empty result.
+- **fix: in-band chat stream errors are not empty successes**
+  (`openai_chat`). OpenRouter-style relays report a provider failure as a
+  `{"error": …}` frame followed by `[DONE]`; it has no `choices`, so the
+  chunk was skipped and the run ended as `empty_response` with the
+  gateway's message lost. The frame now raises (retried before the first
+  delta, raised after it). A 200 whose body is not SSE (a JSON error
+  document) fails loudly as well instead of parsing as zero chunks.
+- **fix: degradation flags are remembered only once the retry proves them**
+  (all three transports). `_cache_control` / `_include_reasoning` /
+  `_include_usage` flipped *before* the replay, so a 400 with another cause
+  (an `extra_body` field, a bad message) permanently switched prompt
+  caching, reasoning replay or in-stream usage off for the runtime's life
+  — contradicting the documented "a 400 that *clears after dropping*". The
+  flag now sticks only when the degraded replay succeeds. The Messages
+  thinking-drop pass also sends `thinking: disabled`: the API requires a
+  thinking block first in the assistant turn whenever thinking is on in a
+  tool loop, so dropping the blocks alone could never clear the 400.
+- **fix: Responses input no longer emits empty `output_text` parts** for a
+  tool-call-only assistant turn (not a valid content part; the Messages
+  translator already dropped them).
+- **fix: `base_url` trailing slashes no longer double up** on the chat and
+  Messages paths (`https://gw/v1//chat/completions`).
+- **fix: non-streamed chat reasoning reaches the display** — OpenRouter's
+  `message.reasoning` string is read (the stream path already did), readable
+  `reasoning_details` items are shown instead of the encrypted marker, and
+  `reasoning_details` is stripped from outbound assistant messages like the
+  other per-turn fields.
+- **fix: `_apply_prompt_cache` never mutates the host's
+  `extra_body["system"]` list** (a marker left there kept being sent after a
+  later downgrade), and a host's own `extra_body["stream_options"]` keys
+  merge under the internal request instead of being clobbered.
+- **fix: `max_tokens` → `max_completion_tokens`** (`openai_chat`). OpenAI's
+  reasoning models reject the chat-era spelling with a 400 that names the
+  other one; the transport replays in that spelling and remembers it once
+  the replay clears (hosts could not work around it before: internal keys
+  win the merge).
+- **fix: `Retry-After` is clamped** to 60 s and non-finite values are
+  unparseable (`wire._retry_after`) — one header could park a call for an
+  hour, or forever for `inf`, with only cancellation to break the sleep.
+- **fix: streamed calls close their inner generator deterministically**
+  (`contextlib.aclosing` in every `complete_stream`); the generator holding
+  the HTTP stream used to be released by the reference-count finalizer only.
+  `iter_chat_completion` and the private `_stream_attempts` are typed
+  `AsyncGenerator` accordingly.
 
 The boundary round: four README promises that held only for hosts that
 wired things themselves, a command classifier that could not see
@@ -192,145 +329,6 @@ walked around, and a model-supplied regex that could freeze the process.
 - **fix: `AgentContext.to_dict()` is JSON-safe** (`disabled_tools` as a
   sorted list, not a frozenset) and `from_dict(..., shared=…)` builds a
   context on the run's shared state.
-
-## 0.2.2 (2026-12-02)
-
-The safety-and-accounting round. A review of the README's "Safety defaults
-on" claims against the code found four that did not fully hold, and the
-usage path under-counted the one protocol that caches. All offline-tested;
-the test count goes 624 → 704.
-
-- **security: the workspace walk no longer follows Windows junctions**
-  (`lithe.bundles.workspace`). `walk()` / `list()` only tested
-  `is_symlink()`, which is False for a junction (a mount-point reparse
-  point) on every Python version, while `resolve()` follows it like a
-  symlink — and `mklink /J` needs no privilege. A junction planted in the
-  workspace made `search_files` / `glob_files` read host directories that
-  `read_file` itself refused to serve. `Workspace._tree()` now scans with
-  `os.scandir` and never descends into a link of either kind (junctions via
-  `os.path.isjunction` on 3.12+, `st_reparse_tag` before); `list()` shows a
-  junction as an opaque `symlink` entry like any other link.
-- **security: file I/O is byte-faithful** (`Workspace.read` / `write`).
-  Reads used `errors="replace"` and both sides used platform newline
-  translation: a GBK/Latin-1 file read as replacement characters and the
-  next write made that permanent (undo restored the mojibake too), and
-  every edit rewrote the whole file's line endings to `os.linesep` — an LF
-  file became CRLF on Windows, a CRLF file became LF on POSIX. `read` now
-  decodes UTF-8 strictly (a non-UTF-8 file raises `UnicodeDecodeError`) and
-  returns LF-normalized text; `write` keeps the terminator the file already
-  had (a brand-new file takes the platform default, as before). The text
-  tools turn the decode failure into an actionable refusal (「编码不支持」:
-  transcode first, or delete and recreate) instead of destroying the file.
-  Residual: undoing an `apply_patch` file deletion on Windows restores a
-  deleted LF file with the platform default, since the action carries no
-  terminator.
-- **security: sensitive paths are denied by default** (`Workspace.deny`).
-  The `ignored` list only hid names from listings — `read_file` and
-  `search_files` reached `.git/config` (remote URLs with embedded tokens),
-  `.env`, and key files directly. `safe_path` now refuses, for every tool
-  and for reads *and* writes, any path with a component matching the
-  default deny set (`.git` / `.hg` / `.svn` internals, `.ssh` / `.gnupg` /
-  `.aws` / `.netrc`, `.env` and `.env.*` except the `.example` / `.sample`
-  / `.template` / `.dist` templates, `*.pem` / `*.key` / `*.p12` / `*.pfx`
-  / `*.kdbx`, SSH private keys), at any depth; `walk()` skips them so the
-  search never even opens them. Hosts narrow or drop the set with
-  `Workspace(root, deny=...)` — `deny=frozenset()` restores the old
-  behavior.
-- **fix: the ignore filter is relative to the root**
-  (`lithe.bundles.workspace`). `rglob` yields absolute paths and the
-  filter tested every component of them, so a workspace living *under* a
-  directory named `venv/`, `.git/`, `node_modules/`… listed as empty.
-- **security: the dangerous-command classifier classifies every command
-  position** (`lithe.bundles.command`). `classify_command` folded all
-  whitespace first and matched command words only at the start of the
-  string or right after `; & | (` — so `echo hi\nrm -rf /`, `X=1 rm -rf
-  /`, `if true; then rm -rf /; fi`, `time rm -rf /`, `xargs rm -rf /` all
-  classified as safe and ran unapproved. Newlines are now separators, and
-  wrapper words (`time` / `nice` / `nohup` / `exec` / `command` / `env` /
-  `xargs` / `then` / `do` / `else` / `elif` / `if` / `while` / `until` /
-  `!` / `VAR=value`), their options and assignments are stripped so the
-  command behind them is what gets classified; inline shells (`bash -c`,
-  `powershell -Command`, `cmd /c`, `eval`) and even a PowerShell
-  `-EncodedCommand` payload are classified by their inner text. Also
-  caught: `tee` to a block device, `Format-Volume` / `Clear-Disk`,
-  `Stop-Computer` / `Restart-Computer`, `find <anchor> -delete|-exec`,
-  `git -C <path> clean -f`, `rm -rf ${HOME}`. It remains a speed bump, not
-  a sandbox — `run_command` still runs with the host user's authority.
-- **security: `run_code` says what it is** (`lithe.bundles.sandbox`). The
-  tool description promised 「沙箱内，禁网」 regardless of backend, while
-  the passthrough runner (every Windows host, any host without bwrap) runs
-  a plain subprocess with full file and network access. The description now
-  follows the backend that will actually run. Output is also read through a
-  bounded first+tail window (`_Capped`) instead of `communicate()`: an
-  infinite `print` loop could exhaust host memory inside the timeout, and
-  partial output now survives the kill.
-- **fix: Anthropic cache tokens are counted** (`norm_usage`,
-  `lithe.runtime`). The Messages API reports `input_tokens` *without* the
-  cached prefix and lists `cache_read_input_tokens` /
-  `cache_creation_input_tokens` alongside; the kernel read only
-  `input_tokens`, so — with the transport turning caching on for every
-  call — `prompt_tokens`, context fullness, the chars-per-token trim
-  calibration and cost all under-counted by nearly the whole tool-loop
-  context. Both are added back; `cached_tokens` / `cache_write_tokens`
-  carry the split, `LLMConfig.pricing` accepts `cache_write_prompt` (a
-  cache write bills at a premium; defaults to the `prompt` price),
-  `RunStats` gains `cache_write_tokens`, and the `usage` event carries it.
-- **fix: chat `reasoning_tokens` were never lifted** — only the Responses
-  detail key (`output_tokens_details`) was read, so the chat shape
-  (`completion_tokens_details.reasoning_tokens`) accounted 0.
-- **fix: a Responses stream ending in `response.incomplete` is not a clean
-  finish** (`openai_responses`). The terminal event of a token-capped
-  stream was ignored along with its usage and `incomplete_details`, so a
-  truncated tool call was diagnosed as "invalid JSON" and the call billed
-  nothing. It is now read like `response.completed` (mapping
-  `max_output_tokens` onto `finish_reason="length"`); the stream stops at
-  the terminal event instead of waiting on a held-open proxy, and a stream
-  that ends with neither a terminal event nor any content is a retryable
-  error instead of an empty result.
-- **fix: in-band chat stream errors are not empty successes**
-  (`openai_chat`). OpenRouter-style relays report a provider failure as a
-  `{"error": …}` frame followed by `[DONE]`; it has no `choices`, so the
-  chunk was skipped and the run ended as `empty_response` with the
-  gateway's message lost. The frame now raises (retried before the first
-  delta, raised after it). A 200 whose body is not SSE (a JSON error
-  document) fails loudly as well instead of parsing as zero chunks.
-- **fix: degradation flags are remembered only once the retry proves them**
-  (all three transports). `_cache_control` / `_include_reasoning` /
-  `_include_usage` flipped *before* the replay, so a 400 with another cause
-  (an `extra_body` field, a bad message) permanently switched prompt
-  caching, reasoning replay or in-stream usage off for the runtime's life
-  — contradicting the documented "a 400 that *clears after dropping*". The
-  flag now sticks only when the degraded replay succeeds. The Messages
-  thinking-drop pass also sends `thinking: disabled`: the API requires a
-  thinking block first in the assistant turn whenever thinking is on in a
-  tool loop, so dropping the blocks alone could never clear the 400.
-- **fix: Responses input no longer emits empty `output_text` parts** for a
-  tool-call-only assistant turn (not a valid content part; the Messages
-  translator already dropped them).
-- **fix: `base_url` trailing slashes no longer double up** on the chat and
-  Messages paths (`https://gw/v1//chat/completions`).
-- **fix: non-streamed chat reasoning reaches the display** — OpenRouter's
-  `message.reasoning` string is read (the stream path already did), readable
-  `reasoning_details` items are shown instead of the encrypted marker, and
-  `reasoning_details` is stripped from outbound assistant messages like the
-  other per-turn fields.
-- **fix: `_apply_prompt_cache` never mutates the host's
-  `extra_body["system"]` list** (a marker left there kept being sent after a
-  later downgrade), and a host's own `extra_body["stream_options"]` keys
-  merge under the internal request instead of being clobbered.
-- **fix: `max_tokens` → `max_completion_tokens`** (`openai_chat`). OpenAI's
-  reasoning models reject the chat-era spelling with a 400 that names the
-  other one; the transport replays in that spelling and remembers it once
-  the replay clears (hosts could not work around it before: internal keys
-  win the merge).
-- **fix: `Retry-After` is clamped** to 60 s and non-finite values are
-  unparseable (`wire._retry_after`) — one header could park a call for an
-  hour, or forever for `inf`, with only cancellation to break the sleep.
-- **fix: streamed calls close their inner generator deterministically**
-  (`contextlib.aclosing` in every `complete_stream`); the generator holding
-  the HTTP stream used to be released by the reference-count finalizer only.
-  `iter_chat_completion` and the private `_stream_attempts` are typed
-  `AsyncGenerator` accordingly.
 
 ## 0.2.1 (2026-10-12)
 
