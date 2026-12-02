@@ -208,12 +208,12 @@ async def test_queued_task_does_not_burn_its_timeout(tmp_path):
 
     class _Slow:
         async def complete(self, client, **kw):
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(1.0)
             return {"content": "slow done", "tool_calls": [], "usage": {}}
 
     class _Later:
         async def complete(self, client, **kw):
-            await asyncio.sleep(0.25)
+            await asyncio.sleep(0.8)
             return {"content": "later done", "tool_calls": [], "usage": {}}
 
     store = JsonlRunStore(tmp_path)
@@ -228,10 +228,13 @@ async def test_queued_task_does_not_burn_its_timeout(tmp_path):
     ctx = AgentContext(run_id="r", user_id="u")
     store.create_run("r", "u", "t")
 
-    _, handler = make_parallel_delegate_tool(engine, timeout=0.4)
+    # Each task fits its own timeout with 0.6-0.8 s to spare on a slow
+    # runner, while a clock that started at enqueue time would still cut
+    # the queued task off 0.2 s before it finished (1.0 + 0.8 > 1.6).
+    _, handler = make_parallel_delegate_tool(engine, timeout=1.6)
     res = await asyncio.wait_for(handler(ctx, {"tasks": [
         {"agent": "slow", "task": "first"},
-        {"agent": "later", "task": "queued behind it"}]}), 5.0)
+        {"agent": "later", "task": "queued behind it"}]}), 10.0)
     assert res.ok is True and "2 成功" in res.summary, res.content
     assert "later done" in res.content
 

@@ -189,13 +189,16 @@ async def test_delegation_budget_counts_the_orchestrator_spend(tmp_path):
 async def test_timed_out_delegation_still_folds_its_spend(tmp_path):
     """A worker cancelled by its timeout was billed for every call it made;
     that spend used to vanish with the CancelledError."""
-    class _SlowThenStop:
+    class _BillThenHang:
         def __init__(self):
             self.calls = 0
 
         async def complete(self, client, **kw):
             self.calls += 1
-            await asyncio.sleep(0.05)
+            if self.calls > 1:
+                # never returns: the worker is cut off by its timeout with
+                # one billed call behind it
+                await asyncio.sleep(30)
             return {"content": "", "tool_calls": [_tc("note", {})],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5,
                               "total_tokens": 15, "cost": 0.3}}
@@ -205,8 +208,11 @@ async def test_timed_out_delegation_still_folds_its_spend(tmp_path):
     reg.register(ToolSpec("note", "n", category=ToolCategory.READ), _note)
     host = AgentHost(reg, LLMConfig(model="m", base_url="x", api_key="k"), store)
     engine = SubagentEngine(host, SubagentRoster([
-        SubagentSpec("w", "w", "d", ["note"], "p", transport=_SlowThenStop())]))
-    register_delegate_tools(reg, engine, timeout=0.12)
+        SubagentSpec("w", "w", "d", ["note"], "p", transport=_BillThenHang())]))
+    # generous: the billed first call must land before the timeout even on
+    # a slow CI runner (one step's bookkeeping takes windows-latest well
+    # over 120 ms); the hang makes the timeout itself certain
+    register_delegate_tools(reg, engine, timeout=1.5)
 
     ctx = AgentContext(run_id="r", user_id="u")
     store.create_run("r", "u", "t")
