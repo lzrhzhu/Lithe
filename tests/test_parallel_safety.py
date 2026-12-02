@@ -202,6 +202,40 @@ async def test_delegate_parallel_timeout_isolates_hung_agent(tmp_path):
     assert ctx.shared.get("_inflight_sub_usage") == {}
 
 
+async def test_queued_task_does_not_burn_its_timeout(tmp_path):
+    """排队等待 max_parallel 的任务不计时：信号量先拿到、表再起步。旧实现把
+    信号量的获取放在计时的协程里，一批任务的最后几项还没开始就超时了。"""
+
+    class _Slow:
+        async def complete(self, client, **kw):
+            await asyncio.sleep(0.3)
+            return {"content": "slow done", "tool_calls": [], "usage": {}}
+
+    class _Later:
+        async def complete(self, client, **kw):
+            await asyncio.sleep(0.25)
+            return {"content": "later done", "tool_calls": [], "usage": {}}
+
+    store = JsonlRunStore(tmp_path)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("read", "r", category=ToolCategory.READ), _noop)
+    host = AgentHost(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                    transport=_Slow()), store)
+    engine = SubagentEngine(host, SubagentRoster([
+        SubagentSpec("slow", "S", "d", ["read"], "p", transport=_Slow()),
+        SubagentSpec("later", "L", "d", ["read"], "p", transport=_Later()),
+    ]), max_parallel=1)
+    ctx = AgentContext(run_id="r", user_id="u")
+    store.create_run("r", "u", "t")
+
+    _, handler = make_parallel_delegate_tool(engine, timeout=0.4)
+    res = await asyncio.wait_for(handler(ctx, {"tasks": [
+        {"agent": "slow", "task": "first"},
+        {"agent": "later", "task": "queued behind it"}]}), 5.0)
+    assert res.ok is True and "2 成功" in res.summary, res.content
+    assert "later done" in res.content
+
+
 # --------------------------------------------------------------------------- #
 # mode fence: delegation must not widen a restricted mode's powers
 # --------------------------------------------------------------------------- #

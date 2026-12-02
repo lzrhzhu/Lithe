@@ -1,5 +1,337 @@
 # Changelog
 
+## Unreleased
+
+The boundary round: four README promises that held only for hosts that
+wired things themselves, a command classifier that could not see
+PowerShell's own ways of running things, a deny list Windows spellings
+walked around, and a model-supplied regex that could freeze the process.
+
+- **security: the runtime dispatches only what it advertised**
+  (`AgentRuntime.run`). A mode shaped the spec list — and nothing else: a
+  model calling `write_file` in an anchored (read-only) run, or a subagent
+  calling a tool its trimmed toolset never offered, got it executed. The
+  spec list is now the dispatch fence: a call naming an unadvertised tool
+  is answered with a failed result (「不在本次运行的可用工具列表中」) and
+  never dispatched, whatever the registry holds. A nameless call gets its
+  own message instead of a bogus 「arguments 不是合法 JSON」.
+- **security: the dangerous-command fence is part of `run_command`**
+  (`lithe.bundles.command`). The tool description promised that
+  catastrophic commands are refused and destructive ones approved, but the
+  classifier only ran for hosts that also installed `make_command_guard`
+  as a middleware — a minimal host ran `rm -rf /` unchecked.
+  `register_command_tools` now applies the same decision in its handler
+  (refuse / ask the `approver` / run); a registry that carries the
+  host-wired middleware is recognised, so nothing asks twice. `stdin` is
+  classified too when the program runs what it reads (`sh`, `python`,
+  `xargs` …): `{"command": "sh", "stdin": "rm -rf /\n"}` used to walk past
+  the guard. stdin handed to grep / sort / cat is data and stays
+  unclassified.
+- **security: the classifier reads PowerShell, and no longer reads commit
+  messages** (`classify_command`). Segmentation is quote-aware (a quoted
+  string is data: `git commit -m "wip & shutdown handling"` was an
+  unoverridable denial; a stray apostrophe no longer hides the next
+  command), and the payload of a script carrier — `bash -c`, `python -c`,
+  `iex`, `Start-Process`, `Start-Job`, `Invoke-Command`, `% {…}` — is
+  segmented again on its own separators. Caught now: `iex "Remove-Item
+  -Recurse -Force C:\"`, `iex (irm …)` (the Windows `curl | sh`), `-Rec`
+  parameter prefixes, `-EncodedCommand:<b64>`, `Start-Process cmd
+  -ArgumentList '/c rd …'`, a `-Recurse` upstream of `| Remove-Item`,
+  `python -c "…rmtree(…)"` (asks). Approved-class now: `git -C … reset
+  --hard`, `git push origin +main`, `git stash drop`, `git reflog expire`,
+  `git checkout HEAD -- .`, `curl | /bin/bash` / `| python`,
+  `Stop-Process -Name`, `robocopy /mir`, `rsync --delete`,
+  `vssadmin delete shadows`, account and autostart creation, writes into
+  `/etc`, `/boot`, `~/.ssh`, `C:\Windows`. Denied now: `blkdiscard` /
+  `wipefs`, `dd of="/dev/sda"`, `> /dev/vda`, `reg delete "HKLM\…" /f`,
+  and every drive root and UNC share root is an anchor (`rd /s /q F:\`
+  was merely "approve"), `/./` and `//` spellings included.
+- **security: the deny list holds for paths that do not exist yet**
+  (`Workspace.safe_path`). `resolve()` keeps an as-typed path verbatim
+  while Win32 later drops a trailing dot or space from each component and
+  treats `::$DATA` as the file itself — so `write_file(".git./hooks/
+  pre-commit")`, `".ssh./authorized_keys"` and `".env::$DATA"` created
+  files under names the deny list forbids. The deny check now also runs on
+  the typed components, and Windows rejects components that end in a dot
+  or space or carry a colon.
+- **security: a model-supplied regex can no longer freeze the process**
+  (`search_files`). `re` runs synchronously and one call cannot be
+  interrupted, so `(a+)+$` against a single line hung the event loop —
+  every concurrent run — with the tool timeout unable to fire. A pattern
+  with a quantified group that can match one stretch of text in more than
+  one way (nested quantifiers, `(a|a)`, `(a|ab)`) is refused with rewrite
+  guidance; reading and matching moved into the worker thread per file;
+  the per-line cap drops to 2k; the wall budget is checked per file (small
+  files never reached the per-N-lines check) on a high-resolution clock.
+- **security: `download_file` never trusts the environment**
+  (`lithe.bundles.download`). `trust_env=True` (httpx's default) let an
+  `HTTPS_PROXY` proxy resolve the host the per-hop validation had just
+  vouched for, and attached `~/.netrc` credentials to whatever answered.
+- **security: `run_file` on a downloaded script needs a human**
+  (`register_code_tools(approver=…)`). Any workspace path ran; one under
+  `downloads/` came off the network, and on a passthrough backend it runs
+  as the host user. Refused without an approver, approved through the
+  host's channel otherwise.
+- **security: a subagent on another endpoint brings its own key**
+  (`SubagentEngine`). A spec naming a `base_url` without an `api_key`
+  silently inherited the orchestrator's key. The roster is refused at
+  construction; sharing a key is an explicit `api_key=` on the spec.
+- **security: delegation is one level deep by identity**
+  (`trimmed_tools`). Only the literal `delegate` was dropped from a
+  subagent's toolset; `delegate_parallel`, or a delegate registered under
+  another name, in a roster spec handed the subagent a delegation tool.
+  Every handler built by the delegate factories is marked and excluded
+  whatever its name.
+- **fix: a queued parallel task no longer burns its timeout**
+  (`delegate_parallel`). The `max_parallel` semaphore was acquired inside
+  the timed coroutine, so the last tasks of a batch timed out before they
+  began; the clock starts once a slot is held, as the docstring promised.
+- **fix: a raising transform or a junk middleware verdict is a failed tool
+  result** (`ToolRegistry.dispatch`). Both escaped dispatch and killed the
+  run with no error event; a stray middleware value was returned as-is to
+  a caller expecting `ToolResult`.
+- **fix: a stream that ends before its terminal event is never a complete
+  answer** (`openai_chat`, `anthropic`, `openai_responses`). A relay that
+  closed early (upstream failure, proxy timeout) yielded its partial
+  content with `finish_reason=None` and the run recorded it as the final
+  answer. All three streams now track the terminal event (`[DONE]` /
+  `message_stop` / `response.completed`): nothing delivered is a retryable
+  error; a partial answer carries `finish_reason="stream_cut"`, which the
+  runtime marks like the max_tokens cap (「连接在输出完成前中断」 — for the
+  text and for a cut tool call's arguments). The Messages stream also
+  refuses a 200 that is not SSE, as chat already did, and a
+  `response.cancelled` event is an error.
+- **fix: non-stream errors say what the gateway said**
+  (`wire.raise_for_status` / `http_error`). httpx's `raise_for_status()`
+  leaves only `Client error '401 Unauthorized' for url: …` — so a bad
+  key, an exhausted quota and a missing model were indistinguishable in
+  every error event, log line and stored `run_final` row (the stream paths
+  already carried the body). All six call sites now raise with the
+  response body (capped, folded to one line); a 3xx names the redirect
+  target; the runtime puts the detail on the ERROR event. The URL in the
+  message is query-free (`wire.safe_url`), so a key passed as `?key=` no
+  longer reaches a log line or a store row.
+- **fix: `finish_reason` has one vocabulary** (`norm_finish_reason`).
+  Messages `max_tokens` / Responses `max_output_tokens` → `length`;
+  Messages `refusal` → `content_filter`; a Responses `status: "failed"`
+  body (HTTP 200) raises with the provider's message instead of parsing
+  as an empty success, and `response.failed` reads its nested `error`. A
+  filtered generation is no longer retried as an "empty response": with
+  no text it ends with a `content_filter` error event and `stats.error`;
+  with text, the text is kept under a notice.
+- **fix: failed tool results are flagged for the model** (`is_error`). The
+  runtime marks its failed tool messages and the Messages transport sends
+  `tool_result.is_error`, so a refusal (「非法路径」) no longer reads as a
+  plain result. Chat strips the flag (strict gateways 400 on it).
+- **fix: the merge rules hold on every transport** — the Responses
+  transport's internal `include` is a union with the host's
+  `extra_body["include"]` instead of overwriting it (the include-drop pass
+  removes only the internal entry); chat's `extra_body["model"]` /
+  `["messages"]` / `["stream"]` no longer replace the real ones.
+- **fix: thinking with `reasoning_replay=False` is no longer an
+  unrecoverable 400** (`anthropic`). Thinking on requires a thinking block
+  first in every assistant turn of the loop, so the blocks are replayed
+  whatever `include_reasoning` says; the thinking-drop degradation pass
+  still turns both off together.
+- **fix: a chat `message.content` block list is flattened** instead of
+  raising `TypeError` mid-run (the Responses parser already took both
+  shapes).
+- **fix: `max_cost` / `max_total_tokens` are the run's ceiling, delegations
+  included** (`SubagentEngine`). Each delegation started with the full cap,
+  so N sequential delegations reached (N+1) × max_cost while the `done`
+  event reported a number above the configured budget. A delegation now
+  gets what is left after the orchestrator's own spend (published live by
+  its runtime as `shared["_runtime_spend"]`) and every finished
+  delegation's; a delegation starting over budget is refused without a
+  model call. In-flight siblings were already counted live.
+- **fix: a timed-out or cancelled delegation keeps its spend** — the fold
+  into the run-wide accumulator moved into `finally` (it ran only on
+  normal completion), and the delegation's transcript gets a terminal
+  `status: "cancelled"` marker instead of staying "running" forever.
+- **fix: a reused context no longer carries the previous run's subagent
+  spend** (`AgentHost.run` resets `_subagent_usage` and `_runtime_spend`).
+- **feature: a tool's own model call is accounted**
+  (`ToolResult.usage`). `analyze_image` / `analyze_document` make a side
+  call whose tokens and cost appeared nowhere — not in the `usage` events,
+  not in `RunStats`, not against the budget. A handler now reports the
+  gateway's usage block on its result; the runtime prices it like any
+  call, emits a `usage` event (`source="tool"`) and counts it toward the
+  budget. Both bundles also forward `extra_body` / `default_headers`, as
+  every loop call does.
+- **fix: `JsonlRunStore` is safe with more than one process**
+  (`log_action` / `create_conversation` / `create_run`). The id counters
+  and the run-id set live in memory, so two processes on one store each
+  minted id 5 and each believed a run id unique — two actions under one
+  id, one of them lost to undo. Allocation and append are now one critical
+  section under `<file>.lock` (an `O_EXCL` file: no dependency, every
+  platform; a lock left by a crashed holder expires), and a counter is
+  reseeded from the file whenever another process appended since this one
+  last did.
+- **fix: an append after a torn line terminates it first** — the next
+  record used to be glued onto the torn one, and both vanished from every
+  later read.
+- **fix: run-scoped reads rehydrate only their own blobs** (`list_actions`
+  / `get_action` fold with `run_id` / `user_id` / `only_id` prefilters, as
+  the subagent filter already did): undo was O(file) blob reads per
+  reverted step. Blob writes are temp + rename, and `load` verifies the
+  digest instead of serving a truncated file.
+- **fix: the documented `subagent=""` sentinel returns the orchestrator's
+  rows** (it compared `None != ""` and returned nothing).
+- **fix: every way out of `AgentRuntime.run` leaves `RunStats` honest**. A
+  task cancellation, or a consumer closing the generator, sets
+  `status="cancelled"` and the duration (both used to leave the default
+  `"done"`); a raising sink under `strict_records=True` sets `"failed"`
+  with the error. Run-scoped handles (`_runtime_stop` / `_runtime_inbox`)
+  are cleared when the run ends, and `seq` is per context — two
+  overlapping runs on one runtime no longer produce duplicate sequence
+  numbers.
+- **feature: `RunStats.status` is typed** (`RunStatus`, a `Literal`): the
+  kernel's statuses plus the host's `"abandoned"`.
+- **fix: timings use a high-resolution clock** — `time.monotonic()` ticks
+  every ~15 ms on Windows, so a short run's `duration_s` read `0.0`.
+- **fix: `AgentContext.to_dict()` is JSON-safe** (`disabled_tools` as a
+  sorted list, not a frozenset) and `from_dict(..., shared=…)` builds a
+  context on the run's shared state.
+
+## 0.2.2 (2026-12-02)
+
+The safety-and-accounting round. A review of the README's "Safety defaults
+on" claims against the code found four that did not fully hold, and the
+usage path under-counted the one protocol that caches. All offline-tested;
+the test count goes 624 → 704.
+
+- **security: the workspace walk no longer follows Windows junctions**
+  (`lithe.bundles.workspace`). `walk()` / `list()` only tested
+  `is_symlink()`, which is False for a junction (a mount-point reparse
+  point) on every Python version, while `resolve()` follows it like a
+  symlink — and `mklink /J` needs no privilege. A junction planted in the
+  workspace made `search_files` / `glob_files` read host directories that
+  `read_file` itself refused to serve. `Workspace._tree()` now scans with
+  `os.scandir` and never descends into a link of either kind (junctions via
+  `os.path.isjunction` on 3.12+, `st_reparse_tag` before); `list()` shows a
+  junction as an opaque `symlink` entry like any other link.
+- **security: file I/O is byte-faithful** (`Workspace.read` / `write`).
+  Reads used `errors="replace"` and both sides used platform newline
+  translation: a GBK/Latin-1 file read as replacement characters and the
+  next write made that permanent (undo restored the mojibake too), and
+  every edit rewrote the whole file's line endings to `os.linesep` — an LF
+  file became CRLF on Windows, a CRLF file became LF on POSIX. `read` now
+  decodes UTF-8 strictly (a non-UTF-8 file raises `UnicodeDecodeError`) and
+  returns LF-normalized text; `write` keeps the terminator the file already
+  had (a brand-new file takes the platform default, as before). The text
+  tools turn the decode failure into an actionable refusal (「编码不支持」:
+  transcode first, or delete and recreate) instead of destroying the file.
+  Residual: undoing an `apply_patch` file deletion on Windows restores a
+  deleted LF file with the platform default, since the action carries no
+  terminator.
+- **security: sensitive paths are denied by default** (`Workspace.deny`).
+  The `ignored` list only hid names from listings — `read_file` and
+  `search_files` reached `.git/config` (remote URLs with embedded tokens),
+  `.env`, and key files directly. `safe_path` now refuses, for every tool
+  and for reads *and* writes, any path with a component matching the
+  default deny set (`.git` / `.hg` / `.svn` internals, `.ssh` / `.gnupg` /
+  `.aws` / `.netrc`, `.env` and `.env.*` except the `.example` / `.sample`
+  / `.template` / `.dist` templates, `*.pem` / `*.key` / `*.p12` / `*.pfx`
+  / `*.kdbx`, SSH private keys), at any depth; `walk()` skips them so the
+  search never even opens them. Hosts narrow or drop the set with
+  `Workspace(root, deny=...)` — `deny=frozenset()` restores the old
+  behavior.
+- **fix: the ignore filter is relative to the root**
+  (`lithe.bundles.workspace`). `rglob` yields absolute paths and the
+  filter tested every component of them, so a workspace living *under* a
+  directory named `venv/`, `.git/`, `node_modules/`… listed as empty.
+- **security: the dangerous-command classifier classifies every command
+  position** (`lithe.bundles.command`). `classify_command` folded all
+  whitespace first and matched command words only at the start of the
+  string or right after `; & | (` — so `echo hi\nrm -rf /`, `X=1 rm -rf
+  /`, `if true; then rm -rf /; fi`, `time rm -rf /`, `xargs rm -rf /` all
+  classified as safe and ran unapproved. Newlines are now separators, and
+  wrapper words (`time` / `nice` / `nohup` / `exec` / `command` / `env` /
+  `xargs` / `then` / `do` / `else` / `elif` / `if` / `while` / `until` /
+  `!` / `VAR=value`), their options and assignments are stripped so the
+  command behind them is what gets classified; inline shells (`bash -c`,
+  `powershell -Command`, `cmd /c`, `eval`) and even a PowerShell
+  `-EncodedCommand` payload are classified by their inner text. Also
+  caught: `tee` to a block device, `Format-Volume` / `Clear-Disk`,
+  `Stop-Computer` / `Restart-Computer`, `find <anchor> -delete|-exec`,
+  `git -C <path> clean -f`, `rm -rf ${HOME}`. It remains a speed bump, not
+  a sandbox — `run_command` still runs with the host user's authority.
+- **security: `run_code` says what it is** (`lithe.bundles.sandbox`). The
+  tool description promised 「沙箱内，禁网」 regardless of backend, while
+  the passthrough runner (every Windows host, any host without bwrap) runs
+  a plain subprocess with full file and network access. The description now
+  follows the backend that will actually run. Output is also read through a
+  bounded first+tail window (`_Capped`) instead of `communicate()`: an
+  infinite `print` loop could exhaust host memory inside the timeout, and
+  partial output now survives the kill.
+- **fix: Anthropic cache tokens are counted** (`norm_usage`,
+  `lithe.runtime`). The Messages API reports `input_tokens` *without* the
+  cached prefix and lists `cache_read_input_tokens` /
+  `cache_creation_input_tokens` alongside; the kernel read only
+  `input_tokens`, so — with the transport turning caching on for every
+  call — `prompt_tokens`, context fullness, the chars-per-token trim
+  calibration and cost all under-counted by nearly the whole tool-loop
+  context. Both are added back; `cached_tokens` / `cache_write_tokens`
+  carry the split, `LLMConfig.pricing` accepts `cache_write_prompt` (a
+  cache write bills at a premium; defaults to the `prompt` price),
+  `RunStats` gains `cache_write_tokens`, and the `usage` event carries it.
+- **fix: chat `reasoning_tokens` were never lifted** — only the Responses
+  detail key (`output_tokens_details`) was read, so the chat shape
+  (`completion_tokens_details.reasoning_tokens`) accounted 0.
+- **fix: a Responses stream ending in `response.incomplete` is not a clean
+  finish** (`openai_responses`). The terminal event of a token-capped
+  stream was ignored along with its usage and `incomplete_details`, so a
+  truncated tool call was diagnosed as "invalid JSON" and the call billed
+  nothing. It is now read like `response.completed` (mapping
+  `max_output_tokens` onto `finish_reason="length"`); the stream stops at
+  the terminal event instead of waiting on a held-open proxy, and a stream
+  that ends with neither a terminal event nor any content is a retryable
+  error instead of an empty result.
+- **fix: in-band chat stream errors are not empty successes**
+  (`openai_chat`). OpenRouter-style relays report a provider failure as a
+  `{"error": …}` frame followed by `[DONE]`; it has no `choices`, so the
+  chunk was skipped and the run ended as `empty_response` with the
+  gateway's message lost. The frame now raises (retried before the first
+  delta, raised after it). A 200 whose body is not SSE (a JSON error
+  document) fails loudly as well instead of parsing as zero chunks.
+- **fix: degradation flags are remembered only once the retry proves them**
+  (all three transports). `_cache_control` / `_include_reasoning` /
+  `_include_usage` flipped *before* the replay, so a 400 with another cause
+  (an `extra_body` field, a bad message) permanently switched prompt
+  caching, reasoning replay or in-stream usage off for the runtime's life
+  — contradicting the documented "a 400 that *clears after dropping*". The
+  flag now sticks only when the degraded replay succeeds. The Messages
+  thinking-drop pass also sends `thinking: disabled`: the API requires a
+  thinking block first in the assistant turn whenever thinking is on in a
+  tool loop, so dropping the blocks alone could never clear the 400.
+- **fix: Responses input no longer emits empty `output_text` parts** for a
+  tool-call-only assistant turn (not a valid content part; the Messages
+  translator already dropped them).
+- **fix: `base_url` trailing slashes no longer double up** on the chat and
+  Messages paths (`https://gw/v1//chat/completions`).
+- **fix: non-streamed chat reasoning reaches the display** — OpenRouter's
+  `message.reasoning` string is read (the stream path already did), readable
+  `reasoning_details` items are shown instead of the encrypted marker, and
+  `reasoning_details` is stripped from outbound assistant messages like the
+  other per-turn fields.
+- **fix: `_apply_prompt_cache` never mutates the host's
+  `extra_body["system"]` list** (a marker left there kept being sent after a
+  later downgrade), and a host's own `extra_body["stream_options"]` keys
+  merge under the internal request instead of being clobbered.
+- **fix: `max_tokens` → `max_completion_tokens`** (`openai_chat`). OpenAI's
+  reasoning models reject the chat-era spelling with a 400 that names the
+  other one; the transport replays in that spelling and remembers it once
+  the replay clears (hosts could not work around it before: internal keys
+  win the merge).
+- **fix: `Retry-After` is clamped** to 60 s and non-finite values are
+  unparseable (`wire._retry_after`) — one header could park a call for an
+  hour, or forever for `inf`, with only cancellation to break the sleep.
+- **fix: streamed calls close their inner generator deterministically**
+  (`contextlib.aclosing` in every `complete_stream`); the generator holding
+  the HTTP stream used to be released by the reference-count finalizer only.
+  `iter_chat_completion` and the private `_stream_attempts` are typed
+  `AsyncGenerator` accordingly.
+
 ## 0.2.1 (2026-10-12)
 
 (0.2.0 was retired before announcement — PyPI never reuses a version

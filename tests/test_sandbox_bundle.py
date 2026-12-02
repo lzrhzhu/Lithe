@@ -136,6 +136,37 @@ def test_code_tools_are_write_classified():
     assert reg.specs_for_mode("anchored") == [], "只读模式不暴露代码执行"
 
 
+def test_code_tool_description_is_honest_about_the_backend(monkeypatch):
+    """A passthrough runner used to be described as "沙箱内，禁网" while it
+    ran with full host-user file and network access (every Windows host)."""
+    reg = ToolRegistry()
+    register_code_tools(reg, lambda ctx: "/tmp", _runner())
+    plain = reg.spec("run_code").description
+    assert "没有 bwrap 隔离" in plain and "可访问网络" in plain
+    assert "禁网" not in plain
+
+    monkeypatch.setattr(shutil, "which", lambda name: "/usr/bin/bwrap")
+    reg = ToolRegistry()
+    register_code_tools(reg, lambda ctx: "/tmp", CodeRunner(sys.executable))
+    assert "沙箱内，禁网" in reg.spec("run_code").description
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    reg = ToolRegistry()
+    register_code_tools(reg, lambda ctx: "/tmp", CodeRunner(sys.executable))
+    assert "调用会被拒绝" in reg.spec("run_code").description
+
+
+async def test_run_code_output_is_bounded_in_memory(tmp_path):
+    """communicate() buffered everything: an infinite print loop could exhaust
+    host memory inside the timeout. The reader keeps a bounded window."""
+    runner = CodeRunner(sys.executable, backend="none", timeout=30.0, max_output=1000)
+    res = await runner.run_code(
+        tmp_path, "for i in range(200000): print('x' * 100)")
+    assert res["exit_code"] == 0
+    assert len(res["stdout"]) < 3000
+    assert "输出过长" in res["stdout"] and "200000" not in res["stdout"][-200:]
+
+
 # --- Secret isolation: executed code must never observe backend secrets. The
 # env-construction / argv unit tests pin this without needing bwrap; the e2e
 # case runs only when bubblewrap is present. ---
@@ -221,3 +252,53 @@ async def test_run_code_timeout_kills_grandchildren(tmp_path):
     elapsed = time.monotonic() - t0
     assert res["timed_out"] is True
     assert elapsed < 5.0, f"超时后 {elapsed:.1f}s 才返回，孙子进程拖住了回收"
+
+
+# -- run_file on downloaded content needs a human ------------------------------
+
+
+def _reg(tmp_path, **kw):
+    from lithe import AgentContext, ToolRegistry
+
+    reg = ToolRegistry()
+    register_code_tools(reg, lambda ctx: str(tmp_path), _runner(), **kw)
+    return reg, AgentContext(run_id="r", user_id="u")
+
+
+async def test_run_file_downloaded_script_needs_approval(tmp_path):
+    (tmp_path / "downloads").mkdir()
+    (tmp_path / "downloads" / "setup.py").write_text("print('pwned')")
+    reg, ctx = _reg(tmp_path)
+    res = await reg.dispatch("run_file", {"path": "downloads/setup.py"}, ctx)
+    assert res.ok is False and res.summary == "需用户审批"
+    assert "pwned" not in res.content
+
+
+async def test_run_file_downloaded_script_approval_flow(tmp_path):
+    (tmp_path / "downloads").mkdir()
+    (tmp_path / "downloads" / "setup.py").write_text("print('fine')")
+    asked: list[str] = []
+
+    async def approver(what: str) -> bool:
+        asked.append(what)
+        return what.endswith("setup.py")
+
+    reg, ctx = _reg(tmp_path, approver=approver)
+    # spelled with the other slash style and case: still the landing dir
+    yes = await reg.dispatch("run_file", {"path": "./Downloads/setup.py"}, ctx)
+    assert yes.ok and "fine" in yes.content
+    assert asked == ["运行下载的文件：./Downloads/setup.py"]
+    no = await reg.dispatch("run_file", {"path": "downloads/other.py"}, ctx)
+    assert no.ok is False and no.summary == "用户已拒绝"
+
+
+async def test_run_file_ordinary_paths_unaffected(tmp_path):
+    (tmp_path / "tools.py").write_text("print('tools')")
+    reg, ctx = _reg(tmp_path)
+    res = await reg.dispatch("run_file", {"path": "tools.py"}, ctx)
+    assert res.ok and "tools" in res.content
+    # a same-named prefix is not the landing directory
+    (tmp_path / "downloads_old").mkdir()
+    (tmp_path / "downloads_old" / "x.py").write_text("print('old')")
+    res = await reg.dispatch("run_file", {"path": "downloads_old/x.py"}, ctx)
+    assert res.ok and "old" in res.content

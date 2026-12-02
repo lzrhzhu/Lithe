@@ -41,7 +41,7 @@ from lithe.transports.anthropic import (  # noqa: F401
 )
 from lithe.transports.base import (  # noqa: F401
     LLMTransport, TransportResult, _flatten_text, _merge_extra, _to_int,
-    norm_usage,
+    norm_finish_reason, norm_usage,
 )
 from lithe.transports.openai_chat import (  # noqa: F401
     ChatCompletionsTransport, _THINK_BLOCK_RE, _chat_outbound,

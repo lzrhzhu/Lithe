@@ -20,18 +20,21 @@ cascade when a gateway refuses them).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from typing import Any
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 
 import httpx
 
 from lithe.transports.base import (
-    TransportResult, _flatten_text, _merge_extra, norm_usage,
+    TransportResult, _flatten_text, _merge_extra, norm_finish_reason,
+    norm_usage,
 )
 from lithe.wire import (
     _annotate_extra_body, _jitter, _retry_after, _retryable_status,
+    http_error, raise_for_status,
     bearer_headers, iter_sse_lines,
 )
 
@@ -176,13 +179,21 @@ def _messages_to_input(
             input_items.append({"role": role or "user", "content": blocks})
         else:
             text = _flatten_text(content)
-            ctype = "output_text" if role == "assistant" else "input_text"
-            input_items.append(
-                {
-                    "role": role or "user",
-                    "content": [{"type": ctype, "text": text or ""}],
-                }
-            )
+            has_calls = bool(msg.get("tool_calls")) or bool(msg.get("reasoning"))
+            if role == "assistant" and not text and has_calls:
+                # A tool-call-only assistant turn carries no text: an empty
+                # ``output_text`` part is not a valid content part (the
+                # Messages translator drops it for the same reason), and the
+                # function_call items below say everything there is to say.
+                pass
+            else:
+                ctype = "output_text" if role == "assistant" else "input_text"
+                input_items.append(
+                    {
+                        "role": role or "user",
+                        "content": [{"type": ctype, "text": text or ""}],
+                    }
+                )
         # assistant tool_calls → function_call items
         for tc in msg.get("tool_calls") or []:
             if not isinstance(tc, dict):
@@ -278,15 +289,21 @@ def _parse_output(data: dict) -> TransportResult:
             )
     # Truncation signal: the Responses API reports an incomplete response via
     # status + incomplete_details rather than a finish_reason field; map the
-    # token-cap case onto the chat-completions vocabulary so the runtime's
-    # handling is protocol-agnostic.
+    # reasons onto the chat-completions vocabulary so the runtime's handling
+    # is protocol-agnostic (max_output_tokens → "length", content_filter →
+    # "content_filter").
     incomplete = data.get("incomplete_details") or {}
     finish_reason = (
-        "length"
-        if data.get("status") == "incomplete"
-        and incomplete.get("reason") == "max_output_tokens"
-        else None
+        norm_finish_reason(incomplete.get("reason"))
+        if data.get("status") == "incomplete" else None
     )
+    if data.get("status") in ("failed", "cancelled"):
+        # HTTP 200 with a failed body: parsed as an empty success it went
+        # through the empty-response retry and ended as "empty_response" with
+        # the provider's message lost.
+        err = data.get("error") or {}
+        why = (err.get("message") if isinstance(err, dict) else str(err)) or "no detail"
+        raise RuntimeError(f"responses 返回 {data.get('status')} 状态：{why}")
     return {
         "content": "".join(content_parts),
         "tool_calls": tool_calls,
@@ -328,7 +345,7 @@ async def _post_responses(
                 if delay:
                     await asyncio.sleep(delay)
                 continue
-            resp.raise_for_status()
+            raise_for_status(resp)
             data: dict = resp.json()
             if not isinstance(data.get("output"), list):
                 raise ValueError("responses body has no 'output' list")
@@ -453,8 +470,15 @@ class ResponsesTransport:
         extra_body=None,
         extra_headers=None,
     ):
-        """Non-stream call with the 400-degradation cascade (see class doc)."""
+        """Non-stream call with the 400-degradation cascade (see class doc).
+
+        ``_include_reasoning`` is remembered only when the replay without the
+        ``include`` field — and nothing else dropped — clears the 400: a 400
+        with another cause (an ``extra_body`` field, a bad message) used to
+        switch reasoning replay off for the rest of the runtime's life.
+        """
         want_reasoning = include_reasoning
+        dropped: list[str] = []
         for _pass in range(3):
             payload = self._payload(
                 messages,
@@ -469,10 +493,18 @@ class ResponsesTransport:
             )
             payload = _merge_extra(extra_body, payload)
             payload["model"] = model
-            if include_reasoning and self._include_reasoning:
-                payload["include"] = ["reasoning.encrypted_content"]
+            if include_reasoning and self._include_reasoning and "include" not in dropped:
+                # Union, not overwrite: this runs after the extra_body merge,
+                # and assigning the list used to drop a host's own
+                # ``extra_body["include"]`` (image URL sources, file-search
+                # call results, web-search action sources).
+                host_include = payload.get("include")
+                include = list(host_include) if isinstance(host_include, list) else []
+                if "reasoning.encrypted_content" not in include:
+                    include.append("reasoning.encrypted_content")
+                payload["include"] = include
             try:
-                return await _post_responses(
+                data = await _post_responses(
                     client,
                     base_url,
                     api_key,
@@ -483,13 +515,17 @@ class ResponsesTransport:
                     extra_headers=extra_headers,
                     extra_body=extra_body,
                 )
+                if dropped == ["include"]:
+                    self._include_reasoning = False  # the include drop alone cleared it
+                return data
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code != 400:
                     raise
-                if "include" in payload and self._include_reasoning:
-                    # plausibly an `include` field rejection: flip this
-                    # instance's flag and retry without it.
-                    self._include_reasoning = False
+                if ("include" in payload and self._include_reasoning
+                        and "include" not in dropped):
+                    # plausibly an `include` field rejection: retry without
+                    # it; remembered only if this alone turns out to fix it.
+                    dropped.append("include")
                     log.warning(
                         "[responses] retrying without reasoning include after HTTP 400"
                     )
@@ -562,7 +598,7 @@ class ResponsesTransport:
         sleep_err: float,
         extra_headers: dict | None = None,
         extra_body: dict | None = None,
-    ) -> AsyncIterator[dict]:
+    ) -> AsyncGenerator[dict, None]:
         """One streamed attempt cycle over an established payload (see
         :meth:`complete_stream`)."""
         headers = bearer_headers(api_key, extra_headers)
@@ -585,12 +621,8 @@ class ResponsesTransport:
                             await asyncio.sleep(delay)
                         continue
                     if resp.status_code >= 400:
-                        body = (await resp.aread()).decode("utf-8", "replace")
-                        raise httpx.HTTPStatusError(
-                            f"HTTP {resp.status_code}: {body[:200]}",
-                            request=resp.request,
-                            response=resp,
-                        )
+                        await resp.aread()
+                        raise http_error(resp)
                     items: list[dict] = []
                     final_response: dict | None = None
                     async for event, data_txt in iter_sse_lines(resp):
@@ -609,16 +641,38 @@ class ResponsesTransport:
                         elif etype == "response.output_item.done":
                             if isinstance(data.get("item"), dict):
                                 items.append(data["item"])
-                        elif etype == "response.completed":
+                        elif etype in ("response.completed", "response.incomplete"):
+                            # The terminal event carries usage and, for an
+                            # incomplete response, incomplete_details.reason —
+                            # _parse_output maps max_output_tokens onto the
+                            # chat "length" vocabulary. Dropping it made a
+                            # truncated tool-call look like a clean finish.
                             final_response = data.get("response") or {}
+                            break  # terminal by definition: never wait on a held-open proxy
+                        elif etype == "response.cancelled":
+                            raise RuntimeError("responses 流被提供方取消（response.cancelled）")
                         elif etype in ("response.failed", "response.error", "error"):
-                            err = data.get("error") or {}
-                            why = err.get("message") or data_txt[:200]
+                            # response.failed nests the error under
+                            # ``response``; the other spellings carry it top-level.
+                            err = (data.get("error")
+                                   or (data.get("response") or {}).get("error") or {})
+                            why = (err.get("message") if isinstance(err, dict)
+                                   else str(err)) or data_txt[:200]
                             raise RuntimeError(f"responses 流错误：{why}")
+                if final_response is None:
+                    if not delivered and not items:
+                        raise RuntimeError("responses 流在终止事件（response.completed）前结束")
+                    log.warning(
+                        "[responses-stream] stream ended without a terminal "
+                        "event; using the %d delivered items (usage unknown)",
+                        len(items))
                 response = (
                     final_response
                     if final_response is not None
-                    else {"output": items, "usage": {}}
+                    # A stream that ended early yields what arrived, marked
+                    # cut so the runtime never reports it as complete.
+                    else {"output": items, "usage": {}, "status": "incomplete",
+                          "incomplete_details": {"reason": "stream_cut"}}
                 )
                 yield {"result": _parse_output(response)}
                 return
@@ -678,6 +732,7 @@ class ResponsesTransport:
         (deltas cannot be unsent).
         """
         want_reasoning = include_reasoning
+        dropped: list[str] = []
         for _pass in range(3):
             payload = self._payload(
                 messages,
@@ -692,11 +747,19 @@ class ResponsesTransport:
             )
             payload = _merge_extra(extra_body, payload)
             payload["model"] = model
-            if include_reasoning and self._include_reasoning:
-                payload["include"] = ["reasoning.encrypted_content"]
+            if include_reasoning and self._include_reasoning and "include" not in dropped:
+                # Union, not overwrite: this runs after the extra_body merge,
+                # and assigning the list used to drop a host's own
+                # ``extra_body["include"]`` (image URL sources, file-search
+                # call results, web-search action sources).
+                host_include = payload.get("include")
+                include = list(host_include) if isinstance(host_include, list) else []
+                if "reasoning.encrypted_content" not in include:
+                    include.append("reasoning.encrypted_content")
+                payload["include"] = include
             delivered = False
             try:
-                async for part in self._stream_attempts(
+                async with contextlib.aclosing(self._stream_attempts(
                     client,
                     base_url,
                     api_key,
@@ -706,16 +769,20 @@ class ResponsesTransport:
                     sleep_err=sleep_err,
                     extra_headers=extra_headers,
                     extra_body=extra_body,
-                ):
-                    if "delta" in part:
-                        delivered = True
-                    yield part
+                )) as stream:
+                    async for part in stream:
+                        if "delta" in part:
+                            delivered = True
+                        yield part
+                if dropped == ["include"]:
+                    self._include_reasoning = False  # proven by this replay
                 return
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code != 400 or delivered:
                     raise
-                if "include" in payload and self._include_reasoning:
-                    self._include_reasoning = False
+                if ("include" in payload and self._include_reasoning
+                        and "include" not in dropped):
+                    dropped.append("include")
                     log.warning(
                         "[responses-stream] retrying without reasoning "
                         "include after HTTP 400"

@@ -111,3 +111,53 @@ async def test_kernel_readonly_mode_blocks_write_tool(monkeypatch):
     anchored = {s["function"]["name"] for s in registry.specs_for_mode("anchored")}
     assert auto == {"write", "read"}
     assert anchored == {"read"}  # write tool hidden in anchored mode
+
+
+async def test_kernel_readonly_mode_refuses_hallucinated_write_call():
+    # Hiding the tool from the spec list is not yet a fence: a model that
+    # calls `write` anyway (or is primed by an earlier turn's history) must
+    # get a failed result, never an execution.
+    state: dict = {}
+    registry = _build_registry(state)
+    sink = _MemSink()
+    transport = _chat_transport([
+        {"choices": [{"message": {"content": "",
+                                  "tool_calls": [_tc("write", {"path": "a.txt", "content": "hi"})]}}]},
+        {"choices": [{"message": {"content": "done"}}]},
+    ])
+    agent = AgentRuntime(registry,
+                         LLMConfig(model="m", base_url="x", api_key="k", transport=transport),
+                         sinks=[sink], max_steps=5)
+    ctx = AgentContext(run_id="r1", user_id="u1")
+    stats = RunStats()
+    events = [e async for e in agent.run(
+        ctx, [{"role": "user", "content": "go"}],
+        registry.specs_for_mode("anchored"), stats=stats)]
+
+    assert state == {}  # the write never ran
+    assert stats.status == "done" and stats.final_text == "done"
+    refused = [e for e in events if e["type"] == EventType.TOOL_RESULT
+               and e["name"] == "write"]
+    assert len(refused) == 1 and refused[0]["ok"] is False
+    assert "不在本次运行的可用工具列表中" in refused[0]["error"]
+    # the model was answered, so the next call stays a valid conversation
+    tool_rows = [r for r in sink.records if r["role"] == "tool"]
+    assert len(tool_rows) == 1 and tool_rows[0]["tool_call_id"] == "c1"
+
+
+async def test_kernel_no_tools_offered_refuses_every_call():
+    # A no-tools call (tools_spec=None) can only produce hallucinated calls.
+    state: dict = {}
+    registry = _build_registry(state)
+    transport = _chat_transport([
+        {"choices": [{"message": {"content": "",
+                                  "tool_calls": [_tc("read", {"path": "a.txt"})]}}]},
+        {"choices": [{"message": {"content": "done"}}]},
+    ])
+    agent = AgentRuntime(registry,
+                         LLMConfig(model="m", base_url="x", api_key="k", transport=transport),
+                         max_steps=3)
+    events = [e async for e in agent.run(AgentContext(run_id="r", user_id="u"),
+                                         [{"role": "user", "content": "go"}], None)]
+    refused = [e for e in events if e["type"] == EventType.TOOL_RESULT]
+    assert len(refused) == 1 and refused[0]["ok"] is False

@@ -124,6 +124,38 @@ def _to_int(val) -> int:
             return 0
 
 
+# The stop vocabulary the runtime acts on. ``length`` is the token cap;
+# ``stream_cut`` marks a stream that ended before its terminal event (set by
+# the transports); ``content_filter`` is the provider stopping the
+# generation — chat spells it ``content_filter``, Messages ``refusal``,
+# Responses ``incomplete_details.reason == "content_filter"``. Everything
+# else (``stop`` / ``end_turn`` / ``tool_calls`` / ``tool_use`` / …) passes
+# through as the gateway spelled it: the runtime only special-cases the
+# three above.
+_FINISH_REASON_ALIASES: dict[str, str | None] = {
+    "max_tokens": "length",
+    "maxlength": "length",
+    "max_output_tokens": "length",
+    "tool_use": "tool_calls",
+    "refusal": "content_filter",
+    "content_filter": "content_filter",
+    "safety": "content_filter",
+    # the Messages spellings of a plain "stop": nothing to report
+    "end_turn": None,
+    "stop_sequence": None,
+}
+
+
+def norm_finish_reason(reason: Any) -> str | None:
+    """Map a gateway finish / stop reason onto the runtime's vocabulary."""
+    if not isinstance(reason, str) or not reason:
+        return None
+    key = reason.strip().lower()
+    if key in _FINISH_REASON_ALIASES:
+        return _FINISH_REASON_ALIASES[key]
+    return reason
+
+
 def norm_usage(usage: dict | None) -> dict:
     """Normalize vendor usage shapes into one contract.
 
@@ -133,11 +165,21 @@ def norm_usage(usage: dict | None) -> dict:
     ``completion_tokens`` and ``total_tokens`` (computed when the vendor omits
     it). Cached input tokens are lifted to a top-level ``cached_tokens`` from
     either vendor detail shape (``prompt_tokens_details.cached_tokens`` /
-    ``input_tokens_details.cached_tokens``) — they are a subset of
-    ``prompt_tokens``, not additive. Any extra vendor fields
-    (``cost_breakdown``, ...) pass through. All integer coercion is
-    fault-tolerant (see :func:`_to_int`): a dirty value becomes 0 instead of
-    a ValueError that would kill the run.
+    ``input_tokens_details.cached_tokens``) — there they are a subset of
+    ``prompt_tokens``, not additive. Reasoning tokens come from
+    ``output_tokens_details`` (Responses) or ``completion_tokens_details``
+    (chat). Any extra vendor fields (``cost_breakdown``, ...) pass through.
+    All integer coercion is fault-tolerant (see :func:`_to_int`): a dirty
+    value becomes 0 instead of a ValueError that would kill the run.
+
+    Anthropic Messages is the one shape where cached input is *not* a subset:
+    ``input_tokens`` excludes everything read from or written to the prompt
+    cache, which the API reports separately as ``cache_read_input_tokens``
+    (billed at the cached rate) and ``cache_creation_input_tokens`` (billed
+    at a premium). Both are added back into ``prompt_tokens`` — otherwise
+    context fullness, the trim calibration and cost under-count the whole
+    cached prefix, i.e. most of a tool loop's input once caching is on —
+    and surfaced as ``cached_tokens`` / ``cache_write_tokens`` for pricing.
     """
     u = dict(usage or {})
     p_raw = u.get("prompt_tokens", u.get("input_tokens"))
@@ -158,10 +200,22 @@ def norm_usage(usage: dict | None) -> dict:
         if isinstance(details, dict) and details.get("cached_tokens") is not None:
             u["cached_tokens"] = _to_int(details["cached_tokens"])
             break
-    out_details = u.get("output_tokens_details")
-    if (
-        isinstance(out_details, dict)
-        and out_details.get("reasoning_tokens") is not None
-    ):
-        u["reasoning_tokens"] = _to_int(out_details["reasoning_tokens"])
+    for detail_key in ("output_tokens_details", "completion_tokens_details"):
+        out_details = u.get(detail_key)
+        if (
+            isinstance(out_details, dict)
+            and out_details.get("reasoning_tokens") is not None
+        ):
+            u["reasoning_tokens"] = _to_int(out_details["reasoning_tokens"])
+            break
+    if "cache_read_input_tokens" in u or "cache_creation_input_tokens" in u:
+        cache_read = _to_int(u.get("cache_read_input_tokens"))
+        cache_write = _to_int(u.get("cache_creation_input_tokens"))
+        if p_raw is not None and (cache_read or cache_write):
+            p += cache_read + cache_write
+            u["prompt_tokens"] = p
+            u["cached_tokens"] = cache_read
+            u["cache_write_tokens"] = cache_write
+            if t_raw is None:
+                u["total_tokens"] = p + c
     return u

@@ -193,7 +193,13 @@ def replay_messages(rows: list[dict], *, recap: str = "",
                 # message of the replay) would 400 the whole request.
                 continue
             content = truncate_tool_result(r.get("content") or "", tool_result_cap)
-            raw.append({"role": "tool", "tool_call_id": tcid, "content": content})
+            msg = {"role": "tool", "tool_call_id": tcid, "content": content}
+            meta = r.get("meta")
+            if isinstance(meta, dict) and meta.get("ok") is False:
+                # the failed-result flag the live loop sets on its own tool
+                # messages; the Messages transport shows it as is_error
+                msg["is_error"] = True
+            raw.append(msg)
 
     ids_with_result = {m["tool_call_id"] for m in raw
                        if m["role"] == "tool" and m.get("tool_call_id")}

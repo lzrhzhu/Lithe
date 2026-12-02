@@ -23,8 +23,10 @@ stream, undo, and delegation.
   zero-database default.
 - **An honest event stream.** Streaming `assistant_delta` events, a
   `usage` event per model call (tokens, cost, context fullness), tool
-  calls announced *before* they execute, and cancellation that closes the
-  in-flight model stream instead of paying for a response nobody wants.
+  calls announced *before* they execute, and cancellation that, on a
+  streaming call, closes the in-flight model stream instead of paying for
+  a response nobody wants (a non-streamed call is awaited to completion
+  or timeout).
 - **Undo built in.** Every bundled write tool registers a reverter; the
   `UndoEngine` is pure and storage-free like the rest of the core, and
   `AgentHost` exposes one-call `undo_run`.
@@ -80,8 +82,8 @@ store backend — the engine, persistence, run envelope, undo, and (via
 | Module | What you get |
 | --- | --- |
 | `runtime` | `AgentRuntime`, the ReAct loop as an async event stream: streaming deltas; cancellation checked between deltas; run budgets (`max_cost` / `max_total_tokens`) ending with `status="budget_exceeded"` (cost computed from `LLMConfig.pricing` when the gateway reports none; parallel delegations count their in-flight siblings' live spend against the same ceiling); a repeat-call nudge for stuck models (reset by intervening writes, so read-after-write cycles are never flagged); a forced toolless wrap-up when the step budget is hit; mid-run context trimming that escalates from shrinking old tool outputs to dropping whole old exchanges under an omission note; a steering inbox (`inbox=` queue of user texts injected at step boundaries); error-isolated sinks; an injectable `http_client` for connection pooling (a client still on httpx's 5s default is upgraded to `cfg.timeout` instead of silently failing long calls). Every event is stamped with `run_id` + a monotonic `seq`; runs report wall-clock `duration_s`, tool results carry `elapsed_ms`, and streaming calls report time-to-first-token. |
-| `llm` | OpenAI-compatible client: retry with jittered backoff, `Retry-After`-aware 429 handling, fail-fast on fatal 4xx, response-shape validation, and SSE streaming helpers. |
-| `transports` | Chat-completions, Responses, and Messages (Anthropic) transports with usage normalized to `prompt_tokens` / `completion_tokens` / `total_tokens`; reasoning items replayed within the tool loop where the protocol supports it (Responses reasoning items; Messages thinking blocks, verbatim with signatures); `image_url` blocks mapped to `input_image` (Responses) / base64-or-url `source` (Messages) — unmappable blocks raise instead of vanishing. `LLMConfig.extra_body` / `default_headers` carry vendor fields and gateway headers on every call; `LLMConfig.reasoning_effort` maps to `reasoning_effort` (chat) / `reasoning.effort` (Responses) / thinking budgets (Messages, with the temperature/max_tokens shims the protocol requires), deep-merged with `extra_body` siblings. |
+| `wire` | Protocol-neutral wire plumbing shared by every transport: retry with jittered backoff, `Retry-After`-aware 429 handling (the header is clamped), SSE framing helpers, and 400 diagnosis for `extra_body` fields. (The 0.1 `lithe.llm` alias was removed in 0.2.1.) |
+| `transports` | Chat-completions, Responses, and Messages (Anthropic) transports with usage normalized to `prompt_tokens` / `completion_tokens` / `total_tokens`; reasoning items replayed within the tool loop where the protocol supports it (Responses reasoning items; Messages thinking blocks, verbatim with signatures); `image_url` blocks mapped to `input_image` (Responses) / base64-or-url `source` (Messages) — unmappable blocks raise instead of vanishing. `LLMConfig.extra_body` / `default_headers` carry vendor fields and gateway headers on every call (internal keys win — `model`, `messages`, and a Responses `include` is a union); `LLMConfig.reasoning_effort` maps to `reasoning_effort` (chat) / `reasoning.effort` (Responses) / thinking budgets (Messages, with the temperature/max_tokens shims the protocol requires), deep-merged with `extra_body` siblings. A stream that ends before its terminal event is marked `stream_cut`, never reported complete; a content filter is named, not retried as an empty response; an HTTP error carries the gateway's body and a query-free URL. |
 | `tools` | `ToolRegistry`: register / unregister / dispatch, READ/WRITE/META category filtering, argument validation (required + top-level types + enums), pre-validation argument **transforms** (path canonicalization, defaults, redaction), per-tool timeouts, and pre-dispatch **middleware** for audit, quota, or human-in-the-loop confirmation of write tools. |
 | `actions` | `Action` + `UndoEngine`: pure, storage-free undo; reverters may be sync or async. |
 | `memory` | `replay_messages` / `recap_text` / `window_with_recap` / `run_timeline` + the `MemoryProvider` protocol; two-sided, window-safe replay reconciliation drops orphaned tool rows instead of sending API-rejected payloads. |
@@ -93,17 +95,17 @@ store backend — the engine, persistence, run envelope, undo, and (via
 | Bundle | What you get |
 | --- | --- |
 | `host` | `AgentHost`: message assembly, the `run_start`/`done` envelope, error funneling, `StoreSink`, zero-config `undo_run`, and `DictToolAdapter` for wrapping dict-based tool systems. Forwards budgets, cancellation, and a shared HTTP client to every run. |
-| `store` | `RunStore` / `ConversationStore` / `BlobStore` Protocols, plus `JsonlRunStore` — a zero-database JSONL store with content-addressed blob spillover for large action values and optional `fsync` crash durability. |
+| `store` | `RunStore` / `ConversationStore` / `BlobStore` Protocols, plus `JsonlRunStore` — a zero-database JSONL store with content-addressed blob spillover for large action values, optional `fsync` crash durability, torn-line repair on append, and a cross-process lock around id allocation (two processes on one store never mint the same id). |
 | `subagents` | `SubagentEngine` + `delegate` / `delegate_parallel` tools: isolated worker agents the orchestrator hands subtasks to — tagged for undo, bounded by `max_parallel`, per-delegation budgets, cancellation propagated from the parent run, live `subagent_progress` heartbeats. |
 | `admin` | Admin-panel tools: `tool_categories`, `list_tools_admin`, `list_tool_packages_admin`, `check_packages`. |
 | `patch` | `apply_patch`: line-oriented multi-file edits via the Codex `*** Begin Patch` envelope, a four-pass fuzzy matcher, and all-or-nothing application against an in-memory overlay. |
 | `providers` | Vendor presets: known-good `LLMConfig` fields per endpoint (openai / anthropic / zai / deepseek / openrouter / qwen / moonshot) as plain data — `get_preset` / `apply_preset` merge a preset under host overrides (dict fields per key). Defaults, never truth: credentials and model always come from the caller, model-specific switches stay in `notes`. Each preset names its protocol's `transport` (`chat` / `responses` / `messages`) and the family's `document_format` dialect (see the `documents` bundle). |
-| `workspace` | Sandboxed file I/O: `read_file` / `write_file` / `edit_file` / `list_files` / `search_files` / `glob_files` with undo reverters, a stale-file guard that refuses to clobber externally changed files, and symlink-safe directory walks. |
+| `workspace` | Sandboxed file I/O: `read_file` / `write_file` / `edit_file` / `list_files` / `search_files` / `glob_files` with undo reverters, a stale-file guard that refuses to clobber externally changed files, symlink- and junction-safe directory walks, byte-faithful (EOL-preserving, strict UTF-8) reads/writes, and a default deny list for `.git` internals / `.env` / key files. |
 | `todos` | A per-scope task list the agent plans against: `TodoStore` + atomic JSON persistence + `update_todos` / `list_todos` tools + a `todos_block` for the system prompt. |
 | `images` | `image_info` (a stdlib-only header probe: dimensions, dpi, color mode) and `analyze_image` (one vision-model call, memoized per file hash + question) — image answers never enter the main conversation. |
 | `documents` | `document_info` (a stdlib-only probe: PDF version, OOXML subtype, best-effort page count) and `analyze_document` (one model call with the document as a content block, memoized per file hash + question). The block dialect follows the endpoint family: `document_format` = `inline-file` (OpenRouter family, incl. self-built same-format routers) / `files-api` (strict OpenAI two-step upload) / `none` (probe only); `LLMConfig.document_format` carries it, provider presets default it, a 400 names the mismatch. |
 | `sandbox` | `run_code` / `run_file`: Python execution with bubblewrap or passthrough backends, head+tail output truncation so tracebacks stay visible. WRITE-classified, so invisible in read-only modes. |
-| `command` | `run_command`: opt-in native shell execution (bash/sh on Unix-like systems, PowerShell/cmd on Windows), bounded by timeout/output limits and started in the host-selected workspace. Commands run with the host user's permissions and are not sandboxed or undoable. |
+| `command` | `run_command`: opt-in native shell execution (bash/sh on Unix-like systems, PowerShell/cmd on Windows), bounded by timeout/output limits and started in the host-selected workspace. Commands run with the host user's permissions and are not sandboxed or undoable. The dangerous-command fence is part of the tool: catastrophic commands (recursive deletion of a filesystem anchor, disk formatting, shutdown) are refused outright; destructive-but-scoped ones (`rm -r <path>`, `git push --force`, `sudo`, piped downloads, PowerShell `iex (irm …)`) need the host's approver, and stdin is classified too when the program runs what it reads. Quote-aware, so a commit message naming a command is not one. A speed bump, not a sandbox. |
 | `download` | `download_file`: streaming HTTP(S) ingress into the workspace — SSRF-guarded (every redirect hop re-validated, all resolved addresses must be globally routable), size-capped, time-budgeted, landed atomically. |
 | `skills` | Markdown skill libraries: flat `SkillLibrary`, package-aware `SkillPackages` with remote registry mirrors, and the `load_skill` tool. |
 | `mcp` | `MCPManager` + `MCPServerConfig`: bridge external MCP servers (stdio or streamable-http) into the registry — `tools/list` pagination followed, a safe env allow-list for spawned servers (never all of `os.environ`), self-healing sessions. |
@@ -123,8 +125,13 @@ await manager.attach(registry)   # registry gains zai__* tools
 Long-lived autonomous loops need guardrails on by default:
 
 - **Path sandboxing** — workspace tools resolve inside the sandbox root;
-  directory walks never follow symlinks, so code executed by `run_code`
-  cannot plant a link to a host file and read it back.
+  directory walks never follow symlinks or Windows junctions, so code
+  executed by `run_code` cannot plant a link to a host file and read it
+  back. Sensitive locations (`.git` internals, `.env`, key and certificate
+  files) are denied to every tool, read or write, unless the host narrows
+  `Workspace(deny=...)`. File I/O is byte-faithful: UTF-8 strictly decoded
+  (a non-UTF-8 file is refused, never rewritten as mojibake) and line
+  endings preserved.
 - **SSRF guard** — `download_file` accepts only globally routable
   http/https addresses, re-validating every redirect hop (cloud metadata
   endpoints included in the rejection set).
@@ -134,10 +141,16 @@ Long-lived autonomous loops need guardrails on by default:
 - **Shell execution is explicit** — `run_command` is an optional host bundle,
   not a default tool. When enabled, commands run with the host user's
   permissions; they are not sandboxed and their side effects cannot be undone.
+  What stands between the model and that authority is the tool's own
+  dangerous-command fence (refuse / ask / run), applied to the command line
+  and to stdin — a speed bump, not a sandbox.
 - **Write serialization** — READ tools run in parallel, every WRITE/META
   tool runs alone in model order: no write races.
 - **Run budgets** — `max_cost` / `max_total_tokens` cut a runaway run
-  short with no further tool execution or model calls.
+  short with no further tool execution or model calls. The ceiling is the
+  run's: a delegation gets what is left after everything spent so far
+  (orchestrator calls, finished delegations, a tool's own side call), and
+  counts its in-flight siblings live.
 
 ## Storage model
 

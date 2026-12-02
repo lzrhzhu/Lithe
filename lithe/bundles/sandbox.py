@@ -6,9 +6,11 @@ Optional bundle. The backend is pluggable:
 - ``bwrap`` (default, Linux): a bubblewrap mount namespace — filesystem and
   network isolated, sibling users' files / /etc / /root / .env secrets invisible,
   and ``--clearenv`` so AUTH_SECRET / *_API_KEY never leak via os.environ.
-- ``none``: runs the interpreter directly with only the secret-free env (NO
-  filesystem/network isolation) — for local dev / tests; never expose untrusted
-  code this way.
+- any other value (``"none"`` / ``"passthrough"``): runs the interpreter
+  directly with only the secret-free env (NO filesystem/network isolation) —
+  for local dev / tests; never expose untrusted code this way. The tool
+  description tells the model and the user exactly that: an unsandboxed run
+  must never be presented as an isolated one.
 
 All config (interpreter, venv, extra binds, timeout) is host-supplied; the
 bundle knows nothing of app.config.
@@ -16,15 +18,17 @@ bundle knows nothing of app.config.
 from __future__ import annotations
 
 import asyncio
+import locale
 import os
 import signal
 import shutil
 import subprocess
 import time
 from pathlib import Path
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 
 from lithe.context import AgentContext
+from lithe.bundles.command import _decode_output, _write_stdin
 from lithe.memory import truncate_tool_result
 from lithe.tools import ToolCategory, ToolRegistry, ToolResult, ToolSpec
 
@@ -66,16 +70,55 @@ def _err_result(msg: str) -> dict:
             "duration": 0.0, "timed_out": False}
 
 
-async def _drain(proc) -> tuple[bytes, bytes]:
-    out = err = b""
-    try:
-        if proc.stdout:
-            out = await proc.stdout.read()
-        if proc.stderr:
-            err = await proc.stderr.read()
-    except Exception:
-        pass
-    return out, err
+class _Capped:
+    """Bounded reader for one child pipe.
+
+    ``communicate()`` buffered everything the child printed, so an infinite
+    ``print`` loop could exhaust host memory inside the timeout. This keeps a
+    first + tail byte window (at most ``cap`` bytes) and the total count, and
+    — unlike a plain ``read()`` — still holds what arrived before a timeout
+    cancellation, so partial output survives the kill.
+    """
+
+    __slots__ = ("stream", "cap", "fallback", "complete", "first", "tail", "total")
+
+    def __init__(self, stream, limit: int, fallback: str | None):
+        self.stream = stream
+        self.cap = max(1, limit)
+        self.fallback = fallback
+        self.complete = b""
+        self.first = b""
+        self.tail = b""
+        self.total = 0
+
+    def feed(self, chunk: bytes) -> None:
+        self.total += len(chunk)
+        if self.first:
+            self.tail = (self.tail + chunk)[-(self.cap - self.cap // 2):]
+        else:
+            self.complete += chunk
+            if len(self.complete) > self.cap:
+                half = self.cap // 2
+                self.first = self.complete[:half]
+                self.tail = self.complete[-(self.cap - half):]
+                self.complete = b""
+
+    async def read_all(self) -> None:
+        while chunk := await self.stream.read(65536):
+            self.feed(chunk)
+
+    def overflowed(self) -> bool:
+        return bool(self.first)
+
+    def text(self, char_cap: int) -> str:
+        """Decoded output; when the window overflowed, the first and tail
+        ``char_cap // 2`` characters around a marker naming the real total."""
+        if not self.first:
+            return _decode_output(self.complete, self.fallback)
+        keep = max(char_cap // 2, 1)
+        marker = f"\n…[输出过长，共 {self.total} 字节，已省略中间部分]…\n"
+        return (_decode_output(self.first, self.fallback)[:keep] + marker
+                + _decode_output(self.tail, self.fallback)[-keep:])
 
 
 async def _kill_tree(proc) -> None:
@@ -140,6 +183,11 @@ class CodeRunner:
         if self.backend == "bwrap":
             return bool(shutil.which("bwrap"))
         return True
+
+    @property
+    def sandboxed(self) -> bool:
+        """True when runs are actually isolated (bwrap present)."""
+        return self.backend == "bwrap" and bool(shutil.which("bwrap"))
 
     async def run_code(self, root, code: str, stdin: str | None = None) -> dict:
         return await self._execute([self.interpreter, "-u", "-c", code], root, stdin)
@@ -208,30 +256,40 @@ class CodeRunner:
         except FileNotFoundError:
             return _err_result(f"执行器未找到: {full[0]}")
 
-        stdin_bytes = (stdin or "").encode() if stdin else None
         timed_out = False
+        # Output is read through bounded windows (see _Capped) instead of
+        # communicate(): memory stays capped no matter how much the child
+        # prints, and what arrived before a timeout is kept. Three bytes per
+        # output character: nothing that fits the char cap is ever cut.
+        cap = max(self.max_output * 3, 4096)
+        fallback = locale.getpreferredencoding(False) if os.name == "nt" else None
+        out_reader = _Capped(proc.stdout, cap, fallback)
+        err_reader = _Capped(proc.stderr, cap, fallback)
+        readers = [asyncio.ensure_future(r.read_all())
+                   for r in (out_reader, err_reader) if r.stream is not None]
+        writer = (asyncio.ensure_future(_write_stdin(proc.stdin, stdin))
+                  if proc.stdin is not None else None)
+        tasks = ([writer] if writer is not None else []) + readers
         try:
-            out_b, err_b = await asyncio.wait_for(
-                proc.communicate(input=stdin_bytes), timeout=self.timeout)
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=self.timeout)
+            await proc.wait()
         except asyncio.TimeoutError:
             timed_out = True
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             await _kill_tree(proc)
             await proc.wait()
-            # A grandchild that escaped the group kill can still hold the
-            # pipe write end; bound the drain so the timeout actually ends
-            # the tool instead of blocking on that grandchild's lifetime.
-            try:
-                out_b, err_b = await asyncio.wait_for(_drain(proc), timeout=5.0)
-            except asyncio.TimeoutError:
-                out_b, err_b = b"", b""
 
         # Head+tail truncation, not head-only: Python prints tracebacks at the
         # END of stderr and results at the END of stdout — cutting the tail
-        # would hide exactly the part the model needs to self-correct.
-        out_text = out_b.decode("utf-8", "replace").replace("\r\n", "\n")
-        err_text = err_b.decode("utf-8", "replace").replace("\r\n", "\n")
-        out = truncate_tool_result(out_text, self.max_output)
-        err = truncate_tool_result(err_text, self.max_output)
+        # would hide exactly the part the model needs to self-correct. An
+        # overflowed window already is that (with the true byte total in its
+        # marker); otherwise the char-level cap below still applies.
+        out_text = out_reader.text(self.max_output).replace("\r\n", "\n")
+        err_text = err_reader.text(self.max_output).replace("\r\n", "\n")
+        out = out_text if out_reader.overflowed() else truncate_tool_result(out_text, self.max_output)
+        err = err_text if err_reader.overflowed() else truncate_tool_result(err_text, self.max_output)
         if timed_out:
             err += f"\n[执行超时（{self.timeout:.0f}s 已终止）]"
         return {"stdout": out, "stderr": err,
@@ -239,13 +297,35 @@ class CodeRunner:
                 "duration": round(time.time() - started, 3), "timed_out": timed_out}
 
 
+def _under_downloads(rel: str, dirs: tuple[str, ...]) -> bool:
+    """True when *rel* (workspace-relative, any slash style) sits under one
+    of the download landing directories — matched case-insensitively, since
+    the filesystem that resolves it may be."""
+    norm = rel.replace("\\", "/").lstrip("/").casefold()
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return any(norm == d.casefold() or norm.startswith(d.casefold() + "/")
+               for d in dirs)
+
+
 def register_code_tools(
     registry: ToolRegistry,
     workspace_for: Callable[[AgentContext], str],
     runner: CodeRunner,
+    *,
+    approver: Callable[[str], Awaitable[bool]] | None = None,
+    download_dirs: tuple[str, ...] = ("downloads",),
 ) -> None:
     """Register ``run_code`` (inline) and ``run_file`` (saved file) tools bound
-    to a host-supplied ``workspace_for(ctx) -> root path``."""
+    to a host-supplied ``workspace_for(ctx) -> root path``.
+
+    ``run_file`` on a file under one of ``download_dirs`` (the download
+    bundle's landing directory by default) needs ``approver``: that file
+    came off the network, and executing it — with the host user's
+    authority on a passthrough backend — is arbitrary downloaded code. With
+    no approver the call is refused with guidance, like every other
+    approval-gated escalation. Pass ``download_dirs=()`` to disable.
+    """
 
     def _format(res: dict) -> ToolResult:
         ok = res["exit_code"] == 0
@@ -272,6 +352,22 @@ def register_code_tools(
         rel = (args.get("path") or "").strip()
         if not rel:
             return ToolResult(False, "缺少 path", "run_file 需要 path。")
+        if download_dirs and _under_downloads(rel, download_dirs):
+            if approver is None:
+                return ToolResult(
+                    False, "需用户审批",
+                    f"{rel} 是下载得到的文件，运行它等同于执行来自网络的代码，"
+                    f"需要用户确认：\n当前没有交互审批通道，请把该文件的作用说明给用户，"
+                    f"由用户决定是否手动运行。")
+            try:
+                allowed = await approver(f"运行下载的文件：{rel}")
+            except Exception:  # noqa: BLE001 — a broken approver denies, never runs
+                return ToolResult(False, "审批失败",
+                                  "审批通道异常，为安全起见文件未执行。")
+            if not allowed:
+                return ToolResult(False, "用户已拒绝",
+                                  f"用户拒绝运行下载的文件：{rel}\n"
+                                  f"请询问用户希望如何处理，不要原样重试。")
         return _format(await runner.run_file(workspace_for(ctx), rel, args.get("stdin")))
 
     # Executing model-written code can mutate the workspace (run_code may
@@ -279,12 +375,22 @@ def register_code_tools(
     # excluded from read-only agent modes and never run in parallel with
     # other tool calls — two run_code invocations racing on the same output
     # file is exactly the write race the runtime's grouping prevents.
+    #
+    # The isolation sentence follows the backend that will actually run: a
+    # passthrough runner used to be described as "沙箱内，禁网" while it ran
+    # with full host-user file and network access.
+    if runner.backend == "bwrap":
+        isolation = ("沙箱内，禁网，" if runner.sandboxed
+                     else "bwrap 沙箱未安装，调用会被拒绝；")
+    else:
+        isolation = ("注意：当前主机没有 bwrap 隔离，代码在普通子进程中以当前用户权限运行，"
+                     "可访问网络和工作区之外的文件，等同于直接在主机上执行 Python；")
     registry.register(
-        ToolSpec("run_code", "运行内联 Python 代码（沙箱内，禁网，超时终止；"
-                             "可能在沙箱内写入文件，故按写工具对待）。"
-                             "注意：代码造成的文件改动不会产生可撤销记录，"
-                             "undo 无法回滚 run_code 的副作用；重要内容请先用 "
-                             "write_file/edit_file 保存，或让代码把产物写到新文件。",
+        ToolSpec("run_code", f"运行内联 Python 代码（{isolation}超时终止；"
+                              "可能写入文件，故按写工具对待）。"
+                              "注意：代码造成的文件改动不会产生可撤销记录，"
+                              "undo 无法回滚 run_code 的副作用；重要内容请先用 "
+                              "write_file/edit_file 保存，或让代码把产物写到新文件。",
                  {"type": "object",
                   "properties": {"code": {"type": "string", "description": "Python 代码"},
                                  "stdin": {"type": "string", "description": "标准输入（可选）"}},
@@ -295,7 +401,9 @@ def register_code_tools(
         run_code)
     registry.register(
         ToolSpec("run_file", "运行工作区内已保存的 Python 文件"
-                             "（同样按写工具对待；其文件改动同样不可撤销）。",
+                             "（同样按写工具对待；其文件改动同样不可撤销）。"
+                             "运行 downloads/ 下下载得到的文件需要用户确认——"
+                             "那等同于执行来自网络的代码。",
                  {"type": "object",
                   "properties": {"path": {"type": "string", "description": "工作区内 .py 相对路径"},
                                  "stdin": {"type": "string", "description": "标准输入（可选）"}},

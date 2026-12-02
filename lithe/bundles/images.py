@@ -344,7 +344,10 @@ def register_image_tools(
                     client, base_url=cfg.base_url, api_key=cfg.api_key,
                     model=cfg.model, messages=messages,
                     attempts=cfg.attempts, sleep_429=cfg.sleep_429,
-                    sleep_err=cfg.sleep_err)
+                    sleep_err=cfg.sleep_err,
+                    # the host's vendor fields and gateway headers, as on
+                    # every loop call
+                    extra_body=cfg.extra_body, extra_headers=cfg.default_headers)
         except Exception as exc:  # noqa: BLE001
             return ToolResult(
                 False, "模型请求失败",
@@ -357,7 +360,11 @@ def register_image_tools(
         cache[key] = answer
         if len(cache) > cache_size:
             cache.popitem(last=False)
-        return ToolResult(True, f"分析 {rel}", answer)
+        usage = result.get("usage")
+        return ToolResult(True, f"分析 {rel}", answer,
+                          # the side call's cost rides the result: the
+                          # runtime accounts it like a loop call
+                          usage=usage if isinstance(usage, dict) and usage else None)
 
     registry.register(
         ToolSpec("analyze_image",

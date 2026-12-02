@@ -156,6 +156,31 @@ async def test_complete_strips_reasoning_from_outbound_messages():
     assert "reasoning" in messages[1]
 
 
+def test_to_result_reads_openrouter_reasoning_and_readable_details():
+    """Non-streamed OpenRouter spells the chain ``reasoning`` (the stream path
+    read it; the non-stream path did not, so no REASONING event ever fired
+    with stream=False). Readable ``reasoning_details`` items are displayed
+    instead of the opaque marker."""
+    r = ChatCompletionsTransport._to_result({"choices": [{"message": {
+        "content": "ans", "reasoning": "readable chain"}, "finish_reason": "stop"}]})
+    assert reasoning_summary_text(r["reasoning"]) == "readable chain"
+    r = ChatCompletionsTransport._to_result({"choices": [{"message": {
+        "content": "ans",
+        "reasoning_details": [
+            {"type": "reasoning.text", "text": "step one", "id": "r1"},
+            {"type": "reasoning.encrypted", "data": "gAAA", "id": "r2"},
+        ], "summary": "s"}, "finish_reason": "stop"}]})
+    assert reasoning_summary_text(r["reasoning"]) == "step one"
+
+
+def test_outbound_strips_reasoning_details_too():
+    from lithe.transports.openai_chat import _chat_outbound
+
+    messages = [{"role": "assistant", "content": "a", "reasoning_details": [{"x": 1}]}]
+    assert _chat_outbound(messages) == [{"role": "assistant", "content": "a"}]
+    assert "reasoning_details" in messages[0]  # caller's list untouched
+
+
 # --- runtime end-to-end: chat reasoning becomes REASONING events ---------------
 
 async def test_chat_transport_reasoning_reaches_events():

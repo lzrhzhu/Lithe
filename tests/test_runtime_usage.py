@@ -208,6 +208,26 @@ def test_computed_cost_cached_prompt():
     assert _computed_cost({"prompt": 3.0}, {}) == 0.0
 
 
+def test_computed_cost_cache_write_premium():
+    """Anthropic bills cache_creation_input_tokens at a premium (1.25x); they
+    are part of prompt_tokens and must not be priced as plain input."""
+    from lithe.runtime import _computed_cost
+
+    u = {"prompt_tokens": 1000, "completion_tokens": 0, "cached_tokens": 500,
+         "cache_write_tokens": 300}
+    p = {"prompt": 3.0, "cached_prompt": 0.3, "cache_write_prompt": 3.75}
+    assert _computed_cost(p, u) == pytest.approx(
+        (200 / 1e6) * 3.0 + (500 / 1e6) * 0.3 + (300 / 1e6) * 3.75)
+    # without a premium price the write bills at the prompt price (over-counting is the safe direction)
+    assert _computed_cost({"prompt": 3.0, "cached_prompt": 0.3}, u) == pytest.approx(
+        (500 / 1e6) * 3.0 + (500 / 1e6) * 0.3)
+    # never more than the prompt it is a part of (clamped to the non-cached rest)
+    assert _computed_cost(p, {**u, "cache_write_tokens": 5000}) == pytest.approx(
+        (500 / 1e6) * 0.3 + (500 / 1e6) * 3.75)
+    LLMConfig(model="m", base_url="x", api_key="k",
+              pricing={"prompt": 3.0, "cache_write_prompt": 3.75})
+
+
 def test_pricing_validation():
     with pytest.raises(ValueError):
         LLMConfig(model="m", base_url="x", api_key="k", pricing={"prompt": -1})

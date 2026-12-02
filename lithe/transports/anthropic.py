@@ -15,18 +15,21 @@ availability over continuity/economy, mirroring the Responses transport.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 from typing import Any
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 
 import httpx
 
 from lithe.transports.base import (
-    TransportResult, _flatten_text, _merge_extra, _to_int, norm_usage,
+    TransportResult, _flatten_text, _merge_extra, _to_int, norm_finish_reason,
+    norm_usage,
 )
 from lithe.wire import (
     _annotate_extra_body, _jitter, _retry_after, _retryable_status,
+    http_error, raise_for_status,
     iter_sse_lines,
 )
 
@@ -47,7 +50,11 @@ _EFFORT_THINKING_BUDGETS = {"low": 2048, "medium": 8192, "high": 16384}
 
 _ANTHROPIC_VERSION = "2023-06-01"
 
-_STOP_REASON_MAP = {"max_tokens": "length", "tool_use": "tool_calls"}
+# Kept for the package's compatibility surface (the name was importable from
+# ``lithe.transports`` before the per-protocol split); the mapping itself
+# lives in :func:`lithe.transports.base.norm_finish_reason`.
+_STOP_REASON_MAP = {"max_tokens": "length", "tool_use": "tool_calls",
+                    "refusal": "content_filter"}
 
 # Prompt-cache marker (5-minute TTL, refreshed on every hit) — the right
 # horizon for a tool loop whose next call is seconds away. Written prefixes
@@ -214,15 +221,19 @@ def _messages_to_anthropic(
             continue
 
         if role == "tool":
-            pending_results.append(
-                {
-                    "type": "tool_result",
-                    "tool_use_id": msg.get("tool_call_id"),
-                    "content": content
-                    if isinstance(content, str)
-                    else _flatten_text(content),
-                }
-            )
+            result_block: dict = {
+                "type": "tool_result",
+                "tool_use_id": msg.get("tool_call_id"),
+                "content": content
+                if isinstance(content, str)
+                else _flatten_text(content),
+            }
+            if msg.get("is_error"):
+                # The runtime marks failed tool results; without the flag
+                # Messages shows a refusal ("非法路径") as a plain result and
+                # the model reads it as success.
+                result_block["is_error"] = True
+            pending_results.append(result_block)
             continue
 
         # A non-tool message after tool results: flush them into their own
@@ -350,7 +361,7 @@ def _blocks_to_result(
         "tool_calls": tool_calls,
         "reasoning": reasoning,
         "usage": norm_usage(usage),
-        "finish_reason": _STOP_REASON_MAP.get(stop_reason or ""),
+        "finish_reason": norm_finish_reason(stop_reason),
     }
 
 
@@ -376,7 +387,7 @@ async def _post_messages(
 ) -> dict:
     """POST to ``{base_url}/messages`` with the shared retry policy."""
     headers = anthropic_headers(api_key, extra_headers)
-    url = f"{base_url}/messages"
+    url = f"{base_url.rstrip('/')}/messages"
     last_exc: Exception | None = None
     for attempt in range(attempts):
         try:
@@ -391,7 +402,7 @@ async def _post_messages(
                 if delay:
                     await asyncio.sleep(delay)
                 continue
-            resp.raise_for_status()
+            raise_for_status(resp)
             data: dict = resp.json()
             if not isinstance(data.get("content"), list):
                 raise ValueError("messages body has no 'content' list")
@@ -493,7 +504,11 @@ class MessagesTransport:
         elif isinstance(system, list) and system:
             last = system[-1]
             if isinstance(last, dict):
-                system[-1] = {**last, "cache_control": dict(_EPHEMERAL)}
+                # a fresh list: this may be the host's own extra_body["system"]
+                # (the merge copies the payload shallowly), and a marker left
+                # in it would keep being sent even after a later downgrade.
+                payload["system"] = marked = list(system)
+                marked[-1] = {**last, "cache_control": dict(_EPHEMERAL)}
                 placed = True
         elif not system and payload.get("tools"):
             tools = list(payload["tools"])
@@ -506,7 +521,9 @@ class MessagesTransport:
         for turn in turns[-2:]:
             blocks = turn.get("content") if isinstance(turn, dict) else None
             if isinstance(blocks, list) and blocks and isinstance(blocks[-1], dict):
-                blocks[-1] = {**blocks[-1], "cache_control": dict(_EPHEMERAL)}
+                turn["content"] = [
+                    *blocks[:-1], {**blocks[-1], "cache_control": dict(_EPHEMERAL)}
+                ]
                 placed = True
         return placed
 
@@ -597,8 +614,26 @@ class MessagesTransport:
         extra_body=None,
         extra_headers=None,
     ) -> TransportResult:
-        """Non-stream call with the 400-degradation pass (see class doc)."""
-        want_reasoning = include_reasoning
+        """Non-stream call with the 400-degradation pass (see class doc).
+
+        ``_cache_control`` is remembered only when the replay WITHOUT the
+        breakpoints actually clears the 400: a 400 with another cause (an
+        ``extra_body`` field, a bad message) used to switch prompt caching
+        off for the rest of the runtime's life. The thinking-drop pass also
+        sends ``thinking: disabled`` — the API requires a thinking block at
+        the start of the assistant turn whenever thinking is on in a tool
+        loop, so dropping the blocks alone could never clear the 400.
+        """
+        # Thinking on means the API requires a thinking block first in
+        # every assistant turn of the tool loop: replaying the blocks is not
+        # optional then, whatever include_reasoning says (the pair
+        # "reasoning_replay=False + thinking" was an unrecoverable 400 the
+        # degradation passes could not diagnose). The thinking-drop pass
+        # below may still turn both off together.
+        want_reasoning = include_reasoning or bool(
+            _EFFORT_THINKING_BUDGETS.get(reasoning_effort or ""))
+        dropped_thinking = False
+        dropped_cache = False
         for _pass in range(3):
             payload = self._payload(
                 messages,
@@ -614,8 +649,11 @@ class MessagesTransport:
             payload = _merge_extra(extra_body, payload)
             payload["model"] = model
             self._finalize(payload)
+            if dropped_thinking:
+                payload["thinking"] = {"type": "disabled"}
             cache_marked = (
-                self._apply_prompt_cache(payload) if self._cache_control else False
+                self._apply_prompt_cache(payload)
+                if self._cache_control and not dropped_cache else False
             )
             try:
                 data = await _post_messages(
@@ -629,19 +667,25 @@ class MessagesTransport:
                     extra_headers=extra_headers,
                     extra_body=extra_body,
                 )
+                if dropped_cache:
+                    # the pass without the breakpoints cleared: the diagnosis
+                    # is proven only now (the earlier pass without thinking
+                    # input still failed), so remember it for this runtime.
+                    self._cache_control = False
                 return _parse_anthropic(data)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code != 400:
                     raise
                 if want_reasoning and self._has_thinking(payload):
                     want_reasoning = False
+                    dropped_thinking = True
                     log.warning(
                         "[messages] retrying without thinking input "
                         "blocks after HTTP 400"
                     )
                     continue
                 if cache_marked:
-                    self._cache_control = False
+                    dropped_cache = True
                     log.warning(
                         "[messages] retrying without prompt-cache "
                         "breakpoints after HTTP 400"
@@ -703,11 +747,11 @@ class MessagesTransport:
         sleep_err: float,
         extra_headers: dict | None = None,
         extra_body: dict | None = None,
-    ) -> AsyncIterator[dict]:
+    ) -> AsyncGenerator[dict, None]:
         """One streamed attempt cycle over an established payload (see
         :meth:`complete_stream`)."""
         headers = anthropic_headers(api_key, extra_headers)
-        url = f"{base_url}/messages"
+        url = f"{base_url.rstrip('/')}/messages"
         last_exc: Exception | None = None
         for attempt in range(attempts):
             delivered = False
@@ -726,15 +770,21 @@ class MessagesTransport:
                             await asyncio.sleep(delay)
                         continue
                     if resp.status_code >= 400:
+                        await resp.aread()
+                        raise http_error(resp)
+                    # A 200 whose body is not SSE is a gateway failure in
+                    # disguise (a JSON error document): fail loudly instead
+                    # of parsing it as zero frames — the chat path's rule.
+                    ctype = str(resp.headers.get("content-type", "")).lower()
+                    if ctype and "text/event-stream" not in ctype:
                         body = (await resp.aread()).decode("utf-8", "replace")
-                        raise httpx.HTTPStatusError(
-                            f"HTTP {resp.status_code}: {body[:200]}",
-                            request=resp.request,
-                            response=resp,
-                        )
+                        raise RuntimeError(
+                            f"messages 流式响应不是 SSE（content-type={ctype}）："
+                            f"{body[:200]}")
                     blocks: dict[int, dict] = {}
                     usage: dict = {}
                     stop_reason = None
+                    saw_stop = False
                     async for event, data_txt in iter_sse_lines(resp):
                         try:
                             data = json.loads(data_txt)
@@ -781,11 +831,24 @@ class MessagesTransport:
                             if isinstance(data.get("usage"), dict):
                                 usage.update(data["usage"])
                         elif etype == "message_stop":
+                            saw_stop = True
                             break
                         elif etype == "error":
                             err = data.get("error") or {}
                             why = err.get("message") or data_txt[:200]
                             raise RuntimeError(f"messages 流错误：{why}")
+                if not saw_stop:
+                    # No terminal event: a relay that closed early (upstream
+                    # failure, proxy timeout). Nothing delivered is a
+                    # retryable failure; a partial answer is marked cut, not
+                    # reported as complete.
+                    if not delivered and not blocks:
+                        raise RuntimeError(
+                            "messages 流在终止事件（message_stop）前结束，且未收到任何内容")
+                    log.warning(
+                        "[messages-stream] stream ended without message_stop; "
+                        "marking the %d delivered blocks as cut", len(blocks))
+                    stop_reason = stop_reason or "stream_cut"
                 yield {
                     "result": _blocks_to_result(
                         [blocks[i] for i in sorted(blocks)], usage, stop_reason
@@ -845,7 +908,16 @@ class MessagesTransport:
         breakpoints) only run while nothing has been delivered — a failure
         after the first delta raises instead (deltas cannot be unsent).
         """
-        want_reasoning = include_reasoning
+        # Thinking on means the API requires a thinking block first in
+        # every assistant turn of the tool loop: replaying the blocks is not
+        # optional then, whatever include_reasoning says (the pair
+        # "reasoning_replay=False + thinking" was an unrecoverable 400 the
+        # degradation passes could not diagnose). The thinking-drop pass
+        # below may still turn both off together.
+        want_reasoning = include_reasoning or bool(
+            _EFFORT_THINKING_BUDGETS.get(reasoning_effort or ""))
+        dropped_thinking = False
+        dropped_cache = False
         for _pass in range(3):
             payload = self._payload(
                 messages,
@@ -861,12 +933,15 @@ class MessagesTransport:
             payload = _merge_extra(extra_body, payload)
             payload["model"] = model
             self._finalize(payload)
+            if dropped_thinking:
+                payload["thinking"] = {"type": "disabled"}
             cache_marked = (
-                self._apply_prompt_cache(payload) if self._cache_control else False
+                self._apply_prompt_cache(payload)
+                if self._cache_control and not dropped_cache else False
             )
             delivered = False
             try:
-                async for part in self._stream_attempts(
+                async with contextlib.aclosing(self._stream_attempts(
                     client,
                     base_url,
                     api_key,
@@ -876,23 +951,27 @@ class MessagesTransport:
                     sleep_err=sleep_err,
                     extra_headers=extra_headers,
                     extra_body=extra_body,
-                ):
-                    if "delta" in part:
-                        delivered = True
-                    yield part
+                )) as stream:
+                    async for part in stream:
+                        if "delta" in part:
+                            delivered = True
+                        yield part
+                if dropped_cache:
+                    self._cache_control = False  # proven: the replay without them cleared
                 return
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code != 400 or delivered:
                     raise
                 if want_reasoning and self._has_thinking(payload):
                     want_reasoning = False
+                    dropped_thinking = True
                     log.warning(
                         "[messages-stream] retrying without thinking "
                         "input blocks after HTTP 400"
                     )
                     continue
                 if cache_marked:
-                    self._cache_control = False
+                    dropped_cache = True
                     log.warning(
                         "[messages-stream] retrying without "
                         "prompt-cache breakpoints after HTTP 400"

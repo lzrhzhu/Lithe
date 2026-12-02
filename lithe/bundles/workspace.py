@@ -16,6 +16,8 @@ from __future__ import annotations
 import asyncio
 import difflib
 import fnmatch
+import functools
+import os
 import re
 import shutil
 import time
@@ -38,20 +40,144 @@ _DEFAULT_IGNORED = frozenset({
     ".mypy_cache", ".ruff_cache",
 })
 
+# Sensitive locations every bundled tool refuses to READ or WRITE unless the
+# host narrows the set. ``ignored`` above is cosmetic — it hides names from
+# listings only, and read_file/search_files reached them anyway: a workspace
+# holding a repo exposed ``.git/config`` (remote URLs with embedded tokens)
+# and a dotenv exposed every API key in it to the model. Patterns are
+# fnmatch-ed (case-insensitively) against EACH path component, so they match
+# at any depth (a nested repo's ``.git`` too); a component in ``allow`` is
+# never denied (``.env.example`` is a template, not a secret).
+_DEFAULT_DENY = frozenset({
+    ".git", ".hg", ".svn",                       # VCS internals
+    ".ssh", ".gnupg", ".aws", ".netrc",          # credential stores
+    ".env", ".env.*",                            # dotenv secrets
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.kdbx",  # keys / certificates
+    "id_rsa*", "id_ed25519*", "id_ecdsa*",       # SSH private keys
+})
+_DEFAULT_DENY_ALLOW = frozenset({
+    ".env.example", ".env.sample", ".env.template", ".env.dist",
+})
+
+
+@functools.lru_cache(maxsize=16)
+def _deny_tables(deny: frozenset[str]) -> tuple[frozenset[str], tuple[str, ...]]:
+    """Split a deny set into literal (set lookup) and wildcard (fnmatch)
+    names so the per-file check on a big tree stays cheap."""
+    exact: set[str] = set()
+    globs: list[str] = []
+    for pat in deny:
+        low = pat.casefold()
+        if any(ch in low for ch in "*?["):
+            globs.append(low)
+        else:
+            exact.add(low)
+    return frozenset(exact), tuple(globs)
+
+# Windows junctions (mount-point reparse points): ``is_symlink()`` is False
+# for them on every Python version, yet ``resolve()`` follows them like a
+# symlink — so a walk that only checks ``is_symlink()`` descends into host
+# directories (``mklink /J`` needs no privilege at all).
+_IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+# How much of an existing file to look at when picking its line terminator.
+_EOL_SNIFF_BYTES = 65536
+
+
+def _is_junction(entry) -> bool:
+    """Is *entry* (a ``os.DirEntry`` or a path) a Windows junction?"""
+    isjunction = getattr(os.path, "isjunction", None)        # Python 3.12+
+    if isjunction is not None:
+        try:
+            return bool(isjunction(
+                entry.path if isinstance(entry, os.DirEntry) else entry))
+        except OSError:
+            return False
+    try:
+        if isinstance(entry, os.DirEntry):
+            # Windows: served from the scandir find data, no extra syscall.
+            st = entry.stat(follow_symlinks=False)
+        else:
+            st = os.lstat(entry)
+    except (OSError, ValueError):
+        return False
+    return getattr(st, "st_reparse_tag", 0) == _IO_REPARSE_TAG_MOUNT_POINT
+
+
+def _is_link(entry) -> bool:
+    """Symlink or junction: anything ``resolve()`` follows but a walk must not."""
+    try:
+        if isinstance(entry, os.DirEntry):
+            if entry.is_symlink():
+                return True
+        elif os.path.islink(entry):
+            return True
+    except OSError:
+        return False
+    return _is_junction(entry)
+
+
+def _sniff_eol(target: Path) -> str | None:
+    """The line terminator *target* already uses (the first one found), or
+    None when the file holds no newline to learn from."""
+    try:
+        with open(target, "rb") as fh:
+            head = fh.read(_EOL_SNIFF_BYTES)
+    except OSError:
+        return None
+    i = head.find(b"\n")
+    if i == -1:
+        return None
+    return "\r\n" if i > 0 and head[i - 1:i] == b"\r" else "\n"
+
+
 _SEARCH_MAX_MATCHES = 50
 _SEARCH_MAX_FILE = 1_000_000     # skip regex-scanning files larger than 1MB
-# A line longer than this is skipped rather than regex-matched: catastrophic
-# backtracking is exponential in the subject, so one huge minified line with
-# an unlucky pattern could otherwise hang the whole event loop (re runs
-# synchronously and cannot be cancelled).
-_SEARCH_MAX_LINE = 10_000
+# A line longer than this is skipped rather than regex-matched: a pattern
+# with several overlapping alternations is polynomial in the subject, and
+# the whole match runs inside one uninterruptible re call.
+_SEARCH_MAX_LINE = 2_000
 # Whole-scan wall budget; exceeded → honest partial result instead of a hang.
 _SEARCH_TIME_BUDGET = 10.0
-_SEARCH_YIELD_EVERY = 2000       # lines between event-loop yields
-_SEARCH_READ_BATCH = 16          # files per asyncio.to_thread read batch
+_SEARCH_CHECK_EVERY = 500        # lines between wall-clock checks (per file)
+_SEARCH_READ_BATCH = 16          # files per asyncio.to_thread scan batch
 _MATCH_LINE_CAP = 200
 _GLOB_MAX_RESULTS = 200
 _DIFF_CAP = 2000
+
+_CLASS_RE = re.compile(r"\[(?:\\.|[^\]\\])*\]")
+_GROUP_RE = re.compile(r"\(([^()]*)\)([*+?]|\{\d+(?:,\d*)?\})?")
+_QUANT_RE = re.compile(r"[*+?]|\{\d+(?:,\d*)?\}")
+# A repetition with no upper bound: the only kind under which a group's own
+# ambiguity can compound. ``(ab){3}`` and ``(a+)?`` are bounded and safe.
+_UNBOUNDED_RE = re.compile(r"[*+]|\{\d+,\}")
+
+
+def _unsafe_pattern(source: str) -> bool:
+    """A quantified group that can match one stretch of text in more than
+    one way — ``(a+)+``, ``(.*)*``, ``(\\w+\\.)*``, ``(a|a)+b``,
+    ``(a|ab)+c`` — the backtracking shapes that go exponential in the
+    subject. Static and conservative: it flags some patterns that are
+    merely polynomial, which costs the model one rewrite."""
+    s = _CLASS_RE.sub("X", re.sub(r"\\.", "X", source))
+    while True:
+        m = _GROUP_RE.search(s)
+        if m is None:
+            return False
+        body, outer = m.group(1), m.group(2)
+        if outer and _UNBOUNDED_RE.fullmatch(outer):
+            if _QUANT_RE.search(body):
+                return True
+            alts = [a.strip() for a in body.split("|")] if "|" in body else []
+            alts = [a for a in alts if a]
+            if len(alts) < len(body.split("|")):
+                return True                        # an empty alternative
+            if any(b.startswith(a)
+                   for i, a in enumerate(alts) for b in alts[i + 1:]):
+                return True                        # ``(a|a)``, ``(a|ab)``: one is the other's prefix
+        if outer:
+            s = s[:m.start()] + "X" + s[m.end():]
+        else:
+            s = s[:m.start()] + body + s[m.end():]
 
 
 @dataclass
@@ -64,40 +190,106 @@ class Workspace:
     layout names). ``max_files`` is the runaway-loop brake on the bundled write
     tools — how many NEW files one run may create through them — never a limit
     on the workspace's pre-existing content (a project workspace may hold any
-    number of the user's own files; see ``_check_run_growth``).
+    number of the user's own files; see ``_check_run_growth``). ``ignored``
+    hides names from listings; ``deny`` (component patterns, see
+    ``_DEFAULT_DENY``) is the enforced one — :meth:`safe_path` refuses those
+    paths for every tool, read or write. Pass ``deny=frozenset()`` to opt out
+    or your own set to narrow it.
+
+    File I/O is byte-faithful: ``read`` decodes UTF-8 strictly (a non-UTF-8
+    file raises instead of turning into replacement characters that a later
+    write would persist) and hands back LF-normalized text; ``write`` restores
+    the line terminator the file already had, so an edit never rewrites the
+    whole file's EOLs (LF files stayed LF on Windows only by luck before).
     """
     root: Path
     max_files: int = 500
     protected_dirs: frozenset[str] = field(default_factory=frozenset)
     ignored: frozenset[str] = field(default_factory=lambda: _DEFAULT_IGNORED)
+    deny: frozenset[str] = field(default_factory=lambda: _DEFAULT_DENY)
 
     def __post_init__(self) -> None:
         self.root = Path(self.root).resolve()
+        self.deny = frozenset(self.deny)
 
     def safe_path(self, rel: str) -> Path:
         rel = (rel or "").strip()
         if rel in ("", ".", "./"):
             return self.root
         rel = rel.lstrip("/\\")
+        raw = rel.replace("\\", "/")
+        # The deny check runs on the resolved path (so 8.3 names, existing
+        # links and `..` cannot spell around it) AND on the components as
+        # typed: for a path that does not exist yet, ``resolve()`` on Windows
+        # keeps the string verbatim while Win32 later drops a trailing dot or
+        # space from every component — ``.git./hooks/x`` is a new file under
+        # ``.git`` once it lands, and ``.env::$DATA`` is ``.env``. Those
+        # spellings are refused outright, on every platform, before anything
+        # is created.
+        if self.is_denied(raw):
+            raise PermissionError(
+                f"受保护路径：{rel} 属于工作区默认拒绝访问的敏感位置"
+                f"（版本库内部 .git/.hg/.svn、.env、密钥与证书文件等）。"
+                f"不要尝试读取或修改它；如确需处理，请向用户说明并由用户操作。")
+        for part in raw.split("/"):
+            if os.name == "nt" and part not in (".", "..") and (
+                    part.endswith((".", " ")) or ":" in part):
+                raise PermissionError(
+                    f"路径被拒绝：{rel} 含有 Windows 会改写的分量（结尾为点或空格、"
+                    f"或带冒号），落盘后指向的位置与字面不同。请改用常规名称。")
         target = (self.root / rel).resolve()
         if target != self.root and self.root not in target.parents:
             raise PermissionError(f"path escapes workspace: {rel}")
+        if self.is_denied(target.relative_to(self.root).as_posix()):
+            raise PermissionError(
+                f"受保护路径：{rel} 属于工作区默认拒绝访问的敏感位置"
+                f"（版本库内部 .git/.hg/.svn、.env、密钥与证书文件等）。"
+                f"不要尝试读取或修改它；如确需处理，请向用户说明并由用户操作。")
         return target
+
+    def is_denied(self, rel_posix: str) -> bool:
+        """Does any component of *rel_posix* (a workspace-relative path) match
+        a ``deny`` pattern and none of the allow-list names?"""
+        if not self.deny:
+            return False
+        exact, globs = _deny_tables(self.deny)
+        for part in rel_posix.split("/"):
+            low = part.casefold()
+            if low in _DEFAULT_DENY_ALLOW:
+                continue
+            if low in exact:
+                return True
+            if globs and any(fnmatch.fnmatchcase(low, g) for g in globs):
+                return True
+        return False
 
     def exists(self, rel: str) -> bool:
         return self.safe_path(rel).exists()
 
     def read(self, rel: str) -> str:
+        """UTF-8 text with LF line endings (the logical form every tool works
+        on). Raises ``UnicodeDecodeError`` (a ``ValueError``) for a file that
+        is not UTF-8 — never mojibake, which a write-back would make
+        permanent."""
         target = self.safe_path(rel)
         if not target.is_file():
             raise FileNotFoundError(rel)
-        return target.read_text(encoding="utf-8", errors="replace")
+        # newline="": no platform translation, so the physical EOLs are seen
+        # (and normalized explicitly) rather than silently rewritten.
+        with open(target, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        return text.replace("\r\n", "\n")
 
     def write(self, rel: str, content: str) -> Path:
         self._check_rel(rel)
         target = self.safe_path(rel)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        # Keep the file's own line terminator; a brand-new file (or one with
+        # no newline yet) takes the platform default, as before.
+        eol = (_sniff_eol(target) if target.is_file() else None) or os.linesep
+        data = content.replace("\r\n", "\n").replace("\n", eol)
+        with open(target, "w", encoding="utf-8", newline="") as fh:
+            fh.write(data)
         return target
 
     def write_bytes(self, rel: str, data: bytes) -> Path:
@@ -128,18 +320,58 @@ class Workspace:
         dst.parent.mkdir(parents=True, exist_ok=True)
         src.rename(dst)
 
-    def walk(self) -> Iterator[tuple[str, Path]]:
-        for p in sorted(self.root.rglob("*")):
-            if any(part in self.ignored for part in p.parts):
+    def _is_ignored(self, p: Path) -> bool:
+        # Test the path RELATIVE to the root: rglob yields absolute paths, and
+        # testing those tested the root's own ancestors too — a workspace
+        # living under a directory named venv/ or .git/ listed as empty.
+        try:
+            parts = p.relative_to(self.root).parts
+        except ValueError:
+            parts = p.parts
+        return any(part in self.ignored for part in parts)
+
+    def _tree(self) -> list[Path]:
+        """Every entry under the root, sorted like ``rglob("*")`` — but the
+        scan never descends into a symlink OR a junction directory. pathlib's
+        rglob skips symlinked dirs yet walks straight through junctions
+        (``is_symlink()`` is False for them), reading host directories the
+        containment check would refuse to serve directly."""
+        out: list[Path] = []
+        stack: list[Path] = [self.root]
+        while stack:
+            try:
+                with os.scandir(stack.pop()) as it:
+                    entries = list(it)
+            except OSError:
                 continue
-            # Never follow symlinks out of the sandbox: model-executed code
-            # (run_code binds the workspace read-write) can plant a link to a
-            # host file; walking it would read host content that safe_path
-            # would refuse to serve directly.
-            if p.is_symlink():
+            for entry in entries:
+                p = Path(entry.path)
+                out.append(p)
+                if _is_link(entry):
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(p)
+                except OSError:
+                    continue
+        out.sort()
+        return out
+
+    def walk(self) -> Iterator[tuple[str, Path]]:
+        # Never follow links (symlinks or junctions) out of the sandbox:
+        # model-executed code (run_code binds the workspace read-write) can
+        # plant one to a host file; walking it would read host content that
+        # safe_path would refuse to serve directly.
+        for p in self._tree():
+            if self._is_ignored(p) or _is_link(p):
                 continue
             if p.is_file():
-                yield p.relative_to(self.root).as_posix(), p
+                rel = p.relative_to(self.root).as_posix()
+                # search/glob read these paths directly: denied names must
+                # not even reach the reader.
+                if self.is_denied(rel):
+                    continue
+                yield rel, p
 
     def list(self, subdirs: tuple[str, ...] = ()) -> list[dict]:
         """List entries; if *subdirs* is given, only those top-level folders are
@@ -158,6 +390,7 @@ class Workspace:
         if not subdirs:
             roots = [self.root]
         out: list[dict] = []
+        tree = self._tree() if roots else []
         for base in roots:
             if not base.is_dir():
                 continue
@@ -165,13 +398,15 @@ class Workspace:
                 rel = base.relative_to(self.root).as_posix()
                 out.append({"path": rel, "type": "dir", "size": 0,
                             "modified": _mtime(base)})
-            for p in sorted(base.rglob("*")):
-                if any(part in self.ignored for part in p.parts):
+            for p in tree:
+                if base != self.root and base not in p.parents:
                     continue
-                if p.is_symlink():
-                    # Same containment rule as walk(): a symlink (file or
-                    # dir) is listed as opaque, never followed. lstat — a
-                    # dangling link must list, not raise.
+                if self._is_ignored(p):
+                    continue
+                if _is_link(p):
+                    # Same containment rule as walk(): a link (file or dir,
+                    # symlink or junction) is listed as opaque, never
+                    # followed. lstat — a dangling link must list, not raise.
                     rel = p.relative_to(self.root).as_posix()
                     out.append({"path": rel, "type": "symlink", "size": 0,
                                 "modified": _mtime(p, follow=False)})
@@ -190,8 +425,7 @@ class Workspace:
         # Counts what the workspace itself sees (ignored dirs excluded), so
         # the number is consistent with walk()/list() instead of counting a
         # venv/node_modules the tools deliberately never look at.
-        return sum(1 for p in self.root.rglob("*")
-                   if not any(part in self.ignored for part in p.parts))
+        return sum(1 for p in self._tree() if not self._is_ignored(p))
 
 
 def _mtime(p: Path, *, follow: bool = True) -> str:
@@ -385,6 +619,25 @@ def _binary_reason(head: bytes) -> str | None:
     return None
 
 
+def _encoding_refusal(rel: str, exc: Exception, *, writing: bool = False) -> ToolResult:
+    """A non-UTF-8 file reached a text tool: refuse, with the way forward.
+
+    Before byte-faithful I/O the file was read as replacement characters and
+    the next write made that permanent (undo restored the mojibake too)."""
+    detail = str(exc).splitlines()[0][:160] if str(exc) else type(exc).__name__
+    if writing:
+        return ToolResult(
+            False, "编码不支持",
+            f"{rel} 不是 UTF-8 编码的文本（{detail}），写入或编辑会把它整个破坏成乱码，已拒绝。"
+            f"write_file/edit_file/apply_patch 只处理 UTF-8 文本。"
+            f"如确需替换该文件：先转码为 UTF-8（run_command/run_code），"
+            f"或删除后用 write_file 重新创建。")
+    return ToolResult(
+        False, "编码不支持",
+        f"{rel} 不是 UTF-8 编码的文本（{detail}），read_file 仅支持 UTF-8，"
+        f"继续读取只会得到乱码。请先转码（如 run_command/run_code）后再读。")
+
+
 def _read_dir(ws: Workspace, target: Path, rel: str, args: dict) -> ToolResult:
     """ls-style ONE-LEVEL listing for read_file on a directory, with the same
     offset/limit paging as file reads. Symlinks list as opaque names (never
@@ -505,6 +758,11 @@ def register_file_tools(
             return ToolResult(False, "文件不存在", f"文件不存在：{rel}")
         except PermissionError as exc:
             return ToolResult(False, "非法路径", str(exc))
+        except ValueError as exc:
+            # UnicodeDecodeError: the sniff above only recognizes BOMs and
+            # control bytes, so a GBK/Latin-1 file lands here. Refuse rather
+            # than feed the model mojibake it would later write back.
+            return _encoding_refusal(rel, exc)
         _apply_revision(ctx, ws, rel, snap)
         offset = args.get("offset")
         limit = args.get("limit")
@@ -540,6 +798,10 @@ def register_file_tools(
         if not rel:
             return ToolResult(False, "缺少 path", "缺少 path 参数。")
         ws = workspace_for(ctx)
+        try:
+            ws.safe_path(rel)  # traversal / deny check up front
+        except PermissionError as exc:
+            return ToolResult(False, "非法路径", str(exc))
 
         def _read_old():
             return ws.read(rel) if ws.exists(rel) else None
@@ -556,7 +818,14 @@ def register_file_tools(
             guard = await asyncio.to_thread(_check_run_growth, ctx, ws, [rel])
             if guard is not None:
                 return guard
-            old = await asyncio.to_thread(_read_old)
+            try:
+                old = await asyncio.to_thread(_read_old)
+            except PermissionError as exc:
+                return ToolResult(False, "非法路径", str(exc))
+            except ValueError as exc:
+                # Overwriting a non-UTF-8 file with UTF-8 text would destroy
+                # it (and undo would restore mojibake): refuse instead.
+                return _encoding_refusal(rel, exc, writing=True)
             try:
                 await asyncio.to_thread(ws.write, rel, content)
             except (PermissionError, ValueError, RuntimeError) as exc:
@@ -593,6 +862,8 @@ def register_file_tools(
                 return ToolResult(False, "文件不存在", f"文件不存在：{rel}")
             except PermissionError as exc:
                 return ToolResult(False, "非法路径", str(exc))
+            except ValueError as exc:
+                return _encoding_refusal(rel, exc, writing=True)
             stale = await asyncio.to_thread(_check_fresh, ctx, ws, rel)
             if stale is not None:
                 return stale
@@ -678,6 +949,15 @@ def register_file_tools(
             rx = re.compile(source, flags)
         except re.error as exc:
             return ToolResult(False, "正则无效", f"pattern 不是合法正则：{exc}")
+        if _unsafe_pattern(source):
+            # Backtracking blow-up is exponential in the *pattern*, not the
+            # line: ``(a+)+$`` against one line of ``a`` never returns, no
+            # line cap or time budget can interrupt a single re call, and a
+            # stuck match used to freeze every run in the process.
+            return ToolResult(False, "正则过于复杂", (
+                "pattern 含嵌套量词（形如 (a+)+ / (.*)*），最坏情况下回溯是指数级的，"
+                "会卡住整个进程，已拒绝。请简化：用字符类或单个量词替代重复分组，"
+                "例如 [\\w.]+ 代替 (\\w+\\.)*。"))
         context = args.get("context") or 0
         limit = args.get("limit") or 0
         try:
@@ -710,7 +990,9 @@ def register_file_tools(
         out: list[str] = []          # display lines (matches + context)
         hit_total = 0                # matching LINES (what limit caps)
         truncated = False
-        deadline = time.monotonic() + _SEARCH_TIME_BUDGET
+        # perf_counter, not monotonic: on Windows the latter ticks every ~15 ms,
+        # so a just-set deadline can read as still in the future.
+        deadline = time.perf_counter() + _SEARCH_TIME_BUDGET
         scanned = skipped_binary = skipped_big = skipped_long = 0
         out_of_time = False
 
@@ -759,46 +1041,71 @@ def register_file_tools(
             except OSError:
                 return "os", None
 
+        def _scan_entry(p: Path, rx: re.Pattern[str], cap: int):
+            """One file, read AND matched here — off the event loop.
+
+            ``re`` runs synchronously and a single call cannot be
+            interrupted, so the match used to run on the loop thread and a
+            slow pattern stalled every concurrent run (and the tool timeout
+            could never fire). In a worker the worst case costs one thread.
+            Returns ``(tag, lines, hits, out_of_time, long_lines)``: ``tag``
+            is a skip reason (``big`` / ``os`` / ``bin``) or ``""``;
+            ``hits`` carries at most ``cap + 1`` line numbers — one past
+            the display cap, so "more matches than shown" is provable.
+            """
+            tag, text = _read_entry(p)
+            if tag:
+                return tag, [], [], False, 0
+            if time.perf_counter() > deadline:
+                return "", [], [], True, 0      # checked per file, not only per N lines
+            if "\x00" in text[:1024]:
+                return "bin", [], [], False, 0
+            lines = text.splitlines()
+            hits: list[int] = []
+            long_lines = 0
+            for lineno, line in enumerate(lines, 1):
+                if len(line) > _SEARCH_MAX_LINE:
+                    long_lines += 1
+                    continue
+                if lineno % _SEARCH_CHECK_EVERY == 0 and time.perf_counter() > deadline:
+                    return "", lines, hits, True, long_lines
+                if rx.search(line):
+                    hits.append(lineno)
+                    if len(hits) > cap:
+                        break
+            return "", lines, hits, False, long_lines
+
         # The tree walk materializes off the loop (walk() sorts the whole
         # rglob before yielding anything, so nothing is lost vs. lazy scan),
-        # then files are read in thread batches: a slow disk never stalls
-        # concurrent runs, and the awaits between batches keep the tool
-        # timeout responsive.
+        # then files are read and matched in thread batches: a slow disk —
+        # or an unlucky pattern — never stalls concurrent runs, and the
+        # awaits between batches keep the tool timeout responsive.
         entries = await asyncio.to_thread(_collect)
         scanned = len(entries)
         for start in range(0, len(entries), _SEARCH_READ_BATCH):
             batch = entries[start:start + _SEARCH_READ_BATCH]
-            texts = await asyncio.gather(
-                *[asyncio.to_thread(_read_entry, p) for _, p in batch])
-            for (rel, _p), (tag, text) in zip(batch, texts, strict=True):
+            scanned_files = await asyncio.gather(
+                *[asyncio.to_thread(_scan_entry, p, rx, max_matches)
+                  for _, p in batch])
+            for (rel, _p), (tag, lines, hits, late, long_lines) in zip(
+                    batch, scanned_files, strict=True):
                 if tag == "big":
                     skipped_big += 1
                     continue
-                if tag == "os":
-                    continue
-                if "\x00" in text[:1024]:
+                if tag == "bin":
                     skipped_binary += 1
                     continue
-                lines = text.splitlines()
-                hits: list[int] = []
-                for lineno, line in enumerate(lines, 1):
-                    if (lineno % _SEARCH_YIELD_EVERY == 0
-                            and time.monotonic() > deadline):
-                        out_of_time = True
-                        break
-                    if len(line) > _SEARCH_MAX_LINE:
-                        skipped_long += 1
-                        continue
-                    if rx.search(line):
-                        if hit_total >= max_matches:
-                            truncated = True
-                            break
-                        hits.append(lineno)
-                        hit_total += 1
-                if hits:
-                    _emit(rel, lines, hits)
-                if out_of_time or truncated:
-                    break
+                if tag == "os":
+                    continue
+                skipped_long += long_lines
+                shown = hits[:max(0, max_matches - hit_total)]
+                hit_total += len(shown)
+                if len(shown) < len(hits):
+                    truncated = True   # more matches than the display cap allows
+                if shown:
+                    _emit(rel, lines, shown)
+                if late:
+                    out_of_time = True
             if out_of_time or truncated:
                 break
         if not out:
@@ -821,11 +1128,10 @@ def register_file_tools(
         if out_of_time:
             notes.append("已达扫描时间上限，结果可能不完整；请用 dir/glob 收窄范围")
         if skipped_long:
-            notes.append(f"跳过 {skipped_long} 条超长行（>10k 字符）")
+            notes.append(f"跳过 {skipped_long} 条超长行（>{_SEARCH_MAX_LINE // 1000}k 字符）")
         if notes:
             body += "\n…（" + "；".join(notes) + "）"
         return ToolResult(True, f"{hit_total} 处匹配", f"匹配结果：\n{body}")
-
     async def glob_files(ctx, args):
         pattern = (args.get("pattern") or "").strip()
         if not pattern:

@@ -449,3 +449,253 @@ async def test_chat_transport_passes_multimodal_content_verbatim():
     await t.complete(client, base_url="http://gw", api_key="k", model="m",
                      messages=[{"role": "user", "content": content}])
     assert client.posts[0]["json"]["messages"][0]["content"] == content
+
+
+# -- stream failure honesty ---------------------------------------------------
+
+
+async def _stream(t, client, **kw):
+    return await drain(t.complete_stream(
+        client, base_url="http://gw", api_key="k", model="m",
+        messages=[{"role": "user", "content": "hi"}], **kw))
+
+
+async def test_chat_stream_in_band_error_frame_raises_instead_of_empty_success():
+    """OpenRouter-style relays report a provider failure as an in-band
+    {"error": ...} frame followed by [DONE]. It carries no choices, so the
+    old `if not choices: continue` turned a gateway error into an empty
+    'success' that the runtime then diagnosed as empty_response."""
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return sse(['data: {"error":{"message":"Provider returned error","code":502}}\n\n',
+                    "data: [DONE]\n\n"])
+
+    async with mock_client(handler) as client:
+        t = ChatCompletionsTransport()
+        with pytest.raises(RuntimeError, match="Provider returned error"):
+            await _stream(t, client, attempts=3)
+    assert len(calls) == 3, "a failure before the first delta is retried"
+
+
+async def test_chat_stream_in_band_error_after_a_delta_is_not_retried():
+    calls = []
+
+    def handler(request):
+        calls.append(1)
+        return sse([
+            'data: {"choices":[{"delta":{"content":"partial"},"index":0}]}\n\n',
+            'data: {"error":{"message":"upstream died"}}\n\n', "data: [DONE]\n\n"])
+
+    async with mock_client(handler) as client:
+        t = ChatCompletionsTransport()
+        with pytest.raises(RuntimeError, match="upstream died"):
+            await _stream(t, client, attempts=3)
+    assert len(calls) == 1, "deltas already sent: no retry"
+
+
+async def test_chat_stream_non_sse_body_is_not_parsed_as_zero_chunks():
+    """A 200 whose body is a JSON document (a gateway that ignores stream=true
+    or reports the failure in the body) must fail loudly, not come back as an
+    empty completion."""
+    async with mock_client(lambda req: httpx.Response(
+            200, json={"error": {"message": "streaming disabled"}},
+            headers={"content-type": "application/json"})) as client:
+        t = ChatCompletionsTransport()
+        with pytest.raises(RuntimeError, match="不是 SSE"):
+            await _stream(t, client)
+    # no content-type at all (some proxies) keeps the lenient SSE path
+    async with mock_client(lambda req: sse(_CHAT_FRAMES)) as client:
+        deltas, result = await _stream(ChatCompletionsTransport(), client)
+    assert deltas == ["Hel", "lo"] and result["content"] == "Hello"
+
+
+async def test_chat_stream_400_that_never_clears_keeps_include_usage():
+    """The downgrade used to be remembered BEFORE the retry: one unrelated 400
+    (an extra_body field, a bad message) switched in-stream usage off for the
+    rest of the transport's life. It is remembered only once proven."""
+    calls = []
+
+    def handler(request):
+        calls.append(json.loads(request.content))
+        return httpx.Response(400, text="unknown parameter: seed")
+
+    t = ChatCompletionsTransport()
+    async with mock_client(handler) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await _stream(t, client, extra_body={"seed": 7})
+    assert len(calls) == 2, "one replay, then the failure stands"
+    assert t._include_usage is True
+    # so the next call still asks for usage up front
+    def ok_handler(request):
+        calls.append(json.loads(request.content))
+        return sse(_CHAT_FRAMES)
+
+    async with mock_client(ok_handler) as client:
+        await _stream(t, client)
+    assert len(calls) == 3 and "stream_options" in calls[0] and "stream_options" in calls[-1]
+
+
+async def test_chat_stream_host_stream_options_merge_and_survive_downgrade():
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if body["stream_options"].get("include_usage"):
+            return httpx.Response(400, text="include_usage unsupported")
+        return sse(_CHAT_FRAMES)
+
+    t = ChatCompletionsTransport()
+    async with mock_client(handler) as client:
+        deltas, result = await _stream(
+            t, client, extra_body={"stream_options": {"include_obfuscation": False}})
+    assert result["content"] == "Hello"
+    # merged per key (the host's sibling key was previously clobbered)...
+    assert requests[0]["stream_options"] == {"include_usage": True,
+                                              "include_obfuscation": False}
+    # ...and only the internal key leaves on the downgrade
+    assert requests[1]["stream_options"] == {"include_obfuscation": False}
+    assert t._include_usage is False
+
+
+async def test_chat_max_tokens_renamed_for_reasoning_models():
+    """OpenAI's reasoning models reject the chat-era ``max_tokens`` with a 400
+    naming ``max_completion_tokens``; the transport replays in that spelling
+    and remembers it once the replay clears."""
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if "max_tokens" in body:
+            return httpx.Response(400, json={"error": {"message":(
+                "Unsupported parameter: 'max_tokens' is not supported with "
+                "this model. Use 'max_completion_tokens' instead.")}})
+        return httpx.Response(200, json={"choices": [{"message": {
+            "content": "ok"}, "finish_reason": "stop"}]})
+
+    t = ChatCompletionsTransport()
+    async with mock_client(handler) as client:
+        r = await t.complete(client, base_url="http://gw", api_key="k", model="o9",
+                             messages=[{"role": "user", "content": "hi"}],
+                             max_tokens=50)
+        assert r["content"] == "ok"
+    assert requests[0]["max_tokens"] == 50 and "max_completion_tokens" not in requests[0]
+    assert requests[1]["max_completion_tokens"] == 50 and "max_tokens" not in requests[1]
+    # remembered: the next call sends the accepted spelling up front
+    async with mock_client(handler) as client:
+        await t.complete(client, base_url="http://gw", api_key="k", model="o9",
+                         messages=[{"role": "user", "content": "hi"}],
+                         max_tokens=50)
+    assert len(requests) == 3 and "max_completion_tokens" in requests[2]
+    # a 400 that does not name the field is not a rename request
+    t2 = ChatCompletionsTransport()
+    async with mock_client(lambda req: httpx.Response(400, text="bad messages")) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await t2.complete(client, base_url="http://gw", api_key="k", model="o9",
+                              messages=[{"role": "user", "content": "hi"}],
+                              max_tokens=50)
+    assert t2._max_tokens_field == "max_tokens"
+
+
+async def test_base_url_trailing_slash_does_not_double_up():
+    client = CaptureClient({"choices": [{"message": {"content": "ok"},
+                                         "finish_reason": "stop"}]})
+    await ChatCompletionsTransport().complete(
+        client, base_url="http://gw/v1/", api_key="k", model="m",
+        messages=[{"role": "user", "content": "hi"}])
+    assert client.posts[0]["url"] == "http://gw/v1/chat/completions"
+
+
+# -- stream truncation honesty ---------------------------------------------------
+
+
+async def test_chat_stream_without_done_marks_delivered_content_as_cut():
+    """A relay that closes the stream without [DONE] (upstream failure, proxy
+    timeout) used to hand its partial content over as a complete answer."""
+    async with mock_client(lambda req: sse([
+            'data: {"choices":[{"delta":{"content":"partial ans"}}]}\n\n'])) as client:
+        deltas, result = await _stream(ChatCompletionsTransport(), client)
+    assert deltas == ["partial ans"] and result["content"] == "partial ans"
+    assert result["finish_reason"] == "stream_cut"
+
+
+async def test_chat_stream_without_done_or_content_is_retryable():
+    async with mock_client(lambda req: sse([])) as client:
+        with pytest.raises(RuntimeError, match=r"\[DONE\]"):
+            await _stream(ChatCompletionsTransport(), client)
+
+
+async def test_chat_stream_finish_reason_without_done_still_counts_as_complete():
+    async with mock_client(lambda req: sse([
+            'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'])) as client:
+        _, result = await _stream(ChatCompletionsTransport(), client)
+    assert result["finish_reason"] == "stop"
+
+
+# -- error bodies and URLs -------------------------------------------------------
+
+
+async def test_fatal_error_carries_the_gateway_body_and_a_query_free_url():
+    def handler(request):
+        return httpx.Response(401, json={"error": {"message":
+                                                    "Incorrect API key provided: sk-a***"}})
+
+    async with mock_client(handler) as client:
+        with pytest.raises(httpx.HTTPStatusError) as ei:
+            await chat_completion(client, base_url="http://gw/v1?key=SECRET",
+                                  api_key="k", model="m", messages=[])
+    text = str(ei.value)
+    assert "Incorrect API key provided" in text
+    assert "SECRET" not in text, "the query string never reaches an error message"
+    assert "[http://gw/v1]" in text
+
+
+async def test_redirect_is_diagnosed_not_followed():
+    def handler(request):
+        return httpx.Response(301, headers={"Location": "https://other.example/v1/chat/completions"})
+
+    async with mock_client(handler) as client:
+        with pytest.raises(httpx.HTTPStatusError, match="redirect to https://other.example"):
+            await chat_completion(client, base_url="http://gw/v1", api_key="k",
+                                  model="m", messages=[])
+
+
+# -- merge rules and shapes ------------------------------------------------------
+
+
+async def test_extra_body_cannot_replace_model_or_messages():
+    requests = []
+
+    def handler(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json=_ok_body())
+
+    async with mock_client(handler) as client:
+        await ChatCompletionsTransport().complete(
+            client, base_url="http://gw", api_key="k", model="real-model",
+            messages=[{"role": "user", "content": "real task"}],
+            extra_body={"model": "other-model", "messages": [], "top_p": 0.5})
+    body = requests[0]
+    assert body["model"] == "real-model" and body["messages"] == [{"role": "user", "content": "real task"}]
+    assert body["top_p"] == 0.5
+
+
+def test_to_result_flattens_block_list_content():
+    res = ChatCompletionsTransport._to_result(
+        {"choices": [{"message": {"content": [{"type": "text", "text": "block"}]}}]})
+    assert res["content"] == "block"
+
+
+def test_chat_outbound_strips_the_failed_result_flag():
+    from lithe.transports.openai_chat import _chat_outbound
+
+    out = _chat_outbound([
+        {"role": "tool", "tool_call_id": "c1", "content": "非法路径", "is_error": True},
+        {"role": "tool", "tool_call_id": "c2", "content": "fine"},
+    ])
+    assert out == [{"role": "tool", "tool_call_id": "c1", "content": "非法路径"},
+                   {"role": "tool", "tool_call_id": "c2", "content": "fine"}]

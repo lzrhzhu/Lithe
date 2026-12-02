@@ -525,18 +525,64 @@ class CommandRunner:
 # can't prove it dangerous. Only unambiguous catastrophes are denied.
 
 
+def _norm_target(target: str) -> str:
+    """Normalize a path token the way the anchor table is spelled."""
+    t = target.strip().strip("'\"").lower()
+    # `/./` and doubled separators name the same directory: ``rm -rf /./``
+    # and ``rm -rf //usr`` are the anchors with a disguise on.
+    t = re.sub(r"/\./", "/", re.sub(r"/{2,}", "/", t)).rstrip("/\\")
+    t = t[:-2] if t.endswith("/*") or t.endswith("\\*") else t
+    if t.startswith("${") and t.endswith("}"):
+        t = "$" + t[2:-1]        # ${HOME} / ${home} spell the same anchor as $HOME
+    return t
+
+
+# Filesystem anchors whose recursive deletion is catastrophic.
+_ANCHORS = frozenset({
+    "",  # bare "/" or "c:\" after stripping separators
+    ".", "..", "*", "$home", "~", "~/", "%systemdrive%", "$env:systemdrive",
+    "/etc", "/usr", "/var", "/boot", "/bin", "/sbin", "/lib", "/lib64",
+    "/opt", "/home", "/root", "/users", "/srv", "/windows", "/system32",
+    "/program files", "/programdata", "/program files (x86)",
+    "c:", "d:", "e:", "c:/users", "c:/windows",
+})
+
+# Every other drive root (``F:\``), a UNC share root and the ``\\?\`` /
+# ``\\.\`` device spellings — enumerating them in the table would only fall
+# behind the alphabet.
+_ANY_ROOT = re.compile(
+    r"^(?:[a-z]:|\\\\\?\\[a-z]:|\\\\\.\\[a-z]:|\\\\[^\\]+\\[^\\]+)$")
+
+
 def _anchor(target: str) -> bool:
     """True for filesystem anchors whose recursive deletion is catastrophic."""
-    t = target.strip().strip("'\"").rstrip("/\\").lower()
-    t = t[:-2] if t.endswith("/*") or t.endswith("\\*") else t
-    return t in {
-        "",  # bare "/" or "c:\" after stripping separators
-        ".", "..", "*", "$home", "~", "~/",
-        "/etc", "/usr", "/var", "/boot", "/bin", "/sbin", "/lib", "/lib64",
-        "/opt", "/home", "/root", "/users", "/srv", "/windows", "/system32",
-        "/program files", "/programdata", "/program files (x86)",
-        "c:", "d:", "e:", "c:/users", "c:/windows",
-    }
+    t = _norm_target(target)
+    return t in _ANCHORS or _ANY_ROOT.match(t) is not None
+
+
+# ``find`` rooted at a filesystem or home anchor with a mutating action:
+# ``find / -delete``, ``find ~ -exec rm``. A scoped find (``find . -delete``)
+# is ordinary cleanup and stays unflagged.
+_FIND_ROOT = re.compile(r"(?:^|[;&|(]\s*)find\s+(\S+)")
+_FIND_ACTION = re.compile(r"\s-(?:delete|exec|execdir)\b")
+_SCOPED_FIND_ROOTS = frozenset({".", "..", "*", "~/"})
+
+
+def _find_verdict(text: str) -> str | None:
+    m = _FIND_ROOT.search(text)
+    if m is None or _FIND_ACTION.search(text) is None:
+        return None
+    return None if _norm_target(m.group(1)) in _SCOPED_FIND_ROOTS else "approve"
+
+
+def _ps_recursive(f: str) -> bool:
+    """PowerShell ``-Recurse`` in every legal spelling: the switch itself, a
+    prefix (``-Rec`` / ``-Recurs`` — PowerShell completes parameter names,
+    so ``-Rec`` is the real thing), ``-Recurse:$true``, or the ``-r`` alias."""
+    if not f.startswith("-"):
+        return False
+    name = f.split(":", 1)[0]
+    return name == "-r" or (len(name) >= 4 and "-recurse".startswith(name))
 
 
 # (command word, recursion flag test) for the recursive-deleter family.
@@ -544,50 +590,109 @@ def _anchor(target: str) -> bool:
 # /s instead of -r — one table covers every dialect.
 _DELETERS: dict[str, Callable[[str], bool]] = {
     "rm": lambda f: "recursive" in f or ("-" in f and not f.startswith("--")
-                                         and "r" in f),
-    "remove-item": lambda f: "recurse" in f or f in ("-r", "-r:"),
-    "ri": lambda f: "recurse" in f or f in ("-r", "-r:"),
+                                          and "r" in f),
+    "remove-item": _ps_recursive,
+    "ri": _ps_recursive,
     "rd": lambda f: f in ("/s", "/s:"),
     "rmdir": lambda f: f in ("/s", "/s:"),
     "del": lambda f: f in ("/s", "/s:"),
     "erase": lambda f: f in ("/s", "/s:"),
     "chmod": lambda f: "recursive" in f or ("-" in f and not f.startswith("--")
-                                            and "r" in f),
+                                             and "r" in f),
     "chown": lambda f: "recursive" in f or ("-" in f and not f.startswith("--")
-                                            and "r" in f),
+                                             and "r" in f),
 }
 
 # command-position prefix: start of string or after a separator
 _CMDPOS = r"(?:^|[;&|(]\s*)"
 
+_GIT_PREFIX = r"(?:-C\s+\S+\s+|-c\s+\S+\s+)*"
+_BLOCK_DEVICE = r"(?:sd|hd|vd|xvd|nvme|disk|mmcblk|md|dm-)"
+
+# Catastrophes named by their command word. These run on the quote-masked
+# text: a quoted string is data, so ``git commit -m "wip & shutdown
+# handling"`` names no command. (A script handed to ``bash -c`` is unquoted
+# and re-segmented on its own, so ``bash -c "mkfs /dev/sda"`` is still seen.)
 _DENY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(re.compile(p) for p in (
     rf"{_CMDPOS}(?:sudo\s+|doas\s+)?mkfs(?:\.\w+)?\b",
     rf"{_CMDPOS}(?:sudo\s+|doas\s+)?mke2fs\b",
-    rf"{_CMDPOS}(?:sudo\s+|doas\s+)?dd\b[^|]*\bof=/dev/",
     rf"{_CMDPOS}(?:sudo\s+|doas\s+)?(?:shutdown|reboot|halt|poweroff)\b",
-    rf"{_CMDPOS}(?:sudo\s+|doas\s+)?(?:halt|poweroff)\b",
-    r":\(\)\s*\{.*\}.*;",          # bash fork bomb, whitespace-insensitive
-    r"%0\s*\|\s*%0",               # cmd fork bomb
-    r">\s*/dev/(?:sd|hd|nvme|disk)",
+    rf"{_CMDPOS}(?:sudo\s+|doas\s+)?(?:stop-computer|restart-computer)\b",
+    rf"{_CMDPOS}(?:format-volume|clear-disk)\b",
     rf"{_CMDPOS}format\s+[a-z]:",
     rf"{_CMDPOS}diskpart\b",
     rf"{_CMDPOS}cipher\s+/w",
-    rf"{_CMDPOS}reg\s+delete\s+(?:hklm|hkey_local_machine)\b[^|]*\s/f\b",
+    rf"{_CMDPOS}(?:blkdiscard|wipefs)\b",
+))
+# Catastrophes that read their *arguments* (a device path, a registry hive):
+# the argument is often quoted, so these run on the verbatim text.
+_RAW_DENY_PATTERNS: tuple[re.Pattern[str], ...] = tuple(re.compile(p) for p in (
+    r":\(\)\s*\{.*\}.*;",          # bash fork bomb, whitespace-insensitive
+    r"%0\s*\|\s*%0",               # cmd fork bomb
+    rf">\s*[\"']?/dev/{_BLOCK_DEVICE}",
+    rf"{_CMDPOS}tee\s+(?:-a\s+)?[\"']?/dev/{_BLOCK_DEVICE}",
+    rf"{_CMDPOS}(?:sudo\s+|doas\s+)?dd\b[^|]*\bof=[\"']?(?:/dev/|\\\\\.\\)",
+    rf"{_CMDPOS}reg\s+delete\s+[\"']?(?:hklm|hkey_local_machine)\b[^|]*\s/f\b",
 ))
 
 _APPROVE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(re.compile(p) for p in (
     rf"{_CMDPOS}(?:sudo|doas)\b",
-    rf"{_CMDPOS}git\s+push\b[^|]*?(\s-f\b|\s--force(?!-with-lease)\b)",
-    rf"{_CMDPOS}git\s+reset\s+--hard\b",
-    rf"{_CMDPOS}git\s+clean\s+-\w*f\w*\b",
-    rf"{_CMDPOS}git\s+(?:checkout|restore)\s+(?:--\s*)?\.",
+    rf"{_CMDPOS}git\s+{_GIT_PREFIX}push\b[^|]*?(\s-f\b|\s--force(?!-with-lease)\b|\s\+[\w./:+-]+)",
+    rf"{_CMDPOS}git\s+{_GIT_PREFIX}reset\s+--hard\b",
+    rf"{_CMDPOS}git\s+{_GIT_PREFIX}clean\s+-\w*f\w*\b",
+    rf"{_CMDPOS}git\s+{_GIT_PREFIX}(?:checkout|restore)\s+(?:--\s*)?\.",
+    rf"{_CMDPOS}git\s+{_GIT_PREFIX}checkout\s+\S+\s+--\s*\.",
+    rf"{_CMDPOS}git\s+{_GIT_PREFIX}restore\s+(?:--\S+\s+)*\.",
+    rf"{_CMDPOS}git\s+{_GIT_PREFIX}(?:stash\s+(?:drop|clear)|reflog\s+expire|gc\b[^|]*--prune=now)\b",
     rf"{_CMDPOS}kill\s+-9\b",
+    rf"{_CMDPOS}(?:stop-process|spps|kill)\s+-name\b",
     rf"{_CMDPOS}(?:killall|pkill)\b",
     rf"{_CMDPOS}taskkill\b[^|]*\s/f\b",
     rf"{_CMDPOS}shred\b",
     rf"{_CMDPOS}crontab\s+-r\b",
-    r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\b",
     rf"{_CMDPOS}truncate\s+-s\s*0\b[^|]*\s/",
+    # remote / piped code: the download-and-run idioms, every shell spelling
+    r"\b(?:curl|wget)\b[^|]*\|\s*(?:sudo\s+)?(?:/bin/|/usr/bin/env\s+)?(?:ba|z|da)?sh\b",
+    r"\b(?:curl|wget)\b[^|]*\|\s*(?:python\d?|perl|ruby|node|php)\b",
+    r"\|\s*(?:sudo\s+)?(?:ba|z|da)?sh\s*$|\|\s*(?:python\d?|perl|ruby|node|php)\s+-?\s*$",
+    # the recursion sits upstream of the pipeline
+    r"-\s*recurse\b[^|\n]*\|\s*(?:remove-item|rm|ri|del|erase)\b",
+    # mirrors, boot config, restore points, broad kills by name
+    rf"{_CMDPOS}robocopy\b[^|]*\s/(?:mir|purge)\b",
+    rf"{_CMDPOS}rsync\b[^|]*--delete\b",
+    rf"{_CMDPOS}vssadmin\s+delete\s+shadows\b",
+    rf"{_CMDPOS}bcdedit\b[^|]*\s/(?:set|delete|copy|create|import|default)\b",
+    # accounts and persistence: a new login, a new autostart entry
+    rf"{_CMDPOS}net\s+(?:user|localgroup)\b[^|]*\s/add\b",
+    rf"{_CMDPOS}(?:useradd|adduser|chpasswd|passwd)\b",
+    rf"{_CMDPOS}usermod\b[^|]*\s-[a-z]*[agg][a-z]*\b",
+    rf"{_CMDPOS}reg\s+add\b[^|]*\\run\b",
+    rf"{_CMDPOS}schtasks\s+/create\b",
+    rf"{_CMDPOS}(?:new-service|sc\s+create)\b",
+    # any writer aimed at a system location
+    r"(?:>|>>|\btee\b|\bset-content\b|\bout-file\b|\badd-content\b|\bnew-item\b)"
+    r"\s*[\"']?(?:/etc/|/boot/|/root/\.ssh/|~/?\.ssh/|\$home/\.ssh/|"
+    r"c:[\\/]windows[\\/]|%systemroot%|\$env:windir)",
+))
+
+# ``iex`` on its own is just how PowerShell runs a computed string; paired
+# with a download (a URL, a web cmdlet, WebClient) it is the Windows
+# ``curl | sh``.
+_IEX = re.compile(rf"{_CMDPOS}(?:iex|invoke-expression)\b")
+_WEB_FETCH = re.compile(
+    r"https?://|\b(?:irm|iwr|invoke-webrequest|invoke-restmethod|"
+    r"downloadstring|downloadfile|downloaddata|webclient)\b")
+
+# Calls inside an inline script (``python -c``, ``node -e``, ``iex``) that
+# the classifier cannot follow: process spawning and the tree-removal
+# primitives. Asking is the only honest verdict for code it cannot read.
+_SCRIPT_APPROVE_PATTERNS: tuple[re.Pattern[str], ...] = tuple(re.compile(p) for p in (
+    r"\bchild_process\b",
+    r"(?<![.\w])(?:execsync|execfilesync|spawn|spawnsync|system|popen)\s*\(",
+    r"\bos\.(?:system|remove|unlink|rmdir)\b",
+    r"(?:shutil\.)?rmtree\s*\(",
+    r"__import__\s*\(\s*[\"']os[\"']",
+    r"\bsubprocess\b",
 ))
 
 
@@ -595,7 +700,8 @@ def _deleter_verdict(norm: str) -> str | None:
     """Verdict for the recursive-deleter family (rm / rd / Remove-Item /
     chmod -R ...): deny at a filesystem anchor, approve scoped, None when
     not recursive."""
-    for m in re.finditer(rf"{_CMDPOS}(?:sudo\s+|doas\s+)?(\w[\w.-]*)\b", norm):
+    for m in re.finditer(rf"{_CMDPOS}[\"']?(?:sudo\s+|doas\s+)?[\"']?(\w[\w.-]*)\b",
+                         norm):
         word = m.group(1)
         flag_test = _DELETERS.get(word)
         if flag_test is None:
@@ -623,26 +729,406 @@ def _deleter_verdict(norm: str) -> str | None:
     return None
 
 
+# Characters a quote must *follow* to open a quoted word, and must *precede*
+# to close it. An apostrophe inside a word (``it's``) is not a quote, and a
+# stray quote must not swallow the rest of the line: ``echo it's; rm -rf /``
+# stays two commands, the second of which is classified.
+_QUOTE_OPENS_AFTER = frozenset(" \t=&|;({,")
+_QUOTE_CLOSES_BEFORE = frozenset(" \t\r\n;&|()<>")
+_SEPARATORS = ";&|()"
+
+
+def _scan(text: str) -> tuple[list[str], list[str], str]:
+    """Quote-aware command segmentation.
+
+    Splits at the separators that sit *outside* quotes (newline, ``&&``,
+    ``||``, ``; & | ( )`` and ``$(``) and returns every segment twice —
+    verbatim, and with its quoted regions blanked to ``""`` — plus the whole
+    text in that blanked form, separators included. The blanked form is
+    what command-word patterns run on: a quoted string is data (a commit
+    message, a grep pattern), so ``git commit -m "wip & shutdown handling"``
+    names no command and no longer reads as a denial.
+    """
+    segs: list[str] = []
+    masked: list[str] = []
+    buf: list[str] = []
+    mbuf: list[str] = []
+    whole: list[str] = []
+
+    def flush() -> None:
+        segs.append("".join(buf))
+        masked.append("".join(mbuf))
+        buf.clear()
+        mbuf.clear()
+
+    quote: str | None = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote and (i + 1 == n or text[i + 1] in _QUOTE_CLOSES_BEFORE):
+                mbuf.append(ch)
+                whole.append(ch)
+                quote = None
+            elif (ch == "\\" and quote == '"' and i + 1 < n
+                  and text[i + 1] in "\"\\"):
+                buf.append(text[i + 1])   # \" inside double quotes stays quoted
+                i += 1
+            i += 1
+            continue
+        if ch in "\"'" and (i == 0 or text[i - 1] in _QUOTE_OPENS_AFTER):
+            quote = ch
+            buf.append(ch)
+            mbuf.append(ch)
+            whole.append(ch)
+            i += 1
+            continue
+        if ch == "\n":
+            flush()
+            whole.append(ch)
+            i += 1
+            continue
+        if text[i:i + 2] in ("&&", "||", "$("):
+            flush()
+            whole.append(text[i:i + 2])
+            i += 2
+            continue
+        if ch in _SEPARATORS:
+            flush()
+            whole.append(ch)
+            i += 1
+            continue
+        buf.append(ch)
+        mbuf.append(ch)
+        whole.append(ch)
+        i += 1
+    flush()
+    return segs, masked, "".join(whole)
+
+
+def _mask_quotes(text: str) -> str:
+    """*text* with every quoted region blanked, separators kept (see
+    :func:`_scan`)."""
+    return _scan(text)[2]
+
+
+def _dequote(text: str) -> str:
+    """*text* with quote characters replaced by spaces — the view of an
+    inline script in which its string literals are plain words."""
+    return text.replace("'", " ").replace('"', " ")
+
+
+# Words that merely precede the real command. Skipped together with their own
+# leading options, assignments and numeric arguments, so the command behind
+# ``time -n 10 rm -rf /`` / ``X=1 rm -rf /`` / ``then rm -rf /`` / ``xargs -0
+# rm -rf /`` is what gets classified — not the wrapper.
+_INTERPRETERS = frozenset({
+    "python", "python3", "py", "node", "nodejs", "perl", "ruby", "php", "lua",
+})
+# PowerShell words that run what follows — a script block, a computed
+# string, a spawned process — rather than doing anything themselves.
+_PS_RUNNERS = frozenset({
+    "iex", "invoke-expression", "source", ".", "start-process", "saps",
+    "start", "start-job", "start-threadjob", "invoke-command", "icm",
+    "foreach-object", "%",
+})
+_WRAPPERS = frozenset({
+    "sudo", "doas", "time", "nice", "nohup", "exec", "command", "env",
+    "builtin", "xargs", "then", "do", "else", "elif", "if", "while", "until",
+    "!", "{", "}", "su", "call",
+    "/c", "/k",                     # cmd switches: the payload of Start-Process
+}) | _INTERPRETERS | _PS_RUNNERS
+# Options of those wrappers that consume the following token.
+_WRAPPER_VALUE_FLAGS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-c", "-d", "-r", "-t"},
+    "doas": {"-u", "-c"},
+    "nice": {"-n", "-a", "--adjustment"},
+    "xargs": {"-i", "-n", "-d", "-s", "-l", "-p", "-e"},
+    "env": {"-u", "-c", "-s"},
+    "time": {"-o", "-f", "--format"},
+    "invoke-command": {"-computername", "-hostname", "-vmname", "-uri"},
+}
+# Words carrying a script rather than running themselves: an inline shell
+# (``bash -c "..."``, ``powershell -EncodedCommand ...``), ``eval``, an
+# interpreter's ``-c`` payload or a PowerShell runner. What follows them is
+# segmented again on its own separators, so the inner text is what gets
+# classified — not the wrapper.
+_SHELL_WORDS = frozenset({
+    "bash", "sh", "zsh", "dash", "ksh", "powershell", "pwsh", "cmd", "wsl",
+    "eval",
+})
+_SCRIPT_WORDS = _SHELL_WORDS | _INTERPRETERS | _PS_RUNNERS
+_SHELL_VALUE_FLAGS = {
+    "powershell": {"-executionpolicy", "-windowstyle", "-inputformat",
+                   "-outputformat", "-workingdir", "-enc", "-encodedcommand"},
+    "pwsh": {"-executionpolicy", "-windowstyle", "-inputformat",
+             "-outputformat", "-workingdir", "-enc", "-encodedcommand"},
+    "wsl": {"-u", "--user", "-d", "--distribution"},
+}
+_ENCODED_FLAGS = frozenset({"-enc", "-encodedcommand"})
+_ASSIGNMENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:=|\+=|-=|\?=).*")
+_MAX_WRAP_DEPTH = 4
+# Programs that run what they read on stdin (a shell, an interpreter, a
+# shell-fed ``xargs``). Only for these is stdin text classified: grep /
+# sort / cat read data, and a file that happens to contain ``rm -rf /``
+# must not turn ``grep -c rm < file`` into a denial.
+_STDIN_EXECUTORS = _SHELL_WORDS | _INTERPRETERS | {"xargs", "su", "cmd"}
+_STDIN_SKIPPED = frozenset({
+    "sudo", "doas", "env", "time", "nohup", "nice", "command", "exec",
+    "builtin",
+})
+
+
+def _decode_encoded_command(token: str) -> str | None:
+    """PowerShell ``-EncodedCommand`` payload (UTF-16LE base64), or None."""
+    try:
+        raw = base64.b64decode(token + "=" * (-len(token) % 4), validate=True)
+        return raw.decode("utf-16-le")
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def _effective_segments(
+    text: str, depth: int = 0,
+) -> tuple[list[str], list[str], list[str]]:
+    """Every stretch of *text* that starts at a command position, three ways:
+    verbatim (lower-cased), quote-masked, and the bare payloads of script
+    carriers (what follows ``bash -c`` / ``iex`` / ``python -c`` …).
+
+    Each segment is returned raw and again with wrapper words (and an inline
+    shell's own options) stripped, so a pattern anchored at ``^`` sees the
+    command that would actually run; a script carrier's payload is segmented
+    recursively on its own separators.
+    """
+    if depth > _MAX_WRAP_DEPTH:
+        return [], [], []
+    texts: list[str] = []
+    masked: list[str] = []
+    payloads: list[str] = []
+    raw_segs, masked_segs, _ = _scan(text)
+    for raw, masked_raw in zip(raw_segs, masked_segs, strict=True):
+        seg = raw.strip()
+        if not seg:
+            continue
+        low = seg.lower()
+        texts.append(low)
+        masked.append(" ".join(masked_raw.lower().split()))
+        # The words keep their case: a base64 ``-EncodedCommand`` payload
+        # must decode, and lower-casing it first turns it into garbage.
+        words = seg.split()
+        i = 0
+        carrier = False
+        while i < len(words):
+            w = words[i].lower().lstrip("\\").strip("\"'")
+            if _ASSIGNMENT.fullmatch(w):        # VAR=value prefix
+                i += 1
+                continue
+            shell = w in _SHELL_WORDS
+            if not shell and w not in _WRAPPERS:
+                break
+            carrier = carrier or w in _SCRIPT_WORDS
+            i += 1
+            value_flags = (_SHELL_VALUE_FLAGS.get(w, set()) if shell
+                           else _WRAPPER_VALUE_FLAGS.get(w, set()))
+            while i < len(words):
+                tok = words[i]
+                low_tok = tok.lower().strip("\"'")
+                if _ASSIGNMENT.fullmatch(low_tok) or low_tok == "{}":
+                    i += 1
+                    continue
+                if low_tok.startswith("-") or (w == "cmd" and low_tok.startswith("/")):
+                    payload: str | None = None
+                    if low_tok in _ENCODED_FLAGS and i + 1 < len(words):
+                        payload = words[i + 1].strip("\"'")
+                    else:
+                        # ``-EncodedCommand:<b64>`` — PowerShell accepts the
+                        # colon form, and the flag-only test missed it. The
+                        # payload is taken with its case intact.
+                        head, colon, inline = tok.strip("\"'").partition(":")
+                        if colon and head.lower() in _ENCODED_FLAGS:
+                            payload = inline
+                    if payload:
+                        decoded = _decode_encoded_command(payload)
+                        if decoded:
+                            sub = _effective_segments(decoded.lower(), depth + 1)
+                            texts += sub[0]
+                            masked += sub[1]
+                            payloads += sub[2]
+                    i += 1
+                    if low_tok in value_flags and i < len(words):
+                        i += 1
+                    continue
+                if tok.isdigit():
+                    i += 1
+                    continue
+                break
+        stripped = " ".join(words[i:]).strip().strip("\"'").lstrip("\\")
+        if stripped and stripped.lower() != low:
+            s_low = stripped.lower()
+            texts.append(s_low)
+            masked.append(_mask_quotes(s_low))
+            if carrier:
+                payloads.append(s_low)
+                sub = _effective_segments(s_low, depth + 1)
+                texts += sub[0]
+                masked += sub[1]
+                payloads += sub[2]
+    return texts, masked, payloads
+
+
+def _executes_stdin(command: str) -> bool:
+    """True when *command*'s program runs what it reads (a shell, an
+    interpreter, ``xargs``), so its stdin is code or arguments rather than
+    data. Only then is stdin text classified: grep / sort / cat read data,
+    and a file that happens to contain ``rm -rf /`` must not turn
+    ``grep -c rm < file`` into a refusal."""
+    value_flags = set().union(*_WRAPPER_VALUE_FLAGS.values())
+    expect_value = False
+    for tok in command.split():
+        word = tok.strip("\"'").lower()
+        if expect_value:
+            expect_value = False
+            continue
+        if _ASSIGNMENT.fullmatch(word) or word in _STDIN_SKIPPED:
+            continue
+        if word.startswith("-"):
+            expect_value = word.split(":", 1)[0] in value_flags
+            continue
+        name = re.split(r"[\\/]", word)[-1]
+        if name.endswith(".exe"):
+            name = name[:-4]
+        return name in _STDIN_EXECUTORS
+    return False
+
+
+def _script_verdict(script: str) -> str | None:
+    """Verdict for a script the classifier cannot follow (an interpreter's
+    inline code, a shell's stdin): ``"approve"`` when it spawns processes or
+    reaches for the tree-removal primitives, or names a refused command —
+    possibly as a bare string literal (``print("rm -rf /")``) — so it asks
+    rather than denies."""
+    if any(rx.search(script) for rx in _SCRIPT_APPROVE_PATTERNS):
+        return "approve"
+    for piece in _scan(_dequote(script))[0]:
+        piece = piece.strip()
+        if not piece:
+            continue
+        verdict = (_deleter_verdict(piece) or _find_verdict(piece)
+                   or ("deny" if any(rx.search(piece) for rx in _DENY_PATTERNS)
+                       else None))
+        if verdict is not None:
+            return "approve"
+    return None
+
+
 def classify_command(command: str) -> str | None:
     """Classify *command* as ``"deny"`` / ``"approve"`` / ``None`` (safe).
 
     Pure and dialect-agnostic: POSIX shells, PowerShell and cmd patterns are
     all matched against the normalized text. Heuristic by necessity — the
-    guard errs toward asking.
+    guard errs toward asking. Every command position is classified on its
+    own (newlines and ``then``/``time``/``VAR=``/``xargs``/inline-shell
+    prefixes included), so a destructive line can no longer hide behind the
+    line before it. Splitting is quote-aware: a quoted string is data, and a
+    script handed to a shell / interpreter / PowerShell runner is segmented
+    again on its own. Patterns that span separators (``curl | sh``, fork
+    bombs, raw-device redirects) run on the whole text.
     """
     norm = " ".join((command or "").split()).lower()
     if not norm:
         return None
-    verdict = _deleter_verdict(norm)
-    if verdict is not None:
-        return verdict
-    for rx in _DENY_PATTERNS:
-        if rx.search(norm):
+    texts, masked, payloads = _effective_segments(command or "")
+    texts.append(norm)
+    masked.append(_mask_quotes(norm))
+    for text in texts:
+        verdict = _deleter_verdict(text)
+        if verdict is None:
+            verdict = _find_verdict(text)
+        if verdict is not None:
+            return verdict
+    for text in masked:
+        if any(rx.search(text) for rx in _DENY_PATTERNS):
             return "deny"
-    for rx in _APPROVE_PATTERNS:
-        if rx.search(norm):
+    for text in texts:
+        if any(rx.search(text) for rx in _RAW_DENY_PATTERNS):
+            return "deny"
+    # Approve-class patterns run on the masked text too: a commit message
+    # quoting ``curl x | sh`` is prose, not a pipeline.
+    for text in masked:
+        if any(rx.search(text) for rx in _APPROVE_PATTERNS):
+            return "approve"
+    masked_norm = masked[-1]
+    if _IEX.search(masked_norm) and _WEB_FETCH.search(masked_norm):
+        return "approve"
+    for payload in payloads:
+        if _script_verdict(payload) is not None:
             return "approve"
     return None
+
+
+def classify_call(command: str, stdin: str | None = None) -> str | None:
+    """Verdict for a whole ``run_command`` call: the command line, and — when
+    the program runs what it reads — the stdin text too, so
+    ``{"command": "sh", "stdin": "rm -rf /\\n"}`` cannot carry a refused
+    command past the guard, and a heredoc script that removes a tree asks."""
+    command = command or ""
+    verdict = classify_command(command)
+    if verdict is not None or not (stdin and stdin.strip()):
+        return verdict
+    if not _executes_stdin(command):
+        return None
+    return classify_command(stdin) or _script_verdict(stdin.lower())
+
+
+
+# Marker a host-wired guard carries, so the tool's own built-in fence can
+# stand down instead of asking the approver twice.
+_GUARD_MARK = "_lithe_command_guard"
+
+
+def _external_guard(registry: ToolRegistry, tool_name: str) -> bool:
+    """True when the host already wired :func:`make_command_guard` for
+    *tool_name* onto this registry."""
+    return any(getattr(mw, _GUARD_MARK, None) == tool_name
+               for mw in registry.middlewares)
+
+
+async def _enforce(
+    command: str,
+    stdin: str | None,
+    approve: Callable[[str], Awaitable[bool]] | None,
+) -> ToolResult | None:
+    """The dangerous-command decision for one call: ``None`` lets it run;
+    anything else is the failed result the model sees instead."""
+    verdict = classify_call(command, stdin)
+    if verdict is None:
+        return None
+    preview = command if len(command) <= 120 else command[:117] + "..."
+    if verdict == "deny":
+        return ToolResult(
+            False, "危险命令已拦截",
+            f"命令属于不可逆的毁灭性操作，已被安全策略直接拒绝，"
+            f"不会执行：\n{preview}\n"
+            f"请改用安全方式完成目标（如限定目录的删除、版本控制回退），"
+            f"或把该命令原样告诉用户由其手动执行。")
+    if approve is None:
+        return ToolResult(
+            False, "需用户审批",
+            f"命令具有破坏性，需用户确认后才允许执行：\n{preview}\n"
+            f"当前没有交互审批通道：请把命令原样告诉用户、由用户自行"
+            f"执行；或在交互式界面（TUI）中运行以获得审批确认。")
+    try:
+        allowed = await approve(command)
+    except Exception:  # noqa: BLE001 — a broken approver denies, never runs
+        return ToolResult(False, "审批失败",
+                          "审批通道异常，为安全起见命令未执行。")
+    if allowed:
+        return None
+    return ToolResult(
+        False, "用户已拒绝",
+        f"用户拒绝执行该命令：\n{preview}\n"
+        f"请询问用户希望如何调整，不要原样重试。")
 
 
 def make_command_guard(
@@ -656,6 +1142,11 @@ def make_command_guard(
     (command) -> bool``. Without one, "approve"-class commands are denied
     with guidance to hand them to the user — an unattended agent must not
     run destructive operations silently.
+
+    Kept for hosts that wired it before the fence became part of the tool
+    itself (:func:`register_command_tools` applies the same decision in its
+    handler). A registry carrying this middleware is recognised by the tool,
+    so an approve-class command asks once, not twice.
     """
 
     async def guard(ctx: AgentContext, name: str, args: dict) -> ToolResult | None:
@@ -664,35 +1155,9 @@ def make_command_guard(
         command = (args.get("command") or "").strip()
         if not command:
             return None
-        verdict = classify_command(command)
-        if verdict is None:
-            return None
-        preview = command if len(command) <= 120 else command[:117] + "..."
-        if verdict == "deny":
-            return ToolResult(
-                False, "危险命令已拦截",
-                f"命令属于不可逆的毁灭性操作，已被安全策略直接拒绝，"
-                f"不会执行：\n{preview}\n"
-                f"请改用安全方式完成目标（如限定目录的删除、版本控制回退），"
-                f"或把该命令原样告诉用户由其手动执行。")
-        if approve is None:
-            return ToolResult(
-                False, "需用户审批",
-                f"命令具有破坏性，需用户确认后才允许执行：\n{preview}\n"
-                f"当前没有交互审批通道：请把命令原样告诉用户、由用户自行"
-                f"执行；或在交互式界面（TUI）中运行以获得审批确认。")
-        try:
-            allowed = await approve(command)
-        except Exception:  # noqa: BLE001 — a broken approver denies, never runs
-            return ToolResult(False, "审批失败",
-                              "审批通道异常，为安全起见命令未执行。")
-        if allowed:
-            return None
-        return ToolResult(
-            False, "用户已拒绝",
-            f"用户拒绝执行该命令：\n{preview}\n"
-            f"请询问用户希望如何调整，不要原样重试。")
+        return await _enforce(command, args.get("stdin"), approve)
 
+    setattr(guard, _GUARD_MARK, tool_name)
     return guard
 
 
@@ -702,13 +1167,21 @@ def register_command_tools(
     runner: CommandRunner | None = None,
     approver: Callable[[str], Awaitable[bool]] | None = None,
 ) -> None:
-    """Register ``run_command``.
+    """Register ``run_command`` with the dangerous-command fence built in.
 
-    ``approver`` is the host's human-confirmation channel (the same one
-    ``make_command_guard`` uses for destructive commands); here it gates
-    only the one escalation ``cwd`` represents: a working directory
-    outside the workspace. Without an approver, external cwd is refused
-    with guidance — an unattended agent must not relocate execution
+    The handler classifies every call (the command line, plus stdin when the
+    program runs what it reads) before anything executes: catastrophic
+    commands are refused outright, destructive-but-scoped ones need
+    ``approver`` — the host's human-confirmation channel — and are refused
+    with guidance when there is none. The tool description promised exactly
+    this, but until now it held only for hosts that also wired
+    :func:`make_command_guard` as a middleware; a minimal host ran
+    ``rm -rf /`` unchecked. A registry that does carry that middleware is
+    recognised, so the two never ask twice.
+
+    ``approver`` also gates the one escalation ``cwd`` represents: a working
+    directory outside the workspace. Without an approver, external cwd is
+    refused with guidance — an unattended agent must not relocate execution
     silently.
     """
     command_runner = runner or CommandRunner()
@@ -717,6 +1190,10 @@ def register_command_tools(
         command = args.get("command") or ""
         if not command.strip():
             return ToolResult(False, "缺少 command", "run_command 需要非空 command。")
+        if not _external_guard(registry, "run_command"):
+            blocked = await _enforce(command.strip(), args.get("stdin"), approver)
+            if blocked is not None:
+                return blocked
         shell = args.get("shell") or "auto"
         root_path = _workspace_root(workspace_for(ctx))
         external_approved = False
@@ -813,7 +1290,9 @@ def register_command_tools(
                         "enum": ["auto", "bash", "sh", "powershell", "cmd", "wsl"],
                         "description": "shell 类型，省略时按当前操作系统自动选择",
                     },
-                    "stdin": {"type": "string", "description": "可选标准输入"},
+                    "stdin": {"type": "string", "description": (
+                        "可选标准输入。程序是 shell / 解释器 / xargs 时，"
+                        "stdin 里的内容同样会经过危险命令检查")},
                     "timeout": {
                         "type": "number",
                         "description": (

@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 
 from lithe.transports import (
     MessagesTransport,
+    _blocks_to_result,
     _messages_to_anthropic,
     _tool_choice_to_anthropic,
     _tools_to_anthropic,
@@ -527,6 +529,90 @@ async def test_messages_400_drops_cache_control_and_remembers():
     assert not _any_cache(client2.payload)
 
 
+async def test_messages_400_that_never_clears_keeps_prompt_caching():
+    """The flag used to flip BEFORE the retry: a 400 with another cause (an
+    extra_body field, a bad message) permanently disabled the headline
+    caching feature for the runtime. Only a retry that clears proves it."""
+    posts = []
+
+    def handler(request):
+        posts.append(json.loads(request.content))
+        return httpx.Response(400, text="unknown parameter: seed")
+
+    t = MessagesTransport()
+    async with mock_client(handler) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await t.complete(
+                client, base_url="https://gw/v1", api_key="k", model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                extra_body={"seed": 7},
+            )
+    assert len(posts) == 2 and t._cache_control is True
+    # the next call still carries the breakpoints
+    client2 = Client({"content": [{"type": "text", "text": "ok"}]})
+    await t.complete(client2, base_url="https://gw/v1", api_key="k", model="m",
+                     messages=[{"role": "user", "content": "again"}])
+    payload = client2.payload
+    marked = any(
+        isinstance(b, dict) and _cache_marked(b)
+        for b in (payload.get("system") or []))
+    marked = marked or any(
+        _cache_marked(b) for t_ in payload["messages"] for b in t_["content"])
+    assert marked
+
+
+async def test_messages_thinking_drop_disables_thinking_for_the_retry():
+    """The API requires a thinking block first in the assistant turn whenever
+    thinking is enabled in a tool loop: dropping the blocks while still
+    sending thinking=enabled could never clear the 400."""
+    payloads = []
+
+    class _C:
+        def __init__(self):
+            self.n = 0
+
+        async def post(self, url, json=None, headers=None):
+            payloads.append(json)
+            self.n += 1
+            if self.n == 1:
+                return Resp(400, {})
+            return Resp(200, {"content": [{"type": "text", "text": "ok"}]})
+
+    t = MessagesTransport()
+    msgs = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "reasoning": [_ANTH_THINK],
+         "tool_calls": [{"id": "c1", "function": {"name": "echo", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "r"},
+    ]
+    result = await t.complete(
+        _C(), base_url="https://gw/v1", api_key="k", model="m", messages=msgs,
+        reasoning_scope="conversation", reasoning_effort="high",
+    )
+    assert result["content"] == "ok"
+    assert payloads[0]["thinking"]["type"] == "enabled"
+    assert payloads[1]["thinking"] == {"type": "disabled"}
+    assert not any(
+        b.get("type") == "thinking"
+        for t_ in payloads[1]["messages"] for b in t_["content"]
+    )
+
+
+async def test_prompt_cache_never_mutates_the_host_system_list():
+    """A host's ``extra_body["system"]`` list used to receive the breakpoint
+    in place, so the marker kept being sent even after a later downgrade."""
+    host_system = [{"type": "text", "text": "HOST SYS"}]
+    client = Client({"content": [{"type": "text", "text": "ok"}]})
+    await MessagesTransport().complete(
+        client, base_url="https://gw/v1/", api_key="k", model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        extra_body={"system": host_system})
+    assert client.payload["system"][-1].get("cache_control") == {"type": "ephemeral"}
+    assert host_system == [{"type": "text", "text": "HOST SYS"}]
+    # trailing slash in base_url does not double up
+    assert client.url == "https://gw/v1/messages"
+
+
 _ANTH_FRAMES = [
     "event: message_start\n"
     'data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}\n\n',
@@ -660,3 +746,82 @@ async def test_messages_transport_retries_on_429():
 
 def test_make_transport_messages_builtin():
     assert isinstance(make_transport("messages"), MessagesTransport)
+
+
+# -- stream truncation, non-SSE bodies, failed-result flags ----------------------
+
+
+async def test_messages_stream_without_message_stop_marks_content_as_cut():
+    cut = [f for f in _ANTH_FRAMES
+           if "message_stop" not in f and "stop_reason" not in f]
+    async with mock_client(lambda req: sse(cut)) as client:
+        deltas, result = await drain(MessagesTransport().complete_stream(
+            client, base_url="http://gw/v1", api_key="k", model="m",
+            messages=[{"role": "user", "content": "hi"}]))
+    assert deltas == ["He", "y"] and result["content"] == "Hey"
+    assert result["finish_reason"] == "stream_cut"
+
+
+async def test_messages_stream_without_message_stop_or_content_is_retryable():
+    async with mock_client(lambda req: sse([])) as client:
+        with pytest.raises(RuntimeError, match="message_stop"):
+            await drain(MessagesTransport().complete_stream(
+                client, base_url="http://gw/v1", api_key="k", model="m",
+                messages=[{"role": "user", "content": "hi"}]))
+
+
+async def test_messages_stream_non_sse_body_is_not_parsed_as_zero_frames():
+    async with mock_client(lambda req: httpx.Response(
+            200, json={"error": {"message": "streaming disabled"}},
+            headers={"content-type": "application/json"})) as client:
+        with pytest.raises(RuntimeError, match="不是 SSE"):
+            await drain(MessagesTransport().complete_stream(
+                client, base_url="http://gw/v1", api_key="k", model="m",
+                messages=[{"role": "user", "content": "hi"}]))
+
+
+def test_failed_tool_results_carry_is_error():
+    system, turns = _messages_to_anthropic([
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "t1", "type": "function",
+             "function": {"name": "read_file", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "非法路径", "is_error": True},
+    ])
+    results = [b for t in turns for b in t["content"] if b.get("type") == "tool_result"]
+    assert results == [{"type": "tool_result", "tool_use_id": "t1",
+                        "content": "非法路径", "is_error": True}]
+
+
+def test_refusal_stop_reason_maps_to_content_filter():
+    res = _blocks_to_result(
+        [{"type": "text", "text": ""}], {}, "refusal")
+    assert res["finish_reason"] == "content_filter"
+
+
+async def test_thinking_with_replay_off_still_sends_the_thinking_blocks():
+    """Thinking on means the API requires a thinking block first in every
+    assistant turn of the loop: ``reasoning_replay=False`` alone used to be an
+    unrecoverable 400."""
+    seen = []
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"})
+
+    loop = [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "", "reasoning": [_ANTH_THINK], "tool_calls": [
+            {"id": "t1", "type": "function",
+             "function": {"name": "echo", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "ok"},
+    ]
+    async with mock_client(handler) as client:
+        await MessagesTransport().complete(
+            client, base_url="http://gw/v1", api_key="k", model="m",
+            messages=loop, include_reasoning=False, reasoning_effort="high")
+    body = seen[0]
+    assert body["thinking"]["type"] == "enabled"
+    first = body["messages"][1]["content"][0]
+    assert first["type"] == "thinking" and first["signature"] == "sig1"

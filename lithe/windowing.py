@@ -7,7 +7,10 @@ from lithe.memory import truncate_tool_result
 
 # Default mid-run context budget (~chars of messages incl. tool results).
 # Generous enough that normal runs never notice; only genuinely huge
-# conversations trigger trimming. None disables trimming entirely.
+# conversations trigger trimming. None disables the *char* budget: the
+# token-calibrated trim still runs when the host set
+# ``AgentRuntime(context_token_threshold=…)`` and declared
+# ``LLMConfig.context_window`` — set both to None to trim never.
 DEFAULT_CONTEXT_BUDGET = 400_000
 
 # When over budget, old tool-result contents are shrunk head+tail through

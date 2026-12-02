@@ -14,7 +14,7 @@ from lithe import (
 )
 from lithe.bundles import (
     AgentHost, JsonlRunStore, SubagentEngine, SubagentRoster, SubagentSpec,
-    make_delegate_tool, register_delegate_tool,
+    make_delegate_tool, register_delegate_tool, register_delegate_tools,
 )
 
 from _fakes import FakeTransport, resp
@@ -363,6 +363,64 @@ def test_trimmed_tools_excludes_delegate_and_disabled(tmp_path):
     tools = engine.trimmed_tools(spec, frozenset({"read"}))
     names = {t["function"]["name"] for t in tools}
     assert names == {"write"}  # delegate dropped (no recursion), disabled read dropped
+
+
+def test_trimmed_tools_excludes_every_delegation_tool_by_identity(tmp_path):
+    """Only the literal ``delegate`` used to be dropped: a roster listing the
+    parallel variant, or a delegate registered under another name, handed
+    the subagent a delegation tool and broke the "one level deep" promise."""
+    store, reg, host, roster, engine = _build(tmp_path)
+    register_delegate_tools(reg, engine, parallel=True)
+    register_delegate_tool(reg, engine, name="hand_off")
+
+    async def plain(ctx, args):
+        return ToolResult(True, "ok", "ok")
+
+    reg.register(ToolSpec("share_name", "a host tool"), plain)
+    spec = SubagentSpec("w", "写者", "d",
+                        ["write", "delegate", "delegate_parallel", "hand_off",
+                         "share_name"], "p")
+    names = {t["function"]["name"] for t in engine.trimmed_tools(spec, None)}
+    assert names == {"write", "share_name"}
+
+
+async def test_subagent_cannot_delegate_even_if_its_model_tries(tmp_path):
+    """The trimmed list shapes what the subagent is told; the runtime fence
+    must back it: a call to the delegation tool answers as unavailable."""
+    transport = _chat_transport([
+        {"choices": [{"message": {"content": "",
+                                  "tool_calls": [_tc("delegate", {"agent": "writer", "task": "t"}, cid="d1")]}}]},
+        {"choices": [{"message": {"content": "",
+                                  "tool_calls": [_tc("delegate_parallel", {"tasks": [{"agent": "writer", "task": "x"}]}, cid="p1")]}}]},
+        {"choices": [{"message": {"content": "sub done"}}]},
+        {"choices": [{"message": {"content": "orchestrator done"}}]},
+    ])
+    store, reg, host, roster, engine = _build(tmp_path, transport=transport)
+    register_delegate_tools(reg, engine, parallel=True)
+    events = [e async for e in host.run(AgentContext(run_id="r1", user_id="u1"),
+                                        "please delegate")]
+    assert events[-1]["type"] == EventType.DONE and events[-1]["status"] == "done"
+    refused = [m for m in store.messages_for_runs(["r1"], "u1", exclude_subagent=False)
+               if m["role"] == "tool" and m["tool_name"] == "delegate_parallel"]
+    assert len(refused) == 1
+    assert "不在本次运行的可用工具列表中" in refused[0]["content"]
+
+
+def test_other_endpoint_needs_its_own_key(tmp_path):
+    """A spec naming another base_url without an api_key used to inherit the
+    orchestrator's key — the host's credential, silently forwarded."""
+    store, _, host, _, _ = _build(tmp_path)
+    with pytest.raises(ValueError, match="never forwarded"):
+        SubagentEngine(host, SubagentRoster([
+            SubagentSpec("w", "写者", "d", [], "p", base_url="https://other.example/v1")]))
+    # the same endpoint (slash style aside) and an explicit key are both fine
+    engine = SubagentEngine(host, SubagentRoster([
+        SubagentSpec("a", "a", "d", [], "p", base_url="x/"),
+        SubagentSpec("b", "b", "d", [], "p", base_url="https://other.example/v1",
+                     api_key="k2"),
+    ]))
+    assert engine._llm_for(engine.roster.get("a")).api_key == "k"
+    assert engine._llm_for(engine.roster.get("b")).api_key == "k2"
 
 
 def test_skill_injector_inlines_into_prompt(tmp_path):

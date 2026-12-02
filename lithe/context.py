@@ -58,17 +58,22 @@ class AgentContext:
         out: dict[str, Any] = {
             "run_id": self.run_id, "user_id": self.user_id,
             "student_id": self.user_id,
-            "disabled_tools": self.disabled_tools, "subagent": self.subagent,
+            # a sorted list, not the frozenset: the dict must survive JSON
+            "disabled_tools": sorted(self.disabled_tools),
+            "subagent": self.subagent,
         }
         out.update(self.extra)
         return out
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> AgentContext:
+    def from_dict(cls, d: dict[str, Any], *, shared: dict | None = None) -> AgentContext:
         """Build a typed context from a host dict.
 
-        ``user_id`` is read from ``user_id`` (falling back to ``student_id``);
-        every other non-kernel key is stashed in ``extra`` so nothing is lost.
+        ``user_id`` is read from ``user_id`` (falling back to the
+        ``student_id`` alias); every other non-kernel key is stashed in
+        ``extra`` so nothing is lost. ``shared`` is the run's by-reference
+        state — pass the parent's map to build a context that coordinates
+        with it (a ``shared`` key inside *d* is host data, not this).
         """
         user_id = d.get("user_id") or d.get("student_id") or ""
         skip = {"run_id", "user_id", "student_id", "disabled_tools", "subagent"}
@@ -79,4 +84,5 @@ class AgentContext:
             disabled_tools=frozenset(d.get("disabled_tools") or ()),
             subagent=d.get("subagent"),
             extra=extra,
+            shared=shared if shared is not None else {},
         )

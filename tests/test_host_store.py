@@ -681,6 +681,84 @@ def test_torn_lines_counted_and_logged(tmp_path, caplog):
     assert any("dropped 1" in r.message for r in caplog.records)
 
 
+def test_append_after_a_torn_line_terminates_it_first(tmp_path, caplog):
+    """The next record used to be glued onto the torn one — both vanished
+    from every later read, and those are the undo rows."""
+    store = _store_with_actions(tmp_path)
+    with (tmp_path / "actions.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write('{"kind": "action", "id": 99, "broken')
+    with caplog.at_level("WARNING"):
+        store.log_action("r", "u", "k", "after", "old", "new")
+    fresh = JsonlRunStore(tmp_path)  # a new process reading the same files
+    assert [a.target for a in fresh.list_actions("r", "u")] == ["a", "b", "c", "after"]
+    assert any("torn line" in r.message for r in caplog.records)
+
+
+def test_two_store_instances_never_mint_the_same_id(tmp_path):
+    """Two processes on one store (two CLI windows, two app workers) each
+    seeded an in-memory counter once and each minted id 5: two actions under
+    one id, one of them lost to undo."""
+    a = JsonlRunStore(tmp_path)
+    b = JsonlRunStore(tmp_path)
+    a.create_run("r", "u", "t")
+    b.create_run("r2", "u", "t")
+    ids = [a.log_action("r", "u", "k", f"a{i}", "old", "new") for i in range(3)]
+    ids += [b.log_action("r2", "u", "k", f"b{i}", "old", "new") for i in range(3)]
+    ids += [a.log_action("r", "u", "k", "a9", "old", "new")]
+    assert len(set(ids)) == len(ids) == 7
+    fresh = JsonlRunStore(tmp_path)
+    assert sorted(x.id for x in fresh.list_actions("r", "u")
+                  + fresh.list_actions("r2", "u")) == sorted(ids)
+    # conversation ids too, and the duplicate-run guard across instances
+    assert a.create_conversation("u", "one")["id"] == 1
+    assert b.create_conversation("u", "two")["id"] == 2
+    with pytest.raises(ValueError, match="globally unique"):
+        b.create_run("r", "u", "dup")
+    # the lock files do not accumulate
+    assert not list(tmp_path.glob("*.lock"))
+
+
+def test_subagent_empty_string_sentinel_returns_the_orchestrator_rows(tmp_path):
+    store = JsonlRunStore(tmp_path)
+    store.log_action("r", "u", "k", "own", "old", "new")
+    store.log_action("r", "u", "k", "delegated", "old", "new", subagent="w:1")
+    assert [a.target for a in store.list_actions("r", "u", subagent="")] == ["own"]
+    assert [a.target for a in store.list_actions("r", "u", subagent="w:1")] == ["delegated"]
+
+
+def test_run_scoped_reads_skip_other_runs_blobs(tmp_path, monkeypatch):
+    store = JsonlRunStore(tmp_path)
+    big = "v" * (store.spill_threshold + 100)
+    for run in ("r1", "r2", "r3"):
+        store.log_action(run, "u", "k", run, big, big)
+    unspills = {"n": 0}
+    orig = JsonlRunStore._unspill_value
+
+    def counting(self, v):
+        if isinstance(v, str) and v.startswith("blob:"):
+            unspills["n"] += 1
+        return orig(self, v)
+
+    monkeypatch.setattr(JsonlRunStore, "_unspill_value", counting)
+    assert [a.target for a in store.list_actions("r2", "u")] == ["r2"]
+    assert unspills["n"] == 2
+    aid = store.list_actions("r3", "u")[0].id          # +2 → 4
+    assert store.get_action(aid, "u").target == "r3"   # +2 → 6, never r1/r2's
+    assert unspills["n"] == 6
+
+
+def test_blob_spill_is_atomic_and_verified(tmp_path):
+    store = JsonlRunStore(tmp_path)
+    ref = store.spill(b"payload")
+    assert store.load(ref) == b"payload"
+    assert not list((tmp_path / "blobs").glob("*.tmp"))
+    # a truncated file under the digest name must not be served as the value
+    path = tmp_path / "blobs" / ref.split(":", 1)[1]
+    path.write_bytes(b"pay")
+    with pytest.raises(ValueError, match="corrupt"):
+        store.load(ref)
+
+
 async def test_undo_run_reports_status_mark_failure(tmp_path):
     from lithe.bundles import AgentHost, JsonlRunStore
     from lithe.bundles.host import undo_run
@@ -704,6 +782,34 @@ async def test_undo_run_reports_status_mark_failure(tmp_path):
     assert calls["n"] == 1, "reverter 本身执行成功"
     assert not report.ok
     assert report.errors and "标记撤销状态失败" in report.errors[0]
+
+
+async def test_undo_run_guard_holds_back_actions_with_a_reason(tmp_path):
+    """Reverters restore blindly; a host that can tell (the file changed since
+    the run) holds the action back instead of clobbering the user's edit."""
+    from lithe.bundles import AgentHost, JsonlRunStore
+    from lithe.bundles.host import undo_run
+
+    store = JsonlRunStore(tmp_path)
+    store.create_run("r", "u", "t")
+    store.log_action("r", "u", "k", "kept", "old-kept", "new-kept")
+    store.log_action("r", "u", "k", "edited", "old-edited", "new-edited")
+    host = AgentHost(ToolRegistry(),
+                     LLMConfig(model="m", base_url="x", api_key="k"), store)
+    reverted: list[str] = []
+
+    def revert(action, ctx):
+        reverted.append(action.target)
+
+    report = await undo_run(
+        host, "r", "u", reverters={"k": revert},
+        guard=lambda a: "edited since the run" if a.target == "edited" else None)
+    assert reverted == ["kept"]
+    assert report.ok and report.reverted == 1 and report.skipped == 1
+    assert report.skipped_reasons == ["k edited：edited since the run"]
+    # the held-back row stays revertible: a forced undo still finds it
+    assert [a.target for a in store.list_actions(
+        "r", "u", status_in=("applied", "approved"))] == ["edited"]
 
 
 def test_store_fsync_option_roundtrip(tmp_path):

@@ -4,6 +4,8 @@ tools every agent needs, with file undo reverters. Pinning the sandbox safety
 reverters — all with no host application and no DB."""
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from lithe import Action, AgentContext, ToolRegistry, UndoEngine
@@ -813,3 +815,256 @@ def test_workspace_list_subdirs_go_through_guard(tmp_path):
     outside.mkdir(exist_ok=True)
     with pytest.raises(PermissionError):
         ws.list(("../outside-target",))
+
+
+# --------------------------------------------------------------------------- #
+# containment round: junctions, root-relative ignore, byte-faithful I/O,
+# denied paths
+# --------------------------------------------------------------------------- #
+
+def _make_junction(link: Path, target: Path) -> bool:
+    """``mklink /J`` needs no privilege; False where it is unavailable."""
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        return False
+    proc = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                          capture_output=True)
+    return proc.returncode == 0
+
+
+async def test_walk_and_search_skip_junctions(tmp_path):
+    """Windows junctions are not symlinks (``is_symlink()`` is False) yet
+    ``resolve()`` follows them, so an ``is_symlink``-only walk read host
+    directories through one — while the direct read was refused."""
+    import os
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "note.txt").write_text("inside", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "host_secret.txt").write_text(
+        "HOST SECRET should-not-leak", encoding="utf-8")
+    link = root / "jdir"
+    if not _make_junction(link, outside):
+        pytest.skip("directory junctions are a Windows feature")
+    try:
+        assert not link.is_symlink()  # the trap this test pins
+        ws = Workspace(root)
+        assert [rel for rel, _p in ws.walk()] == ["note.txt"]
+        entries = {e["path"]: e["type"] for e in ws.list()}
+        assert entries["jdir"] == "symlink" and "jdir/host_secret.txt" not in entries
+
+        reg = ToolRegistry()
+        register_file_tools(reg, lambda ctx: ws)
+        ctx = AgentContext(run_id="r", user_id="u")
+        res = await reg.dispatch("search_files", {"pattern": "HOST SECRET"}, ctx)
+        assert res.ok and "should-not-leak" not in res.content
+        res = await reg.dispatch("glob_files", {"pattern": "jdir/*"}, ctx)
+        assert res.ok and "host_secret" not in res.content
+    finally:
+        os.rmdir(link)  # remove the link itself, never its target
+
+
+def test_ignored_names_are_relative_to_the_root(tmp_path):
+    """回归：ignore 过滤曾匹配绝对路径的全部部分，工作区只要位于名为
+    venv/ 或 .git/ 的目录之下，walk/list/_count 就全是空的。"""
+    root = tmp_path / "venv" / "data"
+    root.mkdir(parents=True)
+    ws = Workspace(root)
+    ws.write("a.txt", "x")
+    ws.write("node_modules/pkg/index.js", "y")
+    assert [rel for rel, _p in ws.walk()] == ["a.txt"]
+    assert [e["path"] for e in ws.list()] == ["a.txt"]
+    assert ws._count() == 1
+
+
+def test_io_preserves_line_endings(tmp_path):
+    """Byte-faithful I/O: a CRLF file stays CRLF and an LF file stays LF
+    through write/edit/undo, on every OS (write_text(newline=None) used to
+    rewrite the whole file to os.linesep on every edit)."""
+    import os
+
+    ws = Workspace(tmp_path)
+    (tmp_path / "crlf.txt").write_bytes(b"a\r\nb\r\n")
+    (tmp_path / "lf.txt").write_bytes(b"a\nb\n")
+    assert ws.read("crlf.txt") == "a\nb\n" == ws.read("lf.txt")  # logical form
+
+    ws.write("crlf.txt", "a\nc\n")
+    ws.write("lf.txt", "a\nc\n")
+    assert (tmp_path / "crlf.txt").read_bytes() == b"a\r\nc\r\n"
+    assert (tmp_path / "lf.txt").read_bytes() == b"a\nc\n"
+    # a brand-new file takes the platform default, exactly as before
+    ws.write("new.txt", "x\n")
+    assert (tmp_path / "new.txt").read_bytes() == b"x" + os.linesep.encode()
+
+
+async def test_edit_and_undo_keep_the_files_line_ending(tmp_path):
+    ws = Workspace(tmp_path)
+    reg, reverters = _registry_with(ws)
+    (tmp_path / "doc.md").write_bytes(b"# Title\r\n\r\nbody\r\n")
+    res = await reg.dispatch("edit_file", {
+        "path": "doc.md", "old_text": "body", "new_text": "BODY"}, _ctx())
+    assert res.ok, res.content
+    assert (tmp_path / "doc.md").read_bytes() == b"# Title\r\n\r\nBODY\r\n"
+    # undo restores the exact bytes (the reverter goes through the same write)
+    report = await UndoEngine(reverters).undo([
+        Action(kind="file_edit", target="doc.md",
+               old_value="# Title\n\nbody\n", status="applied")], _ctx())
+    assert report.reverted == 1
+    assert (tmp_path / "doc.md").read_bytes() == b"# Title\r\n\r\nbody\r\n"
+
+
+async def test_non_utf8_files_are_refused_not_corrupted(tmp_path):
+    """A GBK file used to read as replacement characters and the next write
+    made that permanent (undo restored the mojibake too)."""
+    raw = "中文内容\nsecond line\n".encode("gbk")
+    (tmp_path / "gbk.txt").write_bytes(raw)
+    ws, reg = _ws_reg(tmp_path)
+    ctx = _ctx()
+    res = await reg.dispatch("read_file", {"path": "gbk.txt"}, ctx)
+    assert res.ok is False and res.summary == "编码不支持"
+    assert "utf-8" in res.content.lower() or "utf" in res.content.lower()
+    res = await reg.dispatch("edit_file", {
+        "path": "gbk.txt", "old_text": "x", "new_text": "y"}, ctx)
+    assert res.ok is False and res.summary == "编码不支持"
+    res = await reg.dispatch("write_file", {"path": "gbk.txt", "content": "new"}, ctx)
+    assert res.ok is False and res.summary == "编码不支持"
+    assert (tmp_path / "gbk.txt").read_bytes() == raw  # untouched
+
+
+async def test_sensitive_paths_are_denied_by_default(tmp_path):
+    """.git/config (remote URLs with tokens), .env and key files were hidden
+    from listings only — read_file/search_files reached them. They are now
+    refused for every tool, read or write, unless the host opts out."""
+    ws, reg = _ws_reg(tmp_path)
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "config").write_text(
+        "[remote] url = https://user:TOKEN@host/repo.git", encoding="utf-8")
+    (tmp_path / ".env").write_text("OPENAI_API_KEY=sk-secret", encoding="utf-8")
+    (tmp_path / ".env.example").write_text("OPENAI_API_KEY=", encoding="utf-8")
+    (tmp_path / "certs").mkdir()
+    (tmp_path / "certs" / "server.pem").write_text("KEY", encoding="utf-8")
+    (tmp_path / "notes.txt").write_text("fine", encoding="utf-8")
+    ctx = _ctx()
+    for rel in (".git/config", ".env", "certs/server.pem"):
+        res = await reg.dispatch("read_file", {"path": rel}, ctx)
+        assert res.ok is False and res.summary == "非法路径", rel
+        with pytest.raises(PermissionError):
+            ws.safe_path(rel)
+    for rel in (".env", ".git/hooks/x", "certs/server.pem"):
+        res = await reg.dispatch("write_file", {"path": rel, "content": "x"}, ctx)
+        assert res.ok is False and res.summary == "非法路径", rel
+    # templates and ordinary files stay reachable; search sees nothing secret
+    res = await reg.dispatch("read_file", {"path": ".env.example"}, ctx)
+    assert res.ok, res.content
+    res = await reg.dispatch("search_files", {"pattern": "TOKEN|sk-secret|^KEY$"}, ctx)
+    assert res.ok and "TOKEN" not in res.content and "sk-secret" not in res.content
+    assert "server.pem" not in res.content and ".env:" not in res.content
+    res = await reg.dispatch("glob_files", {"pattern": "*.pem"}, ctx)
+    assert res.ok and "server.pem" not in res.content
+    # the host decides: an explicit empty set restores the old behavior
+    open_ws = Workspace(tmp_path, deny=frozenset())
+    assert "TOKEN" in open_ws.read(".git/config")
+    default_ws = Workspace(tmp_path)
+    assert not default_ws.is_denied(".env.example") and default_ws.is_denied("a/.env")
+    assert default_ws.is_denied("x/id_ed25519") and not default_ws.is_denied("x/ENV")
+
+
+def test_deny_check_runs_on_the_typed_components_too(tmp_path):
+    """For a path that does not exist yet ``resolve()`` keeps the string as
+    typed, so the deny check must not depend on what the filesystem says."""
+    ws = Workspace(tmp_path)
+    for rel in ("docs/../.env", "x/.git/config", "newdir/id_rsa"):
+        with pytest.raises(PermissionError):
+            ws.safe_path(rel)
+    # `..` that stays inside the root is still an ordinary component
+    (tmp_path / "a").mkdir()
+    assert ws.safe_path("a/../notes.txt") == (tmp_path / "notes.txt").resolve()
+
+
+def test_windows_component_spellings_cannot_create_denied_paths(tmp_path):
+    """Win32 drops a trailing dot or space from every component and treats
+    ``::$DATA`` as the file itself: ``.git./hooks/pre-commit`` lands under
+    ``.git`` and ``.env::$DATA`` is ``.env`` — each used to be created on
+    demand by a workspace whose deny list forbids the real name."""
+    import os
+
+    if os.name != "nt":
+        pytest.skip("Win32 path rewriting")
+    ws = Workspace(tmp_path)
+    for rel in (".git./hooks/pre-commit", ".ssh./authorized_keys",
+                ".env::$DATA", ".env:stream"):
+        with pytest.raises(PermissionError):
+            ws.write(rel, "x")
+    for name in (".env", ".git", ".ssh"):
+        assert not (tmp_path / name).exists(), name
+
+
+# -- search_files: the pattern is model-supplied, so the scan must be bounded --
+
+
+async def test_search_refuses_exponential_patterns(tmp_path):
+    """``(a+)+$`` against one line of ``a`` never returns, and a single re
+    call cannot be interrupted — no line cap or time budget reaches it."""
+    ws, reg = _ws_reg(tmp_path)
+    (tmp_path / "a.txt").write_text("aaaa\n", encoding="utf-8")
+    ctx = _ctx()
+    for pattern in ("(a+)+$", r"(\w+\.)*\d+", "(a|a)+b", "(a|ab)+c", "(a|)+b"):
+        res = await reg.dispatch("search_files", {"pattern": pattern}, ctx)
+        assert res.ok is False and res.summary == "正则过于复杂", pattern
+    # bounded repetitions and plain alternations are ordinary patterns
+    for pattern in (r"(?:\d{1,3}\.){3}\d{1,3}", "(abc|abd)+x", r"^(#+)\s+",
+                    r"\d{4}-\d{2}", "(a+)?b"):
+        res = await reg.dispatch("search_files", {"pattern": pattern}, ctx)
+        assert res.ok is True, (pattern, res.content)
+    # a literal search never goes through the regex engine at all
+    res = await reg.dispatch("search_files", {"pattern": "(a+)+$", "literal": True}, ctx)
+    assert res.ok is True
+
+
+async def test_search_skips_lines_past_the_cap_and_says_so(tmp_path):
+    ws, reg = _ws_reg(tmp_path)
+    long_line = "x" * 2500 + " needle " + "y" * 500
+    (tmp_path / "big.txt").write_text(f"{long_line}\nhas needle here\n", encoding="utf-8")
+    res = await reg.dispatch("search_files", {"pattern": "needle"}, _ctx())
+    assert res.ok and "big.txt:2: has needle here" in res.content
+    assert "big.txt:1:" not in res.content
+    assert "超长行" in res.content
+
+
+async def test_search_time_budget_is_checked_per_file(tmp_path, monkeypatch):
+    """A workspace of small files never reaches a per-N-lines check, so an
+    exhausted budget used to go unnoticed until the tool timeout."""
+    from lithe.bundles import workspace
+
+    ws, reg = _ws_reg(tmp_path)
+    for i in range(40):
+        (tmp_path / f"f{i:02d}.txt").write_text("needle\n" * 10, encoding="utf-8")
+    monkeypatch.setattr(workspace, "_SEARCH_TIME_BUDGET", 0.0)
+    res = await reg.dispatch("search_files", {"pattern": "needle"}, _ctx())
+    assert res.ok and res.summary == "未扫完"
+    assert "时间上限" in res.content
+
+
+def test_tree_does_not_descend_into_symlinked_dirs(tmp_path):
+    import os
+
+    root = tmp_path / "ws"
+    root.mkdir()
+    (root / "inside.txt").write_text("in", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "leak.txt").write_text("out", encoding="utf-8")
+    try:
+        os.symlink(outside, root / "linkdir")
+    except OSError as exc:
+        if os.name == "nt" and getattr(exc, "winerror", None) == 1314:
+            pytest.skip("creating symlinks requires Windows Developer Mode or privileges")
+        raise
+    ws = Workspace(root)
+    assert [rel for rel, _p in ws.walk()] == ["inside.txt"]
+    assert {e["path"]: e["type"] for e in ws.list()}["linkdir"] == "symlink"
+    assert ws._count() == 2  # inside.txt + the opaque link entry itself

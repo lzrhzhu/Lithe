@@ -28,12 +28,12 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field, replace
-from typing import Any
-from collections.abc import Callable
+from typing import Any, cast
+from collections.abc import Awaitable, Callable
 
 from lithe import (
     LLMTransport, AgentContext, AgentRuntime, LLMConfig, RunStats,
-    ToolCategory, ToolResult, ToolSpec,
+    ToolCategory, ToolRegistry, ToolResult, ToolSpec,
 )
 from lithe.modes import categories_for
 from lithe.bundles.host import AgentHost, StoreSink
@@ -145,6 +145,27 @@ class SubagentEngine:
         # ``AgentHost(capture_actions=False)`` — so a delegation's mutations
         # are not recorded twice.
         self.capture_actions = capture_actions
+        self._check_credentials()
+
+    def _check_credentials(self) -> None:
+        """A subagent routed to another endpoint must bring its own key.
+
+        ``_llm_for`` used to fall back to the orchestrator's key whenever a
+        spec named a ``base_url`` without an ``api_key`` — quietly handing
+        the host's credential to whatever that endpoint is. Fail at
+        construction, where the host can fix the roster, instead of at the
+        first delegation.
+        """
+        lc = getattr(self.host, "llm_config", None)
+        host_url = ((lc.base_url if lc else "") or "").rstrip("/")
+        for spec in self.roster._specs.values():
+            url = (spec.base_url or "").rstrip("/")
+            if url and url != host_url and not spec.api_key:
+                raise ValueError(
+                    f"subagent {spec.id!r} routes to {spec.base_url!r} without its "
+                    f"own api_key; the orchestrator's key is never forwarded to "
+                    f"another endpoint. Set api_key on the spec (explicitly, even "
+                    f"when it is the same key), or drop base_url.")
 
     @property
     def roster(self) -> SubagentRoster:
@@ -175,7 +196,8 @@ class SubagentEngine:
                       allowed_categories=None) -> list[dict]:
         """OpenAI spec list for the subagent's declared tools (minus disabled).
 
-        ``delegate`` is never included, so delegation stays one level deep.
+        A delegation tool is never included, whichever name it was
+        registered under, so delegation stays one level deep.
         ``allowed_categories`` (a category set from :func:`lithe.modes.categories_for`)
         additionally drops tools the *orchestrator's mode* does not admit —
         delegation must never widen a restricted mode's powers (an anchored /
@@ -186,7 +208,7 @@ class SubagentEngine:
         dis = set(disabled or ())
         out: list[dict] = []
         for name in spec.tools:
-            if name == "delegate" or name in dis:
+            if name in dis or _is_delegation_tool(self.host.registry, name):
                 continue
             ts = self.host.registry.spec(name)
             if ts is None:
@@ -205,7 +227,13 @@ class SubagentEngine:
         overrides: dict[str, Any] = {
             "model": spec.model or self.default_model or lc.model,
             "base_url": spec.base_url or lc.base_url,
-            "api_key": spec.api_key or lc.api_key,
+            # A different endpoint never inherits the orchestrator's key
+            # (construction already refuses the roster; this holds the line
+            # if the host config changed afterwards).
+            "api_key": spec.api_key or (
+                lc.api_key
+                if (spec.base_url or lc.base_url or "").rstrip("/")
+                == (lc.base_url or "").rstrip("/") else ""),
         }
         if spec.transport is not None:
             overrides["transport"] = spec.transport
@@ -293,17 +321,28 @@ class SubagentEngine:
                 allowed = categories_for(mode)
             except ValueError:
                 allowed = None  # unknown mode name: never widen, never crash
-        # Budgets apply per subagent run: each delegation gets its own cap,
-        # so one runaway worker cannot burn the whole ceiling unnoticed
-        # (the orchestrator's own budget is separate).
+        # The host's budget is the RUN's ceiling, delegations included: a
+        # delegation gets what is left after everything the run has spent
+        # so far (the orchestrator's own calls plus finished delegations),
+        # and counts its concurrently running siblings live (see
+        # AgentRuntime._over_budget). Each delegation used to start with the
+        # full cap, so N sequential delegations could reach (N+1) × max_cost
+        # while the ``done`` event reported a number above the configured
+        # budget.
+        max_cost, max_tokens = self._remaining_budget(parent_ctx)
+        if (max_cost is not None and max_cost <= 0) or (
+                max_tokens is not None and max_tokens <= 0):
+            stats.status = "budget_exceeded"
+            stats.error = "the run's budget was exhausted before this delegation started"
+            return stats, []
         runtime = AgentRuntime(self.host.registry, self._llm_for(spec),
                                sinks=[StoreSink(self.host.store,
                                                 capture_actions=self.capture_actions)],
                                max_steps=steps,
                                context_budget=self.host.context_budget,
                                strict_records=self.host.strict_records,
-                               max_cost=self.host.max_cost,
-                               max_total_tokens=self.host.max_total_tokens,
+                               max_cost=max_cost,
+                               max_total_tokens=max_tokens,
                                repeat_call_limit=self.host.repeat_call_limit,
                                http_client=self.host.http_client)
         # Cancellation propagates: the orchestrator's stop handle was stashed
@@ -323,6 +362,25 @@ class SubagentEngine:
         sub_ctx.extra["_delegation_slot"] = slot
         inflight = parent_ctx.shared.setdefault("_inflight_sub_usage", {})
         inflight[slot] = {"cost": 0.0, "tokens": 0}
+        # Fold this delegation's spend into the run-wide accumulator (shared
+        # by reference with the orchestrator's context): without it, the
+        # parent run's ``done`` event and store row report only the
+        # orchestrator's own calls, under-counting a multi-delegation run's
+        # true cost by everything the workers burned. Done in ``finally``:
+        # a timed-out or cancelled delegation was billed for every call it
+        # did make, and that spend used to vanish with the exception.
+        acc = parent_ctx.shared.setdefault(
+            "_subagent_usage",
+            {"delegations": 0, "cost": 0.0, "prompt_tokens": 0,
+             "completion_tokens": 0, "total_tokens": 0})
+
+        def _fold() -> None:
+            acc["delegations"] += 1
+            acc["cost"] += stats.total_cost
+            acc["prompt_tokens"] += stats.prompt_tokens
+            acc["completion_tokens"] += stats.completion_tokens
+            acc["total_tokens"] += stats.total_tokens
+
         # aclosing: a cancelled delegation must deterministically close the
         # inner runtime generator (its httpx client) instead of waiting for
         # the GC finalizer to notice.
@@ -358,27 +416,26 @@ class SubagentEngine:
         finally:
             inflight.pop(slot, None)
             sub_ctx.extra.pop("_delegation_slot", None)
-
-        # Fold this delegation's spend into the run-wide accumulator (shared
-        # by reference with the orchestrator's context): without it, the
-        # parent run's ``done`` event and store row report only the
-        # orchestrator's own calls, under-counting a multi-delegation run's
-        # true cost by everything the workers burned. Per-delegation budget
-        # caps are unchanged — this is accounting, not enforcement.
-        acc = parent_ctx.shared.setdefault(
-            "_subagent_usage",
-            {"delegations": 0, "cost": 0.0, "prompt_tokens": 0,
-             "completion_tokens": 0, "total_tokens": 0})
-        acc["delegations"] += 1
-        acc["cost"] += stats.total_cost
-        acc["prompt_tokens"] += stats.prompt_tokens
-        acc["completion_tokens"] += stats.completion_tokens
-        acc["total_tokens"] += stats.total_tokens
+            _fold()
 
         sub_actions = [a for a in self.host.store.list_actions(
             sub_ctx.run_id, sub_ctx.user_id, subagent=tag)
             if a.id is not None and a.id not in prev_ids]
         return stats, sub_actions
+
+    def _remaining_budget(self, parent_ctx: AgentContext) -> tuple[float | None, int | None]:
+        """What of the host's cost / token caps is left for a delegation
+        starting now: the caps minus the orchestrator's own spend so far
+        (``shared["_runtime_spend"]``, published by its runtime) and every
+        finished delegation's (``shared["_subagent_usage"]``). Either cap
+        unset stays ``None``."""
+        own = parent_ctx.shared.get("_runtime_spend") or {}
+        acc = parent_ctx.shared.get("_subagent_usage") or {}
+        spent_cost = float(own.get("cost") or 0.0) + float(acc.get("cost") or 0.0)
+        spent_tokens = int(own.get("tokens") or 0) + int(acc.get("total_tokens") or 0)
+        cap_cost, cap_tokens = self.host.max_cost, self.host.max_total_tokens
+        return (None if cap_cost is None else cap_cost - spent_cost,
+                None if cap_tokens is None else cap_tokens - spent_tokens)
 
     def summarize(self, spec: SubagentSpec, stats: RunStats, sub_actions: list) -> str:
         if stats.status == "failed":
@@ -410,6 +467,22 @@ class SubagentEngine:
                 parts.append("所做改动：" + "；".join(labels))
         return "\n\n".join(parts)
 
+    def _mark(self, parent_ctx: AgentContext, instance: str, sub_id: str,
+              spec: SubagentSpec, task: str, status: str, steps: int,
+              sub_actions: list) -> None:
+        self.host.store.add_message(StoredMessage(
+            role="assistant", content=None, run_id=parent_ctx.run_id,
+            user_id=parent_ctx.user_id,
+            meta={"subagent_task": {"agent": sub_id,
+                                    "display": spec.display,
+                                    "task": task,
+                                    "instance": instance,
+                                    "status": status,
+                                    "steps": steps,
+                                    "changes": sum(1 for a in sub_actions
+                                                   if a.status != "skipped")}},
+            subagent=instance))
+
     # -- delegate tool --------------------------------------------------------
     async def delegate(self, args: dict, parent_ctx: AgentContext) -> ToolResult:
         """``delegate`` tool body: validate, run a subagent, return its summary."""
@@ -426,25 +499,26 @@ class SubagentEngine:
             return ToolResult(False, "委派失败", "请给出子代理要执行的 task。")
 
         instance = f"{sub_id}:{uuid.uuid4().hex[:8]}"
-        stats, sub_actions = await self.run(sub_id, task, parent_ctx,
-                                            grounding=grounding,
-                                            instance=instance)
+        stats = RunStats()
+        sub_actions: list[Any] = []
+        marked = False
+        try:
+            stats, sub_actions = await self.run(sub_id, task, parent_ctx,
+                                                grounding=grounding,
+                                                instance=instance)
+            # Persist a compact terminal marker alongside the already-recorded
+            # instance-tagged transcript. The parent transcript excludes subagent
+            # rows by default, while history UIs can opt in and rebuild status.
+            self._mark(parent_ctx, instance, sub_id, spec, task, stats.status,
+                       stats.last_step, sub_actions)
+            marked = True
+        finally:
+            if not marked:
+                # cancelled (user stop) or timed out mid-delegation: without a
+                # terminal row the transcript kept this task "running" forever
+                self._mark(parent_ctx, instance, sub_id, spec, task, "cancelled",
+                           stats.last_step, sub_actions)
         summary = self.summarize(spec, stats, sub_actions)
-        # Persist a compact terminal marker alongside the already-recorded
-        # instance-tagged transcript. The parent transcript excludes subagent
-        # rows by default, while history UIs can opt in and rebuild status.
-        self.host.store.add_message(StoredMessage(
-            role="assistant", content=None, run_id=parent_ctx.run_id,
-            user_id=parent_ctx.user_id,
-            meta={"subagent_task": {"agent": sub_id,
-                                    "display": spec.display,
-                                    "task": task,
-                                    "instance": instance,
-                                    "status": stats.status,
-                                    "steps": stats.last_step,
-                                    "changes": sum(1 for a in sub_actions
-                                                   if a.status != "skipped")}},
-            subagent=instance))
         # ok only when the subagent actually ran to completion (naturally or
         # via its step-cap summary); cancelled / budget-cut delegations did
         # not finish their task and must not read as success to the model.
@@ -491,7 +565,19 @@ def make_delegate_tool(engine: SubagentEngine, *, name: str = "delegate",
                          "description": "可选：给子代理的补充上下文（slug / id / 参数等）"}},
          "required": ["agent", "task"]},
         ToolCategory.META, timeout=timeout)
+    setattr(handler, _DELEGATION_MARK, True)
     return spec, handler
+
+
+# Marker carried by every handler that can delegate, so a subagent's trimmed
+# toolset can exclude delegation by identity — not by the literal name
+# ``delegate``, which a renamed or parallel variant would simply sidestep.
+_DELEGATION_MARK = "_lithe_delegation"
+
+
+def _is_delegation_tool(registry: ToolRegistry, name: str) -> bool:
+    handler = registry.handler(name)
+    return handler is not None and getattr(handler, _DELEGATION_MARK, False) is True
 
 
 def _thin_event(ev: dict) -> dict | None:
@@ -590,24 +676,30 @@ def make_parallel_delegate_tool(engine: SubagentEngine,
             if engine.max_parallel else None
 
         async def run_one(item: dict) -> ToolResult:
-            async def _run() -> ToolResult:
-                if sem is not None:
-                    async with sem:
-                        return await engine.delegate(item, ctx)
-                return await engine.delegate(item, ctx)
+            async def _timed(coro: Awaitable[ToolResult]) -> ToolResult:
+                if timeout is None:
+                    return await coro
+                try:
+                    return cast(ToolResult, await asyncio.wait_for(coro, timeout))
+                except asyncio.TimeoutError:
+                    # The cancellation deterministically closes the
+                    # delegation's inner runtime generator (aclosing in
+                    # SubagentEngine.run); siblings are separate gather
+                    # children and keep running.
+                    return ToolResult(
+                        False, "执行超时",
+                        f"子代理 {item['agent']} 执行超时（{timeout:g}s 内未完成），"
+                        f"已被中止；其余子代理不受影响。")
 
-            if timeout is None:
-                return await _run()
-            try:
-                return await asyncio.wait_for(_run(), timeout)
-            except asyncio.TimeoutError:
-                # The cancellation deterministically closes the delegation's
-                # inner runtime generator (aclosing in SubagentEngine.run);
-                # siblings are separate gather children and keep running.
-                return ToolResult(
-                    False, "执行超时",
-                    f"子代理 {item['agent']} 执行超时（{timeout:g}s 内未完成），"
-                    f"已被中止；其余子代理不受影响。")
+            # The semaphore is acquired BEFORE the clock starts: a task
+            # queued behind max_parallel is not running, so it must not burn
+            # its timeout while waiting (the acquisition used to sit inside
+            # the timed coroutine, and the last tasks of a large batch timed
+            # out before they began).
+            if sem is None:
+                return await _timed(engine.delegate(item, ctx))
+            async with sem:
+                return await _timed(engine.delegate(item, ctx))
 
         # Same-agent tasks run alongside distinct-agent tasks: delegation is
         # instance-scoped (unique tag per run), so attribution, summaries
@@ -665,6 +757,7 @@ def make_parallel_delegate_tool(engine: SubagentEngine,
              }},
          "required": ["tasks"]},
         ToolCategory.META)
+    setattr(handler, _DELEGATION_MARK, True)
     return spec, handler
 
 

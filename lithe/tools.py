@@ -130,22 +130,34 @@ class ToolSpec:
 
 @dataclass
 class ToolResult:
-    """Standard contract every tool handler returns."""
+    """Standard contract every tool handler returns.
+
+    ``usage`` is for a tool that made its own model call on the side (a
+    vision or document analysis, a summarizer): the gateway's usage block
+    in any vendor shape. The runtime folds it into the run's token / cost
+    accounting and emits a ``usage`` event for it (``source="tool"``), so
+    the ``done`` event and the budget see what the call cost — a side call
+    used to be invisible to both.
+    """
     ok: bool
     summary: str
     content: str = ""
     ui: list[dict] = field(default_factory=list)
+    usage: dict | None = None
 
     def as_dict(self) -> dict:
         return {"ok": self.ok, "summary": self.summary,
-                "content": self.content, "ui": self.ui}
+                "content": self.content, "ui": self.ui,
+                **({"usage": self.usage} if self.usage else {})}
 
     @classmethod
     def from_dict(cls, d: dict) -> ToolResult:
+        usage = d.get("usage")
         return cls(ok=bool(d.get("ok", True)),
                    summary=d.get("summary", ""),
                    content=d.get("content", ""),
-                   ui=list(d.get("ui") or []))
+                   ui=list(d.get("ui") or []),
+                   usage=usage if isinstance(usage, dict) and usage else None)
 
 
 def _error_result(msg: str) -> ToolResult:
@@ -186,6 +198,13 @@ class ToolRegistry:
             registry.add_middleware(confirm_writes)
         """
         self._middlewares.append(middleware)
+
+    @property
+    def middlewares(self) -> tuple[ToolMiddleware, ...]:
+        """The installed middleware chain in run order (read-only view) —
+        lets a bundled tool notice a host that already wired its own guard
+        instead of asking twice."""
+        return tuple(self._middlewares)
 
     def add_transform(self, transform: ToolTransform) -> None:
         """Install a pre-validation argument transform:
@@ -243,6 +262,13 @@ class ToolRegistry:
         entry = self._entries.get(name)
         return entry.spec if entry else None
 
+    def handler(self, name: str) -> ToolHandler | None:
+        """The registered handler for *name* (read-only). For identity
+        checks — e.g. a bundle recognising its own tools by a marker on the
+        handler rather than by a name another tool could share."""
+        entry = self._entries.get(name)
+        return entry.handler if entry else None
+
     def reverters(self) -> dict[str, Callable]:
         """``{undo kind: reverter}`` for the UndoEngine.
 
@@ -290,7 +316,13 @@ class ToolRegistry:
             # Transforms run before validation by design: normalization is
             # supposed to fix what the model got wrong (paths, defaults,
             # redaction), so validation and middlewares see corrected args.
-            args = await tf(ctx, name, args)
+            # A raising transform is caught like a raising handler: it used
+            # to escape dispatch and kill the run with no ERROR event,
+            # breaking the failed-tool-result contract everything else follows.
+            try:
+                args = await tf(ctx, name, args)
+            except Exception as exc:  # noqa: BLE001
+                return _error_result(f"{name} 参数变换异常：{exc}")
         if not isinstance(args, dict):
             # A broken transform must not smuggle junk into validate_args or
             # the handler — surface it as the same failed-call contract.
@@ -309,9 +341,15 @@ class ToolRegistry:
                 verdict = await mw(ctx, name, args)
                 if verdict is None:
                     continue
+                if isinstance(verdict, ToolResult):
+                    return verdict
                 if isinstance(verdict, dict):
-                    verdict = ToolResult.from_dict(verdict)
-                return verdict
+                    return ToolResult.from_dict(verdict)
+                # Anything else is a broken middleware: never hand a stray
+                # value to a caller expecting ToolResult (res.ok would
+                # raise AttributeError outside any guard).
+                return _error_result(f"{name} 的中间件返回了无效结果"
+                                     f"（{type(verdict).__name__}），未执行。")
             handler = entry.handler(ctx, args)
             if entry.spec.timeout is not None:
                 result = await asyncio.wait_for(handler, entry.spec.timeout)

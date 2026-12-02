@@ -536,7 +536,7 @@ def test_parse_output_incomplete_maps_to_length():
     assert res["finish_reason"] == "length"
     res2 = _parse_output({"output": [], "status": "completed"})
     assert res2["finish_reason"] is None
-    # 其它原因的 incomplete 不冒充 token 截断
+    # 其它原因的 incomplete 不冒充 token 截断：content_filter 是自己的名字
     res3 = _parse_output(
         {
             "output": [],
@@ -544,7 +544,11 @@ def test_parse_output_incomplete_maps_to_length():
             "incomplete_details": {"reason": "content_filter"},
         }
     )
-    assert res3["finish_reason"] is None
+    assert res3["finish_reason"] == "content_filter"
+    # HTTP 200 + status failed 不是空成功：带提供方原话失败
+    with pytest.raises(RuntimeError, match="failed"):
+        _parse_output({"output": [], "status": "failed",
+                       "error": {"code": "server_error", "message": "boom"}})
 
 
 def test_parse_output_usage_normalized():
@@ -773,3 +777,141 @@ def test_messages_to_input_text_only_fast_path_unchanged():
     _, items2 = _messages_to_input(
         [{"role": "user", "content": [{"type": "text", "text": "hi"}]}])
     assert items2[0]["content"] == [{"type": "input_text", "text": "hi"}]
+
+
+# -- stream terminal events ---------------------------------------------------
+
+
+async def test_responses_stream_incomplete_is_not_a_clean_finish():
+    """The terminal event of a token-capped stream is response.incomplete.
+    Only response.completed was read, so a truncated tool call came back as
+    finish_reason=None with usage={} — a clean finish that billed nothing."""
+    frames = [
+        "event: response.output_text.delta\n"
+        'data: {"type":"response.output_text.delta","delta":"partial"}\n\n',
+        "event: response.incomplete\n"
+        'data: {"type":"response.incomplete","response":{"status":"incomplete",'
+        '"incomplete_details":{"reason":"max_output_tokens"},"output":['
+        '{"type":"message","content":[{"type":"output_text","text":"partial"}]}],'
+        '"usage":{"input_tokens":100,"output_tokens":64,"total_tokens":164}}}\n\n',
+    ]
+    async with mock_client(lambda req: sse(frames)) as client:
+        deltas, result = await drain(ResponsesTransport().complete_stream(
+            client, base_url="http://gw/responses", api_key="k", model="m",
+            messages=[{"role": "user", "content": "hi"}]))
+    assert deltas == ["partial"]
+    assert result["content"] == "partial"
+    assert result["finish_reason"] == "length"
+    assert result["usage"]["total_tokens"] == 164
+
+
+async def test_responses_stream_stops_at_the_terminal_event():
+    """A proxy may hold the connection open after response.completed; the
+    stream must not wait on it (and then fail on read timeout)."""
+    frames = _RESP_FRAMES + ["event: response.output_text.delta\n"
+                             'data: {"type":"response.output_text.delta","delta":"late"}\n\n']
+    async with mock_client(lambda req: sse(frames)) as client:
+        deltas, result = await drain(ResponsesTransport().complete_stream(
+            client, base_url="http://gw/responses", api_key="k", model="m",
+            messages=[{"role": "user", "content": "hi"}]))
+    assert deltas == ["Hi", "!"] and result["content"] == "Hi!"
+
+
+async def test_responses_stream_without_terminal_event_fails_when_empty():
+    async with mock_client(lambda req: sse([])) as client:
+        with pytest.raises(RuntimeError, match="终止事件"):
+            await drain(ResponsesTransport().complete_stream(
+                client, base_url="http://gw/responses", api_key="k", model="m",
+                messages=[{"role": "user", "content": "hi"}]))
+
+
+async def test_responses_400_that_never_clears_keeps_include():
+    """The flag used to flip BEFORE the retry; an unrelated 400 permanently
+    disabled reasoning replay. Only a retry that clears (with nothing else
+    dropped) proves the include field was the cause."""
+    posts = []
+
+    def handler(request):
+        posts.append(json.loads(request.content))
+        return httpx.Response(400, text="unknown parameter: seed")
+
+    t = ResponsesTransport()
+    async with mock_client(handler) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await t.complete(client, base_url="http://gw/responses", api_key="k",
+                             model="m", messages=[{"role": "user", "content": "hi"}],
+                             extra_body={"seed": 7})
+    assert len(posts) == 2 and t._include_reasoning is True
+    client = Client({"output": [{"type": "message",
+                                 "content": [{"type": "output_text", "text": "ok"}]}]})
+    await t.complete(client, base_url="http://gw/responses", api_key="k", model="m",
+                     messages=[{"role": "user", "content": "again"}])
+    assert client.payload["include"] == ["reasoning.encrypted_content"]
+
+
+def test_messages_to_input_omits_empty_assistant_text_on_tool_turns():
+    """A tool-call-only assistant turn must not emit an empty output_text
+    part (not a valid content part); the function_call items stand alone."""
+    _, items = _messages_to_input([
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "c1", "function": {"name": "echo", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "r"},
+    ])
+    kinds = [item.get("type") or item.get("role") for item in items]
+    assert kinds == ["user", "function_call", "function_call_output"]
+    # an assistant turn WITH text keeps its message item
+    _, items = _messages_to_input([{"role": "assistant", "content": "hi"}])
+    assert items[0]["content"] == [{"type": "output_text", "text": "hi"}]
+
+
+# -- include is a union; failure events are failures --------------------------------
+
+
+async def test_host_include_survives_the_internal_reasoning_include():
+    """The internal ``include`` used to be assigned after the extra_body
+    merge, dropping whatever the host asked for there."""
+    client = CaptureClient({"output": [{"type": "message", "status": "completed",
+                                        "content": [{"type": "output_text", "text": "ok"}]}]})
+    await ResponsesTransport().complete(
+        client, base_url="http://gw/responses", api_key="k", model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        extra_body={"include": ["file_search_call.results"]})
+    assert sorted(client.posts[0]["json"]["include"]) == [
+        "file_search_call.results", "reasoning.encrypted_content"]
+
+
+async def test_include_drop_pass_removes_only_the_internal_entry():
+    posts = []
+
+    def handler(request):
+        posts.append(json.loads(request.content))
+        if "reasoning.encrypted_content" in (posts[-1].get("include") or []):
+            return httpx.Response(400, text="unknown: reasoning.encrypted_content")
+        return httpx.Response(200, json={"output": [], "status": "completed"})
+
+    async with mock_client(handler) as client:
+        await ResponsesTransport().complete(
+            client, base_url="http://gw/responses", api_key="k", model="m",
+            messages=[{"role": "user", "content": "hi"}],
+            extra_body={"include": ["file_search_call.results"]})
+    assert posts[1]["include"] == ["file_search_call.results"]
+
+
+async def test_responses_stream_cancelled_event_is_an_error():
+    async with mock_client(lambda req: sse([
+            'event: response.cancelled\ndata: {"type":"response.cancelled","response":{}}\n\n'])) as client:
+        with pytest.raises(RuntimeError, match="取消"):
+            await drain(ResponsesTransport().complete_stream(
+                client, base_url="http://gw/responses", api_key="k", model="m",
+                messages=[{"role": "user", "content": "hi"}]))
+
+
+async def test_responses_stream_without_terminal_marks_delivered_content_as_cut():
+    async with mock_client(lambda req: sse([
+            'event: response.output_text.delta\n'
+            'data: {"type":"response.output_text.delta","delta":"partial"}\n\n'])) as client:
+        deltas, result = await drain(ResponsesTransport().complete_stream(
+            client, base_url="http://gw/responses", api_key="k", model="m",
+            messages=[{"role": "user", "content": "hi"}]))
+    assert deltas == ["partial"] and result["finish_reason"] == "stream_cut"

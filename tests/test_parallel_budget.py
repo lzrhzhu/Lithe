@@ -126,10 +126,10 @@ async def test_parallel_delegations_share_one_cost_ceiling(tmp_path):
     assert total_calls < 6, f"ceiling not enforced: {total_calls} calls made"
 
 
-async def test_sequential_delegations_keep_independent_caps(tmp_path):
-    """Back-to-back delegations do not see each other's spend: the slot is
-    popped when each delegation ends (both children spend their full 1.2
-    alone-side budget without the other's completed spend counting)."""
+async def test_sequential_delegations_share_the_run_budget(tmp_path):
+    """``max_cost`` is the RUN's ceiling, delegations included. Each
+    delegation used to start with the full cap, so N sequential delegations
+    reached (N+1) × max_cost while ``done`` reported a cost above the budget."""
     store = JsonlRunStore(tmp_path)
     reg = ToolRegistry()
     reg.register(ToolSpec("note", "n", category=ToolCategory.READ), _note)
@@ -148,12 +148,73 @@ async def test_sequential_delegations_keep_independent_caps(tmp_path):
     register_delegate_tools(reg, engine, parallel=True)
 
     ctx = AgentContext(run_id="r", user_id="u")
-    for _ in range(2):
-        res = await reg.dispatch(
-            "delegate_parallel", {"tasks": [{"agent": "w", "task": "t"}]}, ctx)
-        assert res.ok
-        assert "超出预算" not in res.content, (
-            "a completed delegation's spend must not count against the next")
-    assert tr.calls == 6
+    first = await reg.dispatch(
+        "delegate_parallel", {"tasks": [{"agent": "w", "task": "t"}]}, ctx)
+    assert first.ok and tr.calls == 3          # 1.2 spent: the last call overshoots
+    second = await reg.dispatch(
+        "delegate_parallel", {"tasks": [{"agent": "w", "task": "t"}]}, ctx)
+    assert second.ok is False and "超出预算" in second.content
+    assert tr.calls == 3, "a delegation starting over budget makes no model call"
     # the inflight map is fully cleaned up after the delegations
     assert ctx.shared.get("_inflight_sub_usage") == {}
+    acc = ctx.shared["_subagent_usage"]
+    assert acc["delegations"] == 1 and abs(acc["cost"] - 1.2) < 1e-9
+
+
+async def test_delegation_budget_counts_the_orchestrator_spend(tmp_path):
+    store = JsonlRunStore(tmp_path)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("note", "n", category=ToolCategory.READ), _note)
+    host = AgentHost(reg,
+                     LLMConfig(model="m", base_url="x", api_key="k"),
+                     store, max_cost=1.0, max_steps=6)
+    script = [
+        {"tool_calls": [_tc("note", {})]},
+        {"tool_calls": [_tc("note", {}, "c2")]},
+        {"content": "child done"},
+    ]
+    tr = _ScriptedTransport(list(script), cost=0.4)
+    engine = SubagentEngine(host, SubagentRoster([
+        SubagentSpec("w", "w", "d", ["note"], "p", transport=tr)]))
+    register_delegate_tools(reg, engine)
+
+    ctx = AgentContext(run_id="r", user_id="u")
+    # the orchestrator's runtime has already spent 0.9 of the run's 1.0
+    ctx.shared["_runtime_spend"] = {"cost": 0.9, "tokens": 0}
+    res = await reg.dispatch("delegate", {"agent": "w", "task": "t"}, ctx)
+    assert res.ok is False and "超出预算" in res.content
+    assert tr.calls == 1, "0.1 was left: the first call (0.4) ends the worker"
+
+
+async def test_timed_out_delegation_still_folds_its_spend(tmp_path):
+    """A worker cancelled by its timeout was billed for every call it made;
+    that spend used to vanish with the CancelledError."""
+    class _SlowThenStop:
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, client, **kw):
+            self.calls += 1
+            await asyncio.sleep(0.05)
+            return {"content": "", "tool_calls": [_tc("note", {})],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5,
+                              "total_tokens": 15, "cost": 0.3}}
+
+    store = JsonlRunStore(tmp_path)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("note", "n", category=ToolCategory.READ), _note)
+    host = AgentHost(reg, LLMConfig(model="m", base_url="x", api_key="k"), store)
+    engine = SubagentEngine(host, SubagentRoster([
+        SubagentSpec("w", "w", "d", ["note"], "p", transport=_SlowThenStop())]))
+    register_delegate_tools(reg, engine, timeout=0.12)
+
+    ctx = AgentContext(run_id="r", user_id="u")
+    store.create_run("r", "u", "t")
+    res = await reg.dispatch("delegate", {"agent": "w", "task": "t"}, ctx)
+    assert res.ok is False and res.summary == "执行超时"
+    acc = ctx.shared["_subagent_usage"]
+    assert acc["delegations"] == 1 and acc["cost"] > 0
+    # and the transcript does not keep the task "running" forever
+    rows = [m for m in store.messages_for_runs(["r"], "u", exclude_subagent=False)
+            if (m.get("meta") or {}).get("subagent_task")]
+    assert rows and rows[-1]["meta"]["subagent_task"]["status"] == "cancelled"

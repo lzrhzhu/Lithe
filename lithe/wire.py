@@ -14,10 +14,13 @@ on the standard library and httpx, never on a host application.
 """
 from __future__ import annotations
 
+import math
 import random
 import time
 from email.utils import parsedate_to_datetime
 from collections.abc import AsyncIterator
+from typing import Any, cast
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -26,6 +29,11 @@ import httpx
 # cannot fix it, so callers fail fast instead of burning the attempt budget.
 _RETRYABLE_STATUS = frozenset({408, 425, 429}).union(range(500, 600))
 
+# Upper bound on an honored ``Retry-After``: one header must not park a call
+# for an hour (or forever, for an ``inf``) inside the retry loop, where only
+# cancellation would break the sleep.
+_RETRY_AFTER_CAP = 60.0
+
 
 def _retryable_status(code: int) -> bool:
     return code in _RETRYABLE_STATUS
@@ -33,17 +41,22 @@ def _retryable_status(code: int) -> bool:
 
 def _retry_after(resp: httpx.Response) -> float | None:
     """Parse a ``Retry-After`` header (delay-seconds or HTTP-date) into a
-    delay in seconds; ``None`` when absent or unparseable."""
+    delay in seconds; ``None`` when absent or unparseable. Clamped to
+    ``[0, _RETRY_AFTER_CAP]``; a non-finite value counts as unparseable."""
     val = resp.headers.get("Retry-After")
     if not val:
         return None
     try:
-        return max(0.0, float(val))
+        delay = float(val)
     except ValueError:
         pass
+    else:
+        if math.isfinite(delay):
+            return min(max(0.0, delay), _RETRY_AFTER_CAP)
+        return None
     try:
         when = parsedate_to_datetime(val)
-        return max(0.0, when.timestamp() - time.time())
+        return min(max(0.0, when.timestamp() - time.time()), _RETRY_AFTER_CAP)
     except (TypeError, ValueError, OverflowError, OSError):
         return None
 
@@ -60,6 +73,67 @@ def bearer_headers(api_key: str, extra: dict | None = None) -> dict:
     if extra:
         headers.update(extra)
     return headers
+
+
+# How much of a gateway error body rides an error message: enough for
+# "Incorrect API key provided" / "insufficient_quota" / "The model `x` does
+# not exist", never a stack trace's worth of JSON.
+_ERROR_BODY_CAP = 200
+
+
+def safe_url(url: Any) -> str:
+    """``scheme://host/path`` of *url* — no query string, no userinfo.
+
+    Gateways that take the key as ``?key=`` (Gemini's OpenAI-compat mode,
+    many self-hosted routers) would otherwise see it reproduced in every
+    log line, error event and stored ``run_final`` row that quotes the URL.
+    """
+    try:
+        parts = urlsplit(str(url))
+    except ValueError:
+        return ""
+    host = parts.hostname or ""
+    if parts.port:
+        host += f":{parts.port}"
+    return f"{parts.scheme}://{host}{parts.path}" if host else ""
+
+
+def http_error(resp: httpx.Response, *, detail: str = "") -> httpx.HTTPStatusError:
+    """An :class:`httpx.HTTPStatusError` that says what the gateway said.
+
+    httpx's own message is ``"Client error '401 Unauthorized' for url: …"``
+    — status and URL only, so a bad key, an exhausted quota and a missing
+    model were indistinguishable in every error event and store row. The
+    body (capped, folded to one line) is the message here; the URL is the
+    query-free :func:`safe_url` form.
+    """
+    status = resp.status_code
+    if not detail:
+        try:
+            detail = " ".join((resp.text or "").split())[:_ERROR_BODY_CAP]
+        except Exception:  # noqa: BLE001 — unreadable body: status still says something
+            detail = ""
+    where = safe_url(getattr(getattr(resp, "request", None), "url", ""))
+    label = f"HTTP {status}"
+    if 300 <= status < 400:
+        target = resp.headers.get("Location", "")
+        label = (f"HTTP {status} redirect to {safe_url(target) or 'another URL'}"
+                 if target else f"HTTP {status} redirect")
+        detail = detail or "base_url 重定向到别的地址；请把 base_url 设为最终地址（为保护 API key 不跟随重定向）"
+    message = f"{label}: {detail}" if detail else label
+    if where:
+        message += f" [{where}]"
+    return httpx.HTTPStatusError(
+        message, request=cast(httpx.Request, getattr(resp, "request", None)),
+        response=resp)
+
+
+def raise_for_status(resp: httpx.Response) -> None:
+    """``resp.raise_for_status()`` with a diagnosable error (see
+    :func:`http_error`); a no-op for a 2xx."""
+    if 200 <= resp.status_code < 300:
+        return
+    raise http_error(resp)
 
 
 def extra_body_hint(extra_body: dict | None) -> str | None:

@@ -1,9 +1,11 @@
 """Agent modes and tool categories.
 
 A *mode* selects which tool categories the runtime exposes to the model. Tools
-are registered with a category (read / write / meta); the runtime filters by
-mode so e.g. a read-only "anchored" discussion mode can never call a write
-tool, regardless of what the host registered.
+are registered with a category (read / write / meta); the mode shapes the
+spec list (:meth:`ToolRegistry.specs_for_mode`), and the runtime only
+dispatches tools that were advertised on the call — so a read-only "anchored"
+discussion mode can never run a write tool, regardless of what the host
+registered: a hallucinated call to a hidden tool is refused, not executed.
 
 Hosts may register their own modes (e.g. a supervised mode exposing read +
 meta only) via :func:`register_mode`. Unknown modes raise :class:`ValueError`

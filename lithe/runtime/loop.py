@@ -21,6 +21,7 @@ import contextlib
 import itertools
 import json
 import logging
+import re
 import threading
 import time
 from typing import Any
@@ -44,7 +45,7 @@ from lithe.runtime.protocol import (
     stop_triggered as _stop_triggered,
 )
 from lithe.tools import ToolRegistry, ToolResult
-from lithe.transports import make_transport
+from lithe.transports import make_transport, norm_usage
 from lithe.windowing import (
     DEFAULT_CONTEXT_BUDGET, _context_size, _message_size, _trim_context,
 )
@@ -69,6 +70,33 @@ def _exc_detail(exc: BaseException) -> str:
     detail = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
     return detail[:_ERROR_DETAIL_CAP] + ("…" if len(detail) > _ERROR_DETAIL_CAP
                                          else "")
+
+
+def _http_detail(exc: httpx.HTTPStatusError) -> str:
+    """The gateway's own words from a transport-raised HTTP error — the
+    ``"HTTP 401: <body>"`` message minus its label and query-free URL
+    bracket — capped for the display channel. Empty when there are none."""
+    text = str(exc)
+    m = re.match(r"HTTP \d+(?:-\d+)?:?\s*(.*)", text, re.DOTALL)
+    detail = (m.group(1) if m else text).strip()
+    detail = re.sub(r"\s*\[[^\]]*\]\s*$", "", detail).strip()
+    return detail[:_ERROR_DETAIL_CAP] + ("…" if len(detail) > _ERROR_DETAIL_CAP else "")
+
+
+def _advertised_names(tools_spec: list[dict] | None) -> frozenset[str]:
+    """Tool names in an OpenAI function spec list — ``{"type": "function",
+    "function": {"name": …}}``, or a top-level ``name`` for a provider
+    built-in spec passed through unchanged. Empty when nothing was offered,
+    which is what makes the dispatch fence hold on a no-tools call too."""
+    names: set[str] = set()
+    for spec in tools_spec or ():
+        if not isinstance(spec, dict):
+            continue
+        fn = spec.get("function")
+        name = fn.get("name") if isinstance(fn, dict) else spec.get("name")
+        if isinstance(name, str) and name:
+            names.add(name)
+    return frozenset(names)
 
 # Run cut short by its cost/token budget (instead of the step cap): the notice
 # becomes the run's final text so the frontend can show why it stopped.
@@ -143,10 +171,42 @@ class AgentRuntime:
         # Off by default so AgentHost-based hosts never see duplicates.
         self.emit_envelope = emit_envelope
         self.transport = make_transport(llm_config.transport)
-        # Per-run monotonic event counter, reset at each run() start (see
-        # _emit): consumers multiplexing runs over one channel get stable
-        # ordering and gap detection without re-implementing enrichment.
-        self._seq = itertools.count()
+        # Per-run monotonic event counters, keyed by the running context and
+        # reset at each run() start (see _emit): consumers multiplexing runs
+        # over one channel get stable ordering and gap detection without
+        # re-implementing enrichment. One shared counter used to give two
+        # overlapping runs on one runtime duplicate, non-monotonic seqs.
+        self._seqs: dict[int, itertools.count] = {}
+
+    def _side_usage_event(self, ctx: AgentContext, stats: RunStats,
+                          cfg: LLMConfig, tool_name: str, usage: dict) -> Event:
+        """Fold a tool's own model call into the run's accounting and return
+        the ``usage`` event for it: tokens, cost (priced like any call) and
+        the orchestrator's published spend — so a side call (a vision or
+        document analysis) counts toward the budget and the ``done`` totals
+        exactly like a loop call, instead of being invisible to both."""
+        prompt = _as_int(usage.get("prompt_tokens"))
+        completion = _as_int(usage.get("completion_tokens"))
+        cached = _as_int(usage.get("cached_tokens"))
+        cache_written = _as_int(usage.get("cache_write_tokens"))
+        total = _as_int(usage.get("total_tokens")) or (prompt + completion)
+        call_cost = _call_cost(cfg, usage)
+        stats.prompt_tokens += prompt
+        stats.completion_tokens += completion
+        stats.cached_tokens += cached
+        stats.cache_write_tokens += cache_written
+        stats.total_tokens += total
+        stats.total_cost += call_cost
+        if ctx.subagent is None:
+            ctx.shared["_runtime_spend"] = {"cost": stats.total_cost,
+                                            "tokens": stats.total_tokens}
+        return {
+            "type": EventType.USAGE, "source": "tool", "tool": tool_name,
+            "step": stats.last_step,
+            "prompt_tokens": prompt, "completion_tokens": completion,
+            "cached_tokens": cached, "cache_write_tokens": cache_written,
+            "total_tokens": total, "cost": call_cost,
+        }
 
     def _over_budget(self, ctx: AgentContext, stats: RunStats) -> bool:
         """True when cumulative cost / token accounting has crossed the
@@ -241,7 +301,10 @@ class AgentRuntime:
         detect gaps) without re-implementing enrichment per host.
         """
         event.setdefault("run_id", ctx.run_id)
-        event["seq"] = next(self._seq)
+        counter = self._seqs.get(id(ctx))
+        if counter is None:
+            counter = self._seqs[id(ctx)] = itertools.count()
+        event["seq"] = next(counter)
         await self._publish(ctx, event)
         return event
 
@@ -256,12 +319,65 @@ class AgentRuntime:
         inbox: Any | None = None,
     ) -> AsyncGenerator[Event, None]:
         """Run the model ↔ tool loop until a final answer, an error, the step
+        cap, or a cancellation. See :meth:`_run_steps` for the semantics;
+        this wrapper only guarantees that every way out leaves ``stats``
+        telling the truth (see below).
+        """
+        stats = stats if stats is not None else RunStats()
+        # perf_counter everywhere a span is measured: on Windows monotonic()
+        # ticks every ~15 ms, so a short run's duration rounded to 0.0.
+        started = time.perf_counter()
+        try:
+            async with contextlib.aclosing(self._run_steps(
+                    ctx, messages, tools_spec, stats=stats, stop=stop,
+                    inbox=inbox)) as stream:
+                async for event in stream:
+                    yield event
+        except asyncio.CancelledError:
+            # A task cancellation used to leave status at its default
+            # "done": a run that was cut mid-flight read as complete.
+            stats.status = "cancelled"
+            raise
+        except GeneratorExit:
+            # The consumer stopped iterating and closed the generator.
+            stats.status = "cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001
+            if stats.status in ("", "done"):
+                stats.status = "failed"
+                stats.error = _exc_detail(exc)
+            raise
+        finally:
+            if not stats.duration_s:
+                stats.duration_s = round(time.perf_counter() - started, 3)
+            self._seqs.pop(id(ctx), None)
+            # The run's handles are run-scoped: a subagent dispatched on the
+            # same context after the run must not inherit a finished run's
+            # stop handle (a host that sets it to mean "done" would cancel
+            # the worker on its first check).
+            ctx.shared.pop("_runtime_stop", None)
+            ctx.shared.pop("_runtime_inbox", None)
+
+    async def _run_steps(
+        self,
+        ctx: AgentContext,
+        messages: list[dict],
+        tools_spec: list[dict],
+        *,
+        stats: RunStats | None = None,
+        stop: asyncio.Event | threading.Event | Callable[[], bool] | None = None,
+        inbox: Any | None = None,
+    ) -> AsyncGenerator[Event, None]:
+        """Run the model ↔ tool loop until a final answer, an error, the step
         cap, or a cancellation.
 
         ``messages`` is the host-built initial list (system + history + user
-        task); the runtime appends each assistant/tool turn in place, so a host
-        or sink can read the full conversation afterwards. ``tools_spec`` is the
-        OpenAI function spec list (e.g. ``registry.specs_for_mode(...)``).
+        task); the runtime appends each assistant/tool turn in place, so a
+        host or sink can read the full conversation afterwards. ``tools_spec`` is the
+        OpenAI function spec list (e.g. ``registry.specs_for_mode(...)``), and
+        it is also the dispatch fence: a returned tool call naming a tool
+        this list did not offer is answered with a failed result and never
+        executed, whatever the registry holds.
 
         ``stop`` is a cancellation handle — an ``asyncio.Event``, a
         ``threading.Event``, or any zero-arg callable returning truthiness. It
@@ -286,8 +402,8 @@ class AgentRuntime:
         stats = stats if stats is not None else RunStats()
         cfg = self.llm_config
         stats.context_window = cfg.context_window
-        started = time.monotonic()
-        self._seq = itertools.count()
+        started = time.perf_counter()
+        self._seqs[id(ctx)] = itertools.count()
         # Publish the stop handle into the run's shared state so derived
         # runtimes (subagents) can propagate cancellation. Always set (even
         # to None) so a reused context never inherits a previous run's handle.
@@ -332,7 +448,7 @@ class AgentRuntime:
                                                size_state, repeat_state, stop,
                                                inbox):
                     yield event
-        stats.duration_s = round(time.monotonic() - started, 3)
+        stats.duration_s = round(time.perf_counter() - started, 3)
         if self.emit_envelope:
             yield await self._emit(ctx, {
                 "type": EventType.DONE, "run_id": ctx.run_id,
@@ -453,12 +569,20 @@ class AgentRuntime:
 
         eff_tools = None if wrap_up else (tools_spec or None)
         tool_choice = "none" if wrap_up else "auto"
+        # Dispatch fence: only a tool this call advertised may execute. The
+        # spec list already encodes every policy — the mode (specs_for_mode
+        # drops out-of-mode categories), disabled tools, a subagent's trimmed
+        # toolset, a host's hand-picked list — but shaping what the model is
+        # *told* is not a fence: a hallucinated call, or one primed by a
+        # prior turn's history, to a write tool in a read-only run used to be
+        # dispatched all the same.
+        advertised = _advertised_names(eff_tools)
         # One retry when the model returns a completely empty response (no
         # text, no tool calls) — a transient gateway hiccup that previously
         # ended the run "successfully" with an empty final answer.
         for empty_attempt in range(2):
             result = None
-            call_t0 = time.monotonic()
+            call_t0 = time.perf_counter()
             ttft_ms: int | None = None  # first streamed delta of this call
             try:
                 stream_fn = getattr(self.transport, "complete_stream", None)
@@ -501,7 +625,7 @@ class AgentRuntime:
                                     # that proves generation started (and
                                     # echoed on the call's usage event).
                                     ttft_ms = round(
-                                        (time.monotonic() - call_t0) * 1000)
+                                        (time.perf_counter() - call_t0) * 1000)
                                     delta_ev["ttft_ms"] = ttft_ms
                                 yield await self._emit(ctx, delta_ev)
                             elif "result" in part:
@@ -523,6 +647,12 @@ class AgentRuntime:
             except httpx.HTTPStatusError as exc:
                 log.warning("agent model error: %s", exc)
                 message = f"模型请求失败（{exc.response.status_code}）"
+                detail = _http_detail(exc)
+                if detail:
+                    # What the gateway said ("Incorrect API key provided",
+                    # "insufficient_quota", "The model `x` does not exist"):
+                    # without it a bad key and a missing model read the same.
+                    message = f"{message}：{detail}"
                 hint = getattr(exc, "lithe_hint", None)
                 if hint:
                     # Annotated by the transport: a 400 that may stem from
@@ -567,16 +697,24 @@ class AgentRuntime:
             prompt = _as_int(usage.get("prompt_tokens"))
             completion = _as_int(usage.get("completion_tokens"))
             cached = _as_int(usage.get("cached_tokens"))
+            cache_written = _as_int(usage.get("cache_write_tokens"))
             reason_tok = _as_int(usage.get("reasoning_tokens"))
             total = _as_int(usage.get("total_tokens")) or (prompt + completion)
             call_cost = _call_cost(cfg, usage)
             stats.prompt_tokens += prompt
             stats.completion_tokens += completion
             stats.cached_tokens += cached
+            stats.cache_write_tokens += cache_written
             stats.reasoning_tokens += reason_tok
             stats.total_tokens += total
             stats.total_cost += call_cost
             stats.context_tokens = prompt  # measured input length of this call
+            if ctx.subagent is None:
+                # The orchestrator's running total, for the delegation budget
+                # (SubagentEngine._remaining_budget): the run's cap must
+                # cover every call the run makes, not only a worker's own.
+                ctx.shared["_runtime_spend"] = {"cost": stats.total_cost,
+                                                "tokens": stats.total_tokens}
             if prompt > 0:
                 # Calibrate chars-per-token from the measured request: this
                 # ratio converts the token-window-based trim budget into the
@@ -585,22 +723,45 @@ class AgentRuntime:
                 size_state["cpt"] = max(1.0, size_state["chars"]) / prompt
 
             if (empty_attempt == 0 and not wrap_up and not tool_calls
-                    and not content.strip() and finish_reason != "length"):
+                    and not content.strip()
+                    and finish_reason not in ("length", "stream_cut", "content_filter")):
                 # Empty, untruncated, toolless: almost certainly a gateway
-                # hiccup — pay one extra call before trusting it.
+                # hiccup — pay one extra call before trusting it. A cut
+                # stream or a content filter is not a hiccup: retrying would
+                # buy the same outcome again.
                 log.warning("model returned an empty response (step %d); "
                             "retrying once", step)
                 state["empty_retried"] = True
                 continue
             break
 
-        truncated = finish_reason == "length"
+        truncated = finish_reason in ("length", "stream_cut")
         if truncated:
-            # max_tokens cut the generation mid-flight: mark that for the
-            # model and the user instead of silently treating a partial
+            # The generation was cut mid-flight (the max_tokens cap, or a
+            # stream that ended before its terminal event): mark that for
+            # the model and the user instead of silently treating a partial
             # answer (or a half-written tool_call) as complete.
-            notice = "（输出已达到 max_tokens 上限，内容被截断。）"
+            notice = ("（连接在输出完成前中断，内容可能被截断。）"
+                      if finish_reason == "stream_cut"
+                      else "（输出已达到 max_tokens 上限，内容被截断。）")
             content = f"{content.rstrip()}\n\n{notice}" if content.strip() else notice
+        elif finish_reason == "content_filter" and not tool_calls:
+            if not content.strip():
+                # Nothing came through: a filtered generation is not an
+                # "empty response" to retry — the same request buys the
+                # same refusal — and the reason must not be lost.
+                stats.status = "empty_response"
+                stats.final_text = ""
+                stats.error = ("model output was blocked by the provider's "
+                               "content filter")
+                state["finished"] = True
+                yield await self._emit(
+                    ctx, {"type": EventType.ERROR, "code": "content_filter",
+                          "message": ("模型输出被提供方的内容过滤拦截"
+                                      "（finish_reason=content_filter）。"
+                                      "请调整请求的表述，或换一种方式完成该任务。")})
+                return
+            content = f"{content.rstrip()}\n\n（输出被提供方的内容过滤提前结束。）"
 
         messages.append(_normalize_assistant(
             {"content": content, "tool_calls": tool_calls or None,
@@ -628,7 +789,8 @@ class AgentRuntime:
         yield await self._emit(ctx, {
             "type": EventType.USAGE, "step": step,
             "prompt_tokens": prompt, "completion_tokens": completion,
-            "cached_tokens": cached, "reasoning_tokens": reason_tok,
+            "cached_tokens": cached, "cache_write_tokens": cache_written,
+            "reasoning_tokens": reason_tok,
             "total_tokens": total, "cost": call_cost,
             "context_tokens": prompt, "context_chars": ctx_chars,
             "context_window": window, "context_percent": percent,
@@ -686,6 +848,8 @@ class AgentRuntime:
             yield await self._emit(ctx, {"type": EventType.CANCELLED, "step": step})
             return
 
+        withheld: set[int] = set()
+        nameless: set[int] = set()
         parsed: list[tuple[dict, dict, str | None]] = []
         for tc in tool_calls:
             if not (isinstance(tc, dict) and isinstance(tc.get("function"), dict)):
@@ -696,7 +860,13 @@ class AgentRuntime:
                 # A function dict without a usable name cannot be dispatched;
                 # answer it as a failed call (the id still needs a tool
                 # result) instead of crashing the run with a KeyError.
-                err = err or "缺少可用的 function.name"
+                nameless.add(len(parsed))
+                name = None
+            elif name not in advertised:
+                # Not offered on this call (mode fence, disabled, trimmed
+                # subagent toolset, withheld on a wrap-up): answered below
+                # like a failed call, never dispatched.
+                withheld.add(len(parsed))
             parsed.append((tc, args, err))
 
         # Announce every tool call before anything executes: a slow tool must
@@ -721,7 +891,7 @@ class AgentRuntime:
 
         groups: list[tuple[bool, list[int]]] = []
         for idx, (tc, _args, err) in enumerate(parsed):
-            if err is not None:
+            if err is not None or idx in withheld or idx in nameless:
                 continue
             batch = _batchable(tc["function"].get("name"))
             if groups and groups[-1][0] == batch:
@@ -731,6 +901,10 @@ class AgentRuntime:
 
         results: dict[int, ToolResult] = {}
         timings: dict[int, int] = {}  # idx → dispatch wall-clock (ms)
+        # Usage a tool reports for a model call it made on the side
+        # (ToolResult.usage): accounted after the group, since a nested
+        # coroutine cannot yield the event itself.
+        side_usage: list[tuple[str, dict]] = []
 
         async def _dispatch_at(i: int) -> ToolResult:
             tc, args, _err = parsed[i]
@@ -744,9 +918,11 @@ class AgentRuntime:
                 # signature, so the epoch bump restarts their counters.
                 repeat_state["epoch"] += 1
                 bumped = True
-            t0 = time.monotonic()
+            t0 = time.perf_counter()
             res = await self.registry.dispatch(name, args, ctx)
-            timings[i] = round((time.monotonic() - t0) * 1000)
+            timings[i] = round((time.perf_counter() - t0) * 1000)
+            if res.usage:
+                side_usage.append((name, norm_usage(res.usage)))
             if self.repeat_call_limit is not None:
                 # Stuck-model guard: the identical (tool, args) call issued
                 # yet again — with no mutating tool in between — gets an
@@ -780,15 +956,31 @@ class AgentRuntime:
                 for i in idxs:
                     results[i] = await _dispatch_at(i)
 
+        for tool_name, usage in side_usage:
+            yield await self._emit(
+                ctx, self._side_usage_event(ctx, stats, cfg, tool_name, usage))
         for idx, (tc, _args, err) in enumerate(parsed):
+            name = (tc.get("function") or {}).get("name") or ""
+            if idx in nameless:
+                results[idx] = ToolResult(False, "参数错误", (
+                    "工具调用缺少可用的 function.name，无法执行；"
+                    "请重新发起带工具名的调用。"))
+                continue
+            if idx in withheld:
+                results[idx] = ToolResult(False, "工具不可用", (
+                    f"工具 {name} 不在本次运行的可用工具列表中，不会执行。"
+                    f"请改用可用的工具，或基于已有信息直接回复；不要重复调用它。"))
+                continue
             if err is None:
                 continue
-            name = (tc.get("function") or {}).get("name") or ""
             if truncated:
-                # finish_reason=="length": the arguments JSON was cut off by
-                # the token cap, not mis-written by the model. Tell it so —
-                # "invalid JSON" alone invites a byte-identical retry.
-                msg = (f"工具 {name} 的 arguments 因输出达到 max_tokens 上限被截断，"
+                # finish_reason "length" / "stream_cut": the arguments JSON
+                # was cut off — by the token cap or by the connection — not
+                # mis-written by the model. Tell it so — "invalid JSON"
+                # alone invites a byte-identical retry.
+                cause = ("因连接在输出完成前中断" if finish_reason == "stream_cut"
+                         else "因输出达到 max_tokens 上限")
+                msg = (f"工具 {name} 的 arguments {cause}被截断，"
                        f"不是完整 JSON。请重新发起该调用，必要时精简参数或"
                        f"减少同一步的工具调用数量。")
             else:
@@ -815,6 +1007,7 @@ class AgentRuntime:
                 "tool_call_id": tcid,
                 "meta": {"ok": res.ok, "summary": res.summary, "ui": res.ui},
             })
-            messages.append({"role": "tool", "tool_call_id": tcid, "content": res.content})
+            messages.append({"role": "tool", "tool_call_id": tcid, "content": res.content,
+                             **({"is_error": True} if not res.ok else {})})
             size_state["chars"] += _message_size(messages[-1])
         return

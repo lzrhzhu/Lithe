@@ -6,10 +6,12 @@ LLMConfig field forwarding, and sink error isolation -- all against
 scripted transports, no network."""
 from __future__ import annotations
 
+import asyncio
 import json
 from types import SimpleNamespace
 
 import httpx
+import pytest
 
 from lithe import (
     AgentContext, AgentRuntime, LLMConfig, RunStats, ToolCategory,
@@ -696,3 +698,210 @@ async def test_runtime_forwards_reasoning_effort():
     ctx = AgentContext(run_id="r", user_id="u")
     _ = [e async for e in rt.run(ctx, [{"role": "user", "content": "hi"}], [])]
     assert transport.calls[0]["reasoning_effort"] == "medium"
+
+
+# -- finish_reason vocabulary and diagnosable errors --------------------------------
+
+
+async def test_content_filter_without_text_is_not_retried_as_empty():
+    """A filtered generation used to go through the empty-response retry and
+    end as 「模型返回了空响应」 — the reason lost from events and the store."""
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e"), echo)
+    transport = KwTransport([{"content": "", "finish_reason": "content_filter"}])
+    sink = Sink()
+    rt = _runtime_t(transport, registry=reg, sinks=[sink])
+    stats = RunStats()
+    events = [e async for e in rt.run(_ctx(), [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode(), stats=stats)]
+    assert len(transport.calls) == 1, "a filter refusal is not a hiccup to retry"
+    err = next(e for e in events if e["type"] == "error")
+    assert err["code"] == "content_filter" and "content_filter" in err["message"]
+    assert stats.status == "empty_response" and "content filter" in stats.error
+
+
+async def test_content_filter_with_text_keeps_the_text_and_says_so():
+    transport = KwTransport([{"content": "partial answer", "finish_reason": "content_filter"}])
+    rt = _runtime_t(transport)
+    stats = RunStats()
+    _ = [e async for e in rt.run(_ctx(), [{"role": "user", "content": "hi"}], [],
+                                 stats=stats)]
+    assert stats.status == "done"
+    assert "partial answer" in stats.final_text and "内容过滤" in stats.final_text
+
+
+async def test_stream_cut_marks_text_and_tool_arguments():
+    transport = KwTransport([{"content": "half an answer", "finish_reason": "stream_cut"}])
+    rt = _runtime_t(transport)
+    stats = RunStats()
+    _ = [e async for e in rt.run(_ctx(), [{"role": "user", "content": "hi"}], [],
+                                 stats=stats)]
+    assert "连接在输出完成前中断" in stats.final_text
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e"), echo)
+    cut_call = {"id": "c1", "type": "function",
+                "function": {"name": "echo", "arguments": "{\"x\": 1"}}
+    transport = KwTransport([
+        {"content": "", "tool_calls": [cut_call], "finish_reason": "stream_cut"},
+        {"content": "done"},
+    ])
+    sink = Sink()
+    rt = _runtime_t(transport, registry=reg, sinks=[sink])
+    events = [e async for e in rt.run(_ctx(), [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode())]
+    refused = next(e for e in events if e["type"] == "tool_result")
+    assert refused["ok"] is False and "连接在输出完成前中断" in refused["error"]
+
+
+async def test_http_error_event_carries_the_gateway_detail():
+    class _Unauthorized:
+        async def complete(self, client, **kw):
+            request = httpx.Request("POST", "https://gw/v1/chat/completions")
+            raise httpx.HTTPStatusError(
+                "HTTP 401: Incorrect API key provided [https://gw/v1/chat/completions]",
+                request=request, response=httpx.Response(401, request=request))
+
+    rt = _runtime_t(_Unauthorized())
+    stats = RunStats()
+    events = [e async for e in rt.run(_ctx(), [{"role": "user", "content": "hi"}], [],
+                                      stats=stats)]
+    err = next(e for e in events if e["type"] == "error")
+    assert err["code"] == 401 and "Incorrect API key provided" in err["message"]
+    assert stats.status == "failed" and "Incorrect API key" in stats.error
+
+
+async def test_failed_tool_result_marks_the_live_tool_message():
+    reg = ToolRegistry()
+
+    async def refuse(ctx, args):
+        return ToolResult(False, "非法路径", "受保护路径")
+
+    reg.register(ToolSpec("echo", "e"), refuse)
+    transport = KwTransport([
+        {"content": "", "tool_calls": [tc("echo", {}, "c1")]},
+        {"content": "done"},
+    ])
+    rt = _runtime_t(transport, registry=reg)
+    _ = [e async for e in rt.run(_ctx(), [{"role": "user", "content": "hi"}],
+                                 reg.specs_for_mode())]
+    tool_msgs = [m for m in transport.calls[1]["messages"] if m.get("role") == "tool"]
+    assert tool_msgs[0]["is_error"] is True
+    # a successful result leaves the message byte-identical to before
+    reg2 = ToolRegistry()
+    reg2.register(ToolSpec("echo", "e"), echo)
+    transport = KwTransport([
+        {"content": "", "tool_calls": [tc("echo", {}, "c1")]},
+        {"content": "done"},
+    ])
+    _ = [e async for e in _runtime_t(transport, registry=reg2).run(
+        _ctx(), [{"role": "user", "content": "hi"}], reg2.specs_for_mode())]
+    tool_msgs = [m for m in transport.calls[1]["messages"] if m.get("role") == "tool"]
+    assert "is_error" not in tool_msgs[0]
+
+
+# -- every way out leaves stats telling the truth ---------------------------------
+
+
+async def test_task_cancellation_leaves_status_cancelled():
+    class _Hang:
+        async def complete(self, client, **kw):
+            await asyncio.Event().wait()
+
+    rt = _runtime_t(_Hang())
+    stats = RunStats()
+    ctx = _ctx()
+
+    async def consume():
+        async for _ in rt.run(ctx, [{"role": "user", "content": "hi"}], [],
+                              stats=stats):
+            pass
+
+    task = asyncio.ensure_future(consume())
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stats.status == "cancelled" and stats.duration_s > 0
+    # the run's handles do not outlive the run
+    assert "_runtime_stop" not in ctx.shared and "_runtime_inbox" not in ctx.shared
+
+
+async def test_consumer_closing_the_generator_leaves_status_cancelled():
+    transport = _YieldThenHang()
+    rt = _runtime_t(transport)
+    stats = RunStats()
+    ctx = _ctx()
+    stream = rt.run(ctx, [{"role": "user", "content": "hi"}], [], stats=stats)
+    assert (await stream.__anext__())["type"] == "step"
+    await stream.aclose()
+    assert stats.status == "cancelled" and stats.duration_s > 0
+    assert "_runtime_stop" not in ctx.shared
+
+
+class _YieldThenHang:
+    def __init__(self):
+        self.calls = 0
+
+    async def complete(self, client, **kw):
+        self.calls += 1
+        if self.calls == 1:
+            return resp(tool_calls=[tc("echo")])
+        await asyncio.Event().wait()
+
+
+async def test_strict_record_failure_sets_status_failed():
+    class _BrokenSink:
+        async def on_event(self, ctx, event):
+            pass
+
+        async def on_record(self, ctx, record):
+            raise RuntimeError("storage sink broken")
+
+    rt = _runtime_t(FakeTransport([resp("ok")]), sinks=[_BrokenSink()])
+    rt.strict_records = True
+    stats = RunStats()
+    with pytest.raises(RuntimeError, match="storage sink broken"):
+        async for _ in rt.run(_ctx(), [{"role": "user", "content": "hi"}], [],
+                              stats=stats):
+            pass
+    assert stats.status == "failed" and "storage sink broken" in (stats.error or "")
+
+
+# -- a tool's own model call is accounted ------------------------------------------
+
+
+async def test_tool_reported_usage_is_accounted_and_emitted():
+    reg = ToolRegistry()
+
+    async def analyze(ctx, args):
+        return ToolResult(True, "analyzed", "an answer",
+                          usage={"prompt_tokens": 10, "completion_tokens": 5,
+                                 "total_tokens": 15, "cost": 0.01})
+
+    reg.register(ToolSpec("analyze", "a"), analyze)
+    transport = KwTransport([
+        {"content": "", "tool_calls": [tc("analyze", {})]},
+        {"content": "done"},
+    ])
+    rt = _runtime_t(transport, registry=reg)
+    ctx = _ctx()
+    stats = RunStats()
+    events = [e async for e in rt.run(ctx, [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode(), stats=stats)]
+    side = [e for e in events if e["type"] == "usage" and e.get("source") == "tool"]
+    assert len(side) == 1 and side[0]["tool"] == "analyze"
+    assert side[0]["total_tokens"] == 15 and side[0]["cost"] == 0.01
+    # the scripted loop calls report no usage of their own, so the run's
+    # totals are exactly the side call's
+    assert stats.total_tokens == 15 and stats.total_cost == 0.01
+    assert ctx.shared["_runtime_spend"] == {"cost": 0.01, "tokens": 15}
+
+
+def test_tool_result_usage_roundtrips_through_dict():
+    r = ToolResult.from_dict({"ok": True, "summary": "s", "content": "c",
+                              "usage": {"total_tokens": 3}})
+    assert r.usage == {"total_tokens": 3} and r.as_dict()["usage"] == {"total_tokens": 3}
+    assert ToolResult(True, "s").as_dict() == {"ok": True, "summary": "s",
+                                               "content": "", "ui": []}
+    assert ToolResult.from_dict({"ok": True, "summary": "s"}).usage is None

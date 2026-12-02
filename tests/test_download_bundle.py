@@ -299,3 +299,23 @@ async def test_dispatch_timeout_result(tmp_path, server, trust_local):
         "download_file", {"url": f"{server}/slow"}, _ctx())
     assert not res.ok
     assert "超时" in res.summary or "超时" in res.content
+
+
+async def test_client_never_trusts_proxy_env_or_netrc(ws, server, trust_local, monkeypatch):
+    """The per-hop host validation vouches for the address this process
+    resolved; a proxy from the environment would resolve another, and
+    httpx would attach ~/.netrc credentials to whatever answered."""
+    seen: dict = {}
+    real = dl.httpx.AsyncClient
+
+    def spy(**kw):
+        seen.update(kw)
+        return real(**kw)
+
+    monkeypatch.setattr(dl.httpx, "AsyncClient", spy)
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    await dl.download_to_workspace(
+        ws, f"{server}/hello.txt", None,
+        max_bytes=1024 * 1024, timeout=30, max_redirects=5)
+    assert seen["trust_env"] is False
+    assert seen["follow_redirects"] is False

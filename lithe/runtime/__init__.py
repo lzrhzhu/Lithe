@@ -33,7 +33,7 @@ from lithe.windowing import (  # noqa: F401
 from lithe.runtime.accounting import (  # noqa: F401
     as_int, call_cost, computed_cost, gateway_cost,
 )
-from lithe.runtime.config import LLMConfig, RunStats  # noqa: F401
+from lithe.runtime.config import LLMConfig, RunStats, RunStatus  # noqa: F401
 from lithe.runtime.loop import (  # noqa: F401
     DEFAULT_REPEAT_CALL_LIMIT, AgentRuntime, _BUDGET_FALLBACK,
     _MAX_STEPS_FALLBACK, _exc_detail,

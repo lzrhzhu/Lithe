@@ -19,11 +19,10 @@ Layout:
   - actions    : Action model + UndoEngine (pure logic, no storage)
   - tools      : ToolSpec / ToolResult / ToolRegistry (dispatch + undo wiring)
   - runtime    : the ReAct loop package (loop, config, protocol, accounting)
-  - llm        : deprecated alias over lithe.transports.openai_chat / wire
 """
 # Single source of truth for the package version; pyproject reads it via
 # [tool.setuptools.dynamic] (statically, without importing this module).
-__version__ = "0.2.1"
+__version__ = "0.2.2"
 
 from lithe.actions import (  # noqa: F401
     Action, Reverter, UndoEngine, UndoReport,
@@ -40,7 +39,7 @@ from lithe.modes import (  # noqa: F401
 )
 from lithe.runtime import (  # noqa: F401
     DEFAULT_CONTEXT_BUDGET, DEFAULT_REPEAT_CALL_LIMIT, AgentRuntime,
-    LLMConfig, RunStats,
+    LLMConfig, RunStats, RunStatus,
 )
 from lithe.tools import (  # noqa: F401
     ToolHandler, ToolMiddleware, ToolRegistry, ToolResult, ToolSpec,
@@ -62,7 +61,7 @@ __all__ = [
     "Event", "EventSink", "EventType", "LLMConfig", "LLMTransport",
     "MemoryProvider",
     "ResponsesTransport",
-    "Reverter", "RunStats",
+    "Reverter", "RunStats", "RunStatus",
     "ToolCategory", "ToolHandler", "ToolMiddleware", "ToolTransform",
     "ToolRegistry", "ToolResult", "ToolSpec", "UndoEngine", "UndoReport",
     "bearer_headers", "categories_for", "chat_completion", "first_content",

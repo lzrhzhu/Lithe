@@ -19,6 +19,7 @@ relevant file. Hosts with high volume / many users should back the Protocol
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -26,7 +27,8 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
+from collections.abc import Callable, Iterator
 
 from lithe.bundles.store.protocol import (
     StoredAction, StoredMessage, StoredRun,
@@ -36,6 +38,9 @@ log = logging.getLogger("lithe.store")
 
 _REVERTIBLE = ("applied", "approved")
 _NO_LIMIT = 10**9
+_LOCK_WAIT = 2.0        # seconds to wait for the cross-process lock
+_LOCK_POLL = 0.01
+_LOCK_STALE = 30.0      # a lock older than this belonged to a dead process
 
 
 class JsonlRunStore:
@@ -74,6 +79,10 @@ class JsonlRunStore:
         self._next_action_id: int | None = None
         self._next_conversation_id: int | None = None
         self._known_run_ids: set[str] | None = None
+        # Size of each stream right after this process's last append: a
+        # different size at the next write means another process wrote in
+        # between, and the in-memory id counter must be reseeded.
+        self._size: dict[Path, int] = {}
 
     # -- low-level jsonl helpers ---------------------------------------------
     def _read(self, path: Path) -> list[dict]:
@@ -98,11 +107,78 @@ class JsonlRunStore:
         return out
 
     def _append(self, path: Path, obj: dict) -> None:
+        """Append one record. A file whose last line lacks its newline (a
+        crash mid-append) gets the newline first — otherwise the next record
+        is glued onto the torn one and BOTH vanish from every later read:
+        exactly the undo rows the read side must not lose."""
+        needs_newline = False
+        try:
+            with path.open("rb") as fh:
+                if fh.seek(0, os.SEEK_END) > 0:
+                    fh.seek(-1, os.SEEK_END)
+                    needs_newline = fh.read(1) != b"\n"
+        except OSError:
+            pass
+        if needs_newline:
+            log.warning("JsonlRunStore: %s ends in a torn line; terminating it "
+                        "before the next append", path)
         with path.open("a", encoding="utf-8") as fh:
+            if needs_newline:
+                fh.write("\n")
             fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
             if self.fsync:
                 fh.flush()
                 os.fsync(fh.fileno())
+        self._size[path] = path.stat().st_size
+
+    @contextlib.contextmanager
+    def _locked(self, path: Path) -> Iterator[None]:
+        """Hold ``<path>.lock`` across an allocate-and-append.
+
+        The id counters and the run-id set live in memory, so two processes
+        on one store (two CLI windows, two app workers) each minted id 5 and
+        each believed a run id unique. The lock is a plain O_EXCL file — no
+        dependency, every platform — waited on briefly, and a lock left by a
+        crashed holder expires after ``_LOCK_STALE`` seconds. The wait is a
+        blocking sleep: it only happens under real contention, like the
+        file I/O it guards.
+        """
+        lock = path.with_name(path.name + ".lock")
+        deadline = time.monotonic() + _LOCK_WAIT
+        while True:
+            try:
+                fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, str(os.getpid()).encode("ascii"))
+                finally:
+                    os.close(fd)
+                break
+            except FileExistsError:
+                if time.monotonic() > deadline:
+                    try:
+                        stale = time.time() - lock.stat().st_mtime > _LOCK_STALE
+                    except OSError:
+                        stale = False
+                    if not stale:
+                        log.warning("JsonlRunStore: %s held by another process for "
+                                    "over %.0fs; proceeding anyway", lock.name,
+                                    _LOCK_WAIT)
+                    with contextlib.suppress(OSError):
+                        lock.unlink()
+                    break
+                time.sleep(_LOCK_POLL)
+        try:
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                lock.unlink()
+
+    def _changed_since_own_append(self, path: Path) -> bool:
+        """True when *path* is not exactly as this process last left it."""
+        try:
+            return path.stat().st_size != self._size.get(path)
+        except OSError:
+            return False
 
     # -- runs -----------------------------------------------------------------
     def _all_run_ids(self) -> set[str]:
@@ -121,20 +197,24 @@ class JsonlRunStore:
 
     def create_run(self, run_id, user_id, task, *, conversation_id=None,
                     model=None, created_at=None) -> None:
-        known = self._all_run_ids()
-        if run_id in known:
-            # Duplicate ids corrupt the fold (one StoredRun chimera, doubled
-            # listings) and — since run_final lines carry no user_id — let
-            # one user's finish overwrite another's run.
-            raise ValueError(f"run_id already exists: {run_id!r} "
-                             "(run ids must be globally unique)")
-        self._append(self._runs, {"kind": "run", "run_id": run_id,
-                                  "user_id": user_id,
-                                  "conversation_id": conversation_id,
-                                  "task": task, "status": "running",
-                                  "model": model,
-                                  "created_at": created_at or time.time()})
-        known.add(run_id)
+        with self._locked(self._runs):
+            if self._known_run_ids is not None and self._changed_since_own_append(
+                    self._runs):
+                self._known_run_ids = None  # another process created runs
+            known = self._all_run_ids()
+            if run_id in known:
+                # Duplicate ids corrupt the fold (one StoredRun chimera, doubled
+                # listings) and — since run_final lines carry no user_id — let
+                # one user's finish overwrite another's run.
+                raise ValueError(f"run_id already exists: {run_id!r} "
+                                 "(run ids must be globally unique)")
+            self._append(self._runs, {"kind": "run", "run_id": run_id,
+                                      "user_id": user_id,
+                                      "conversation_id": conversation_id,
+                                      "task": task, "status": "running",
+                                      "model": model,
+                                      "created_at": created_at or time.time()})
+            known.add(run_id)
 
     def finish_run(self, run_id, status, steps, cost, final, *,
                    prompt_tokens=None, completion_tokens=None,
@@ -257,17 +337,28 @@ class JsonlRunStore:
 
     # -- actions --------------------------------------------------------------
     def _fold_actions(
-            self, *, subagent: str | None = None
+            self, *, subagent: str | None = None, run_id: str | None = None,
+            user_id: str | None = None, only_id: int | None = None,
     ) -> tuple[dict[int, StoredAction], list[int]]:
         """Return ``(by_id, order)``; latest ``action_status`` wins per id.
 
-        With ``subagent`` set, only that subagent's action rows are folded
-        (others are skipped before their spilled values rehydrate)."""
+        Rows the caller cannot use are skipped BEFORE their spilled values
+        rehydrate: ``subagent`` narrows to one delegation (``""`` — the
+        documented sentinel — to the orchestrator's own rows, which carry
+        ``None``), ``run_id`` / ``user_id`` to one run, ``only_id`` to one
+        action. Rehydrating every blob in the file to answer "one action of
+        one run" made undo O(file) per reverted step."""
         by_id: dict[int, StoredAction] = {}
         order: list[int] = []
         for ln in self._read(self._actions):
             if ln.get("kind") == "action":
-                if subagent is not None and ln.get("subagent") != subagent:
+                if subagent is not None and (ln.get("subagent") or "") != subagent:
+                    continue
+                if run_id is not None and ln.get("run_id") != run_id:
+                    continue
+                if user_id is not None and ln.get("user_id") != user_id:
+                    continue
+                if only_id is not None and ln.get("id") != only_id:
                     continue
                 aid = cast("int", ln.get("id"))
                 by_id[aid] = StoredAction(
@@ -284,32 +375,56 @@ class JsonlRunStore:
                                                 by_id[ln["id"]].status)
         return by_id, order
 
+    def _allocate(self, path: Path, counter: str, seed: Callable[[], int],
+                  write: Callable[[int], Any]) -> int:
+        """Allocate the next integer id for *path* and write its record in
+        one hold of the store lock.
+
+        Allocation and append must be one critical section: a counter
+        bumped under the lock and written after it let a second process
+        allocate the same id in between. The in-memory counter is a cache —
+        reseeded from the file whenever another process appended since this
+        one last did."""
+        with self._locked(path):
+            if getattr(self, counter) is None or self._changed_since_own_append(path):
+                setattr(self, counter, seed())
+            value = int(getattr(self, counter))
+            setattr(self, counter, value + 1)
+            write(value)
+            return value
+
     def log_action(self, run_id, user_id, kind, target, old_value, new_value, *,
                    status="applied", subagent=None) -> int:
-        if self._next_action_id is None:
+        def _seed() -> int:
             by_id, _ = self._fold_actions()
-            self._next_action_id = max(by_id, default=0) + 1
-        next_id = self._next_action_id
-        self._next_action_id += 1
-        self._append(self._actions, {"kind": "action", "id": next_id,
-                                     "run_id": run_id, "user_id": user_id,
-                                     "mkind": kind, "target": target,
-                                     "old_value": self._spill_value(old_value),
-                                     "new_value": self._spill_value(new_value),
-                                     "status": status, "subagent": subagent})
-        return next_id
+            return max(by_id, default=0) + 1
+
+        spilled_old = self._spill_value(old_value)
+        spilled_new = self._spill_value(new_value)
+
+        def _write(next_id: int) -> None:
+            self._append(self._actions, {"kind": "action", "id": next_id,
+                                         "run_id": run_id, "user_id": user_id,
+                                         "mkind": kind, "target": target,
+                                         "old_value": spilled_old,
+                                         "new_value": spilled_new,
+                                         "status": status, "subagent": subagent})
+
+        return self._allocate(self._actions, "_next_action_id", _seed, _write)
 
     def list_actions(self, run_id, user_id, *, status_in=(),
                      subagent: str | None = None) -> list[StoredAction]:
         """Actions of one run, optionally narrowed by status and subagent.
 
         ``subagent=None`` (default) applies no filter; a string narrows to
-        that subagent's rows. The filter applies during the fold, so
-        unselected rows skip blob rehydration — the subagent engine's
-        per-delegation snapshots no longer rehydrate every earlier value.
+        that subagent's rows, and the sentinel ``""`` to the orchestrator's
+        own. The filters apply during the fold, so unselected rows skip
+        blob rehydration — the subagent engine's per-delegation snapshots
+        and a run's undo no longer rehydrate every earlier value.
         """
         sin = set(status_in)
-        by_id, order = self._fold_actions(subagent=subagent)
+        by_id, order = self._fold_actions(subagent=subagent, run_id=run_id,
+                                          user_id=user_id)
         out = []
         for aid in order:
             a = by_id[aid]
@@ -327,7 +442,7 @@ class JsonlRunStore:
                 if by_id[aid].run_id in rids and by_id[aid].user_id == user_id]
 
     def get_action(self, action_id, user_id) -> StoredAction | None:
-        by_id, _ = self._fold_actions()
+        by_id, _ = self._fold_actions(only_id=action_id)
         a = by_id.get(action_id)
         return a if a and a.user_id == user_id else None
 
@@ -369,16 +484,20 @@ class JsonlRunStore:
         return [by_id[c] for c in order if c not in deleted]
 
     def create_conversation(self, user_id, title, *, meta=None) -> dict:
-        if self._next_conversation_id is None:
+        def _seed() -> int:
             all_rows = self._read(self._conversations)
-            self._next_conversation_id = max(
+            return max(
                 (r.get("id", 0) for r in all_rows if r.get("kind") is None),
                 default=0) + 1
-        next_id = self._next_conversation_id
-        self._next_conversation_id += 1
-        conv = {"id": next_id, "user_id": user_id, "title": title,
-                "meta": dict(meta or {})}
-        self._append(self._conversations, conv)
+
+        conv: dict = {}
+
+        def _write(next_id: int) -> None:
+            conv.update({"id": next_id, "user_id": user_id, "title": title,
+                         "meta": dict(meta or {})})
+            self._append(self._conversations, conv)
+
+        self._allocate(self._conversations, "_next_conversation_id", _seed, _write)
         return dict(conv)
 
     def get_conversation(self, conversation_id, user_id) -> dict | None:
@@ -482,14 +601,21 @@ class JsonlRunStore:
         digest = hashlib.sha256(data).hexdigest()
         path = self.root / "blobs" / digest
         if not path.exists():
-            path.write_bytes(data)
+            # temp + rename: a crash mid-write must not leave a truncated file
+            # under the digest name, where every later load would trust it.
+            tmp = path.with_name(digest + f".{os.getpid()}.tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
         return f"sha256:{digest}"
 
     def load(self, ref: str) -> bytes:
         digest = ref.split(":", 1)[-1]
         if not self._BLOB_DIGEST.fullmatch(digest):
             raise ValueError(f"invalid blob ref: {ref!r}")
-        return (self.root / "blobs" / digest).read_bytes()
+        data = (self.root / "blobs" / digest).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError(f"blob {digest[:12]}… is corrupt (digest mismatch)")
+        return data
 
 
 def revertible_actions(store: JsonlRunStore, run_id: str,

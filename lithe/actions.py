@@ -55,6 +55,10 @@ class UndoReport:
     reverted: int = 0
     skipped: int = 0
     errors: list[str] = field(default_factory=list)
+    # Why each action a caller-supplied guard held back was not reverted
+    # (see AgentHost.undo_run): the count alone cannot tell "the user edited
+    # this file after the run" from "nothing to undo".
+    skipped_reasons: list[str] = field(default_factory=list)
 
 
 class UndoEngine:

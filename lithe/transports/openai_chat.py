@@ -20,17 +20,21 @@ Two layers, one module, because they are one protocol:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
 from typing import Any
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 
 import httpx
 
-from lithe.transports.base import TransportResult, _merge_extra, norm_usage
+from lithe.transports.base import (
+    TransportResult, _flatten_text, _merge_extra, norm_finish_reason, norm_usage,
+)
 from lithe.wire import (
     _annotate_extra_body, _jitter, _retry_after, _retryable_status,
+    http_error, raise_for_status,
     bearer_headers, iter_sse_lines,
 )
 
@@ -94,12 +98,16 @@ async def chat_completion(
     payload: dict = {"model": model, "messages": messages}
     if payload_extra:
         payload.update(payload_extra)
+    # Internally computed keys win (the documented merge rule): a host's
+    # extra_body["model"] / ["messages"] used to replace the real ones here.
+    payload["model"] = model
+    payload["messages"] = messages
     headers = bearer_headers(api_key, extra_headers)
     last_exc: Exception | None = None
     for attempt in range(attempts):
         try:
             resp = await client.post(
-                f"{base_url}/chat/completions", json=payload, headers=headers
+                f"{base_url.rstrip('/')}/chat/completions", json=payload, headers=headers
             )
             if resp.status_code == 429 and attempt + 1 < attempts:
                 delay = _retry_after(resp)
@@ -108,7 +116,7 @@ async def chat_completion(
                 if delay:
                     await asyncio.sleep(delay)
                 continue
-            resp.raise_for_status()
+            raise_for_status(resp)
             data: dict = resp.json()
             # A 200 with no choices / no message is a malformed gateway response,
             # not a usable answer — treat it as a retryable failure instead of
@@ -153,8 +161,8 @@ async def iter_chat_completion(
     sleep_429: float = 0.0,
     sleep_err: float = 0.0,
     log_name: str = "llm",
-) -> AsyncIterator[dict]:
-    """POST ``{base_url}/chat/completions`` with ``stream: true``.
+) -> AsyncGenerator[dict, None]:
+    """POST ``{base_url.rstrip('/')}/chat/completions`` with ``stream: true``.
 
     Yields ``{"delta": text}`` per content chunk as it arrives, then one final
     ``{"result": data}`` where ``data`` mirrors :func:`chat_completion`'s
@@ -171,8 +179,11 @@ async def iter_chat_completion(
     payload: dict = {"model": model, "messages": messages, "stream": True}
     if payload_extra:
         payload.update(payload_extra)
+    payload["model"] = model
+    payload["messages"] = messages
+    payload["stream"] = True
     headers = bearer_headers(api_key, extra_headers)
-    url = f"{base_url}/chat/completions"
+    url = f"{base_url.rstrip('/')}/chat/completions"
     last_exc: Exception | None = None
     for attempt in range(attempts):
         delivered = False
@@ -187,23 +198,44 @@ async def iter_chat_completion(
                         await asyncio.sleep(delay)
                     continue
                 if resp.status_code >= 400:
+                    await resp.aread()
+                    raise http_error(resp)
+                # A 200 whose body is not SSE is a gateway failure in disguise
+                # (a JSON error document, a non-streamed completion): read it
+                # as one and fail loudly instead of parsing it as zero chunks.
+                headers_map = getattr(resp, "headers", None)
+                ctype = (str(headers_map.get("content-type", "")).lower()
+                         if headers_map is not None else "")
+                if ctype and "text/event-stream" not in ctype:
                     body = (await resp.aread()).decode("utf-8", "replace")
-                    raise httpx.HTTPStatusError(
-                        f"HTTP {resp.status_code}: {body[:200]}",
-                        request=resp.request, response=resp)
+                    raise RuntimeError(
+                        f"chat 流式响应不是 SSE（content-type={ctype}）：{body[:200]}")
                 content_parts: list[str] = []
                 reasoning_parts: list[str] = []
                 saw_encrypted_reasoning = False
                 tool_frags: dict[int, dict] = {}
                 usage: dict = {}
                 finish_reason = None
+                saw_done = False
                 async for _event, data_txt in iter_sse_lines(resp):
                     if data_txt == "[DONE]":
+                        saw_done = True
                         break
                     try:
                         chunk = json.loads(data_txt)
                     except ValueError:
                         continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error") is not None:
+                        # OpenRouter-style relays report a provider failure
+                        # as an in-band {"error": ...} frame and then [DONE].
+                        # It has no choices, so skipping it turned a gateway
+                        # error into an empty "success".
+                        err = chunk["error"]
+                        why = (err.get("message") if isinstance(err, dict)
+                               else str(err)) or data_txt[:200]
+                        raise RuntimeError(f"chat 流错误：{why}")
                     if isinstance(chunk.get("usage"), dict):
                         usage = chunk["usage"]
                     choices = chunk.get("choices") or []
@@ -213,6 +245,9 @@ async def iter_chat_completion(
                     finish_reason = choice.get("finish_reason") or finish_reason
                     delta = choice.get("delta") or {}
                     text = delta.get("content")
+                    if text and not isinstance(text, str):
+                        # a gateway streaming block-list content
+                        text = _flatten_text(text)
                     if text:
                         content_parts.append(text)
                         delivered = True
@@ -247,6 +282,18 @@ async def iter_chat_completion(
                             slot["name"] = fn["name"]
                         if fn.get("arguments"):
                             slot["args"].append(fn["arguments"])
+            if not saw_done:
+                # No [DONE]: a relay that closed early (upstream failure,
+                # proxy timeout). Nothing delivered is a retryable failure;
+                # a partial answer is marked cut, never reported complete —
+                # the rule the Responses stream already followed.
+                if not delivered and not tool_frags:
+                    raise RuntimeError(
+                        "chat 流在 [DONE] 前结束，且未收到任何内容")
+                log.warning(
+                    "[assistant-stream] stream ended without [DONE]; "
+                    "marking the delivered content as cut")
+                finish_reason = finish_reason or "stream_cut"
             tool_calls = [
                 # A missing id stays None here: the runtime's
                 # _normalize_assistant is the single synthesis point, so a
@@ -306,43 +353,71 @@ def _chat_reasoning_items(msg: dict, content: str) -> list[dict]:
     raw = msg.get("reasoning_content")
     if isinstance(raw, str) and raw.strip():
         items.append({"type": "reasoning", "thinking": raw.strip()})
+    if not items:
+        # OpenRouter's non-streamed spelling (the stream path reads it too)
+        raw = msg.get("reasoning")
+        if isinstance(raw, str) and raw.strip():
+            items.append({"type": "reasoning", "thinking": raw.strip()})
     leaked = [t.strip() for t in _THINK_BLOCK_RE.findall(content) if t.strip()]
     if leaked:
         items.append({"type": "reasoning", "thinking": "\n".join(leaked)})
     if not items:
         details = msg.get("reasoning_details")
         if isinstance(details, list) and details:
+            # a readable summary item is displayable; only encrypted items
+            # get the opaque marker
+            texts = [d.get("text", "").strip() for d in details
+                     if isinstance(d, dict) and isinstance(d.get("text"), str)]
             items.append(
-                {
-                    "type": "reasoning",
-                    "thinking": f"（模型思考 {len(details)} 段；"
-                    "本端点仅返回加密推理，无可显示内容）",
-                }
+                {"type": "reasoning",
+                 "thinking": "\n".join(t for t in texts if t)
+                 or f"（模型思考 {len(details)} 段；"
+                   "本端点仅返回加密推理，无可显示内容）"}
             )
     return items
+
+
+# Fields that carry per-turn reasoning state on an assistant message; chat
+# protocol never sends them back (strict gateways 400 on the unknown field).
+_REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
 
 
 def _chat_outbound(messages: list[dict]) -> list[dict]:
     """Strip reasoning state from assistant messages before the wire.
 
     Chat protocol never replays reasoning — DeepSeek's ``reasoning_content``
-    is documented per-turn state, and a ``reasoning`` field is unknown to
-    strict gateways (a 400). The runtime attaches display/record items to
-    assistant messages (so Responses/Messages transports can replay theirs);
-    the chat transport drops them per message here.
+    is documented per-turn state, and a ``reasoning`` /
+    ``reasoning_details`` field is unknown to strict gateways (a 400). The
+    runtime attaches display/record items to assistant messages (so
+    Responses/Messages transports can replay theirs); the chat transport
+    drops them per message here.
     """
     out = []
     for m in messages:
-        if m.get("role") == "assistant" and (
-            "reasoning" in m or "reasoning_content" in m
-        ):
-            m = {
-                k: v
-                for k, v in m.items()
-                if k not in ("reasoning", "reasoning_content")
-            }
+        role = m.get("role")
+        if role == "assistant" and any(k in m for k in _REASONING_FIELDS):
+            m = {k: v for k, v in m.items() if k not in _REASONING_FIELDS}
+        elif role == "tool" and "is_error" in m:
+            # the failed-result flag is for the Messages protocol; chat
+            # gateways 400 on the unknown field
+            m = {k: v for k, v in m.items() if k != "is_error"}
         out.append(m)
     return out
+
+
+def _names_max_completion_tokens(exc: BaseException) -> bool:
+    """Does a 400's body ask for ``max_completion_tokens`` instead of
+    ``max_tokens``? OpenAI's reasoning models reject the chat-era spelling
+    with exactly that hint; the renamed retry is the honest fix."""
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 400:
+        return False
+    text = str(exc) + getattr(exc.response, "text", "") or ""
+    return "max_completion_tokens" in text
+
+
+def _rename_max_tokens(extra: dict) -> dict:
+    return {("max_completion_tokens" if k == "max_tokens" else k): v
+            for k, v in extra.items()}
 
 
 class ChatCompletionsTransport:
@@ -359,9 +434,12 @@ class ChatCompletionsTransport:
     """
 
     def __init__(self) -> None:
-        # Remembered per process: cleared after a gateway 4xx that looks like a
-        # rejection of `stream_options`, so later streamed calls omit it.
+        # Remembered per transport instance: cleared after a gateway 4xx that
+        # looks like a rejection of `stream_options`, so later streamed calls
+        # omit it; `_max_tokens_field` switches to the reasoning-model spelling
+        # once a gateway has asked for it (see `_names_max_completion_tokens`).
         self._include_usage = True
+        self._max_tokens_field = "max_tokens"
 
     def _payload_extra(
         self, tools, tool_choice, max_tokens, temperature, reasoning_effort=None
@@ -374,7 +452,7 @@ class ChatCompletionsTransport:
             if tool_choice is not None:
                 extra["tool_choice"] = tool_choice
         if max_tokens is not None:
-            extra["max_tokens"] = max_tokens
+            extra[self._max_tokens_field] = max_tokens
         if temperature is not None:
             extra["temperature"] = temperature
         if reasoning_effort is not None:
@@ -389,6 +467,9 @@ class ChatCompletionsTransport:
         choice = (data.get("choices") or [{}])[0]
         msg = choice.get("message") or {}
         content = msg.get("content") or ""
+        if not isinstance(content, str):
+            # block-list content (multimodal gateways) used to crash here
+            content = _flatten_text(content)
         reasoning = _chat_reasoning_items(msg, content)
         if reasoning and _THINK_BLOCK_RE.search(content):
             # the leaked <think> blocks moved into the reasoning items —
@@ -402,7 +483,7 @@ class ChatCompletionsTransport:
             # Surfaced so the runtime can tell a truncated generation
             # (finish_reason == "length") from a complete one instead of
             # diagnosing half-written tool_call JSON as "invalid JSON".
-            "finish_reason": choice.get("finish_reason"),
+            "finish_reason": norm_finish_reason(choice.get("finish_reason")),
         }
 
     async def complete(
@@ -437,20 +518,42 @@ class ChatCompletionsTransport:
                 tools, tool_choice, max_tokens, temperature, reasoning_effort
             ),
         )
-        data = await chat_completion(
-            client,
-            base_url=base_url,
-            api_key=api_key,
-            model=model,
-            messages=_chat_outbound(messages),
-            payload_extra=payload_extra or None,
-            extra_headers=extra_headers,
-            extra_body=extra_body,
-            attempts=attempts,
-            sleep_429=sleep_429,
-            sleep_err=sleep_err,
-            log_name="assistant",
-        )
+        try:
+            data = await chat_completion(
+                client,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                messages=_chat_outbound(messages),
+                payload_extra=payload_extra or None,
+                extra_headers=extra_headers,
+                extra_body=extra_body,
+                attempts=attempts,
+                sleep_429=sleep_429,
+                sleep_err=sleep_err,
+                log_name="assistant",
+            )
+        except httpx.HTTPStatusError as exc:
+            if "max_tokens" not in payload_extra or not _names_max_completion_tokens(exc):
+                raise
+            log.warning(
+                "[chat] retrying with max_completion_tokens after HTTP 400 "
+                "(the gateway rejected max_tokens)")
+            data = await chat_completion(
+                client,
+                base_url=base_url,
+                api_key=api_key,
+                model=model,
+                messages=_chat_outbound(messages),
+                payload_extra=_rename_max_tokens(payload_extra) or None,
+                extra_headers=extra_headers,
+                extra_body=extra_body,
+                attempts=attempts,
+                sleep_429=sleep_429,
+                sleep_err=sleep_err,
+                log_name="assistant",
+            )
+            self._max_tokens_field = "max_completion_tokens"  # proven by the retry
         return self._to_result(data)
 
     async def complete_stream(
@@ -479,63 +582,79 @@ class ChatCompletionsTransport:
         Yields ``{"delta": text}`` parts as content chunks arrive, then one
         ``{"result": TransportResult}``. ``stream_options.include_usage`` is
         requested so the final chunk carries token usage; gateways that reject
-        that field get one retry without it (remembered for the process).
+        that field get one retry without it — remembered for this transport
+        instance only once the retry actually succeeds (a 400 with another
+        cause must not switch in-stream usage off for good). A host's own
+        ``extra_body["stream_options"]`` keys merge under the internal
+        request and survive the downgrade.
         """
-        extra = _merge_extra(
-            extra_body,
-            self._payload_extra(
-                tools, tool_choice, max_tokens, temperature, reasoning_effort
-            ),
+        internal = self._payload_extra(
+            tools, tool_choice, max_tokens, temperature, reasoning_effort
         )
         if self._include_usage:
-            extra = {**extra, "stream_options": {"include_usage": True}}
-        try:
-            async for part in iter_chat_completion(
+            internal["stream_options"] = {"include_usage": True}
+        extra = _merge_extra(extra_body, internal)
+
+        async def _relay(payload_extra):
+            # aclosing: the inner generator owns the HTTP stream; an early
+            # close of this one (cancellation) must close it now, not whenever
+            # the reference-count finalizer gets around to it.
+            async with contextlib.aclosing(iter_chat_completion(
                 client,
                 base_url=base_url,
                 api_key=api_key,
                 model=model,
                 messages=_chat_outbound(messages),
-                payload_extra=extra or None,
+                payload_extra=payload_extra or None,
                 extra_headers=extra_headers,
                 extra_body=extra_body,
                 attempts=attempts,
                 sleep_429=sleep_429,
                 sleep_err=sleep_err,
                 log_name="assistant-stream",
-            ):
-                if "result" in part:
-                    yield {"result": self._to_result(part["result"])}
-                else:
-                    yield part
+            )) as stream:
+                async for part in stream:
+                    if "result" in part:
+                        yield {"result": self._to_result(part["result"])}
+                    else:
+                        yield part
+
+        try:
+            async for part in _relay(extra):
+                yield part
             return
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
+            if code != 400:
+                raise
+            if "max_tokens" in extra and _names_max_completion_tokens(exc):
+                # reasoning models reject the chat-era spelling; one replay in
+                # the gateway's own spelling, remembered once it clears
+                log.warning(
+                    "[assistant-stream] retrying with max_completion_tokens "
+                    "after HTTP 400 (the gateway rejected max_tokens)")
+                internal["max_completion_tokens"] = internal.pop("max_tokens")
+                extra = _merge_extra(extra_body, internal)
+                try:
+                    async for part in _relay(extra):
+                        yield part
+                    self._max_tokens_field = "max_completion_tokens"
+                    return
+                except httpx.HTTPStatusError as again:
+                    if again.response.status_code != 400:
+                        raise
             # Only a 400 can plausibly be a `stream_options` field rejection;
             # 401/403/404/422 have other causes and must not silently flip
-            # process-wide state nor be replayed under a fresh attempt budget.
-            if code != 400 or not self._include_usage:
+            # instance state nor be replayed under a fresh attempt budget.
+            if not self._include_usage:
                 raise
-            self._include_usage = False  # probably a stream_options rejection
             log.warning(
                 "[assistant-stream] retrying without stream_options after HTTP %d", code
             )
-        extra.pop("stream_options", None)
-        async for part in iter_chat_completion(
-            client,
-            base_url=base_url,
-            api_key=api_key,
-            model=model,
-            messages=_chat_outbound(messages),
-            payload_extra=extra or None,
-            extra_headers=extra_headers,
-            extra_body=extra_body,
-            attempts=1,  # one replay, not a fresh retry budget
-            sleep_429=sleep_429,
-            sleep_err=sleep_err,
-            log_name="assistant-stream",
-        ):
-            if "result" in part:
-                yield {"result": self._to_result(part["result"])}
-            else:
-                yield part
+        # one replay, not a fresh retry budget
+        attempts = 1
+        internal.pop("stream_options", None)
+        async for part in _relay(_merge_extra(extra_body, internal)):
+            yield part
+        # the replay without the internal request cleared: diagnosis proven
+        self._include_usage = False

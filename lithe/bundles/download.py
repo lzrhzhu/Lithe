@@ -147,8 +147,13 @@ async def download_to_workspace(
         await asyncio.to_thread(_check_host, host)
         return parsed
 
+    # trust_env=False: an egress proxy from HTTPS_PROXY would make the
+    # proxy — not this process — resolve the host, so the per-hop address
+    # validation below would vouch for one host while another is fetched;
+    # and httpx would attach ~/.netrc credentials to whatever answered.
+    # Model-supplied URLs never get either.
     async with httpx.AsyncClient(
-            headers=_HEADERS, follow_redirects=False,
+            headers=_HEADERS, follow_redirects=False, trust_env=False,
             timeout=httpx.Timeout(15.0, read=60.0, write=15.0, pool=15.0),
     ) as client:
         current = await _validate_hop(url)

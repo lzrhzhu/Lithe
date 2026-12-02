@@ -34,6 +34,13 @@ async def _slow_echo(ctx, args):
     return ToolResult(ok=True, summary="echoed", content="ok")
 
 
+# The echo tool, offered to the model. The runtime only dispatches advertised
+# tools, so a run whose scripted transport calls `echo` must offer it.
+_SPECS = [{"type": "function", "function": {"name": "echo", "description": "e",
+                                            "parameters": {"type": "object",
+                                                           "properties": {}}}}]
+
+
 def _runtime(transport, *, registry=None, **kw):
     cfg = LLMConfig(model="m", base_url="x", api_key="k", transport=transport)
     reg = registry or ToolRegistry()
@@ -48,7 +55,7 @@ def _ctx():
 async def test_every_event_stamped_with_run_id_and_rising_seq():
     rt = _runtime(_PlainTransport())
     events = [e async for e in rt.run(_ctx(),
-                                     [{"role": "user", "content": "q"}], [])]
+                                     [{"role": "user", "content": "q"}], _SPECS)]
     assert events, "run produced no events"
     seqs = []
     for e in events:
@@ -58,7 +65,7 @@ async def test_every_event_stamped_with_run_id_and_rising_seq():
     assert len(set(seqs)) == len(seqs), "seq must not repeat within a run"
     # a fresh run restarts the counter
     events2 = [e async for e in rt.run(_ctx(),
-                                      [{"role": "user", "content": "q"}], [])]
+                                      [{"role": "user", "content": "q"}], _SPECS)]
     assert events2[0]["seq"] == events[0]["seq"]
 
 
@@ -91,7 +98,7 @@ class _StreamTransport:
 async def test_tool_result_carries_elapsed_ms():
     rt = _runtime(_PlainTransport())
     events = [e async for e in rt.run(_ctx(),
-                                     [{"role": "user", "content": "q"}], [])]
+                                     [{"role": "user", "content": "q"}], _SPECS)]
     trs = [e for e in events if e["type"] == "tool_result"]
     assert len(trs) == 1
     assert isinstance(trs[0]["elapsed_ms"], int) and trs[0]["elapsed_ms"] >= 0
@@ -101,7 +108,7 @@ async def test_done_envelope_and_stats_carry_duration():
     rt = _runtime(_PlainTransport(), emit_envelope=True)
     stats = RunStats()
     events = [e async for e in rt.run(_ctx(),
-                                      [{"role": "user", "content": "q"}], [],
+                                      [{"role": "user", "content": "q"}], _SPECS,
                                       stats=stats)]
     done = events[-1]
     assert done["type"] == "done"
@@ -114,7 +121,7 @@ async def test_streaming_ttft_on_first_delta_and_usage():
                     transport=_StreamTransport(), stream=True)
     rt = AgentRuntime(ToolRegistry(), cfg, max_steps=2)
     events = [e async for e in rt.run(_ctx(),
-                                      [{"role": "user", "content": "q"}], [])]
+                                      [{"role": "user", "content": "q"}], _SPECS)]
     deltas = [e for e in events if e["type"] == "assistant_delta"]
     assert len(deltas) == 2
     assert "ttft_ms" in deltas[0] and deltas[0]["ttft_ms"] >= 0
@@ -126,7 +133,7 @@ async def test_streaming_ttft_on_first_delta_and_usage():
 async def test_non_streaming_usage_ttft_is_none():
     rt = _runtime(_PlainTransport())
     events = [e async for e in rt.run(_ctx(),
-                                     [{"role": "user", "content": "q"}], [])]
+                                     [{"role": "user", "content": "q"}], _SPECS)]
     usage = [e for e in events if e["type"] == "usage"]
     assert usage[0]["ttft_ms"] is None
 
@@ -156,3 +163,26 @@ def test_to_sse_serializes_datetime_via_str():
     assert line.startswith("data: ")
     payload = json.loads(line[len("data: "):])
     assert payload["at"] == "2026-01-01 12:00:00"
+
+
+async def test_overlapping_runs_on_one_runtime_keep_separate_seq():
+    """One shared counter gave two overlapping runs duplicate, non-monotonic
+    seqs — the gap detection the field exists for was void."""
+    class _Yielding:
+        async def complete(self, client, **kw):
+            await asyncio.sleep(0)   # let the other run interleave
+            return resp("done")
+
+    rt = AgentRuntime(ToolRegistry(),
+                      LLMConfig(model="m", base_url="x", api_key="k",
+                                transport=_Yielding()))
+    seen: dict[str, list] = {}
+
+    async def drive(run_id: str):
+        ctx = AgentContext(run_id=run_id, user_id="u")
+        async for e in rt.run(ctx, [{"role": "user", "content": "q"}], _SPECS):
+            seen.setdefault(run_id, []).append(e["seq"])
+
+    await asyncio.gather(drive("a"), drive("b"))
+    assert seen["a"] == list(range(len(seen["a"])))
+    assert seen["b"] == list(range(len(seen["b"])))

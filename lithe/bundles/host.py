@@ -37,7 +37,7 @@ from lithe import (
     UndoEngine,
     UndoReport,
 )
-from lithe.bundles.store.protocol import StoredMessage
+from lithe.bundles.store.protocol import StoredAction, StoredMessage
 
 log = logging.getLogger("lithe.host")
 
@@ -347,6 +347,11 @@ class AgentHost:
         # delegating). Always set, like the stop handle below, so a reused
         # context never inherits a previous run's mode.
         ctx.shared["_host_mode"] = mode
+        # Run-scoped accounting, always reset: a reused context must not
+        # carry a previous run's subagent spend into this run's ``done``
+        # event and store row (the fold below only ever adds).
+        ctx.shared.pop("_subagent_usage", None)
+        ctx.shared.pop("_runtime_spend", None)
         if create_run:
             self.store.create_run(
                 run_id,
@@ -564,6 +569,7 @@ async def undo_run(
     reverters: dict | None = None,
     mark_reverted: bool = True,
     extra: dict | None = None,
+    guard: Callable[[StoredAction], str | None] | None = None,
 ) -> UndoReport:
     """Revert all in-effect mutations of a run, newest-first.
 
@@ -575,14 +581,31 @@ async def undo_run(
     keyed by each tool's registered ``revert_kind`` — the bundled tools
     (workspace / patch / todos) register the exact kinds their actions use
     (``file_write`` / ``file_edit`` / ``file_delete`` / ``todo_replace``), so
-    the zero-configuration default reverts them. Pass ``reverters={kind: fn}``
+    the zero-configuration default reverts them. Pass ``reverters={kind: fn}`
     to override (e.g. custom kinds a DictToolAdapter host logs).
 
     ``extra`` populates the reverters' context ``extra`` mapping (e.g.
     ``{"thesis_id": ...}`` when ``workspace_for(ctx)`` needs it) — without it a
     reverter reading a host field off the context would KeyError.
+
+    ``guard`` is called with each revertible row before anything runs; a
+    returned string holds that action back and lands in
+    ``report.skipped_reasons`` (counted in ``report.skipped``). Reverters
+    restore blindly — the file a run wrote is put back even if the user
+    edited it since — so a host that can tell uses this to refuse a
+    clobber; ``None`` keeps the unconditional behavior.
     """
     rows = host.store.list_actions(run_id, user_id, status_in=("applied", "approved"))
+    held: list[str] = []
+    if guard is not None:
+        kept = []
+        for row in rows:
+            reason = guard(row)
+            if reason:
+                held.append(f"{row.kind} {row.target}：{reason}")
+            else:
+                kept.append(row)
+        rows = kept
     actions = [
         Action(
             kind=a.kind,
@@ -630,6 +653,8 @@ async def undo_run(
     report = await engine.undo(
         actions, AgentContext(run_id=run_id, user_id=user_id, extra=extra or {})
     )
+    report.skipped += len(held)
+    report.skipped_reasons.extend(held)
     if mark_failures:
         report.errors.extend(mark_failures)
         report.ok = False

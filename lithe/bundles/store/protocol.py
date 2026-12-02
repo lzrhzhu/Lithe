@@ -94,9 +94,12 @@ class StoredRun:
 class RunStore(Protocol):
     """Persistence contract for runs / messages / actions / conversations.
 
-    Implementations decide the medium. The default :class:`JsonlRunStore` writes
-    one JSONL file per run plus a conversation index — no database. All reads
-    are scoped by ``user_id`` so a multi-tenant host never crosses users.
+    Implementations decide the medium. The default :class:`JsonlRunStore`
+    keeps four append-only JSONL streams under one root (runs, messages,
+    actions, conversations) and spills large values to content-addressed
+    blob files — no database; each read scans the relevant stream, so high
+    volume hosts should back this Protocol with a real DB. All reads are
+    scoped by ``user_id`` so a multi-tenant host never crosses users.
     """
 
     # -- runs -----------------------------------------------------------------

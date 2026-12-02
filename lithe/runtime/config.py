@@ -10,6 +10,7 @@ no loop machinery (that is :mod:`lithe.runtime.loop`).
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from lithe.transports import LLMTransport
 
@@ -51,13 +52,15 @@ class LLMConfig:
     JSON-serializable / header-safe.
 
     ``pricing`` is a host-declared per-1M-token price table,
-    ``{"prompt": float, "completion": float, "cached_prompt": float?}``,
-    used to compute call cost when the gateway reports none (OpenAI's API
-    and many gateways never send ``usage.cost`` — without a table the
-    ``max_cost`` budget and cost accounting silently read 0 there). A
-    gateway-reported cost always wins over the computed one; cached input
-    is billed at ``cached_prompt`` when given, else at the ``prompt`` price
-    (over-counting is the safe direction for a budget).
+    ``{"prompt": float, "completion": float, "cached_prompt": float?,
+    "cache_write_prompt": float?}``, used to compute call cost when the
+    gateway reports none (OpenAI's API and many gateways never send
+    ``usage.cost`` — without a table the ``max_cost`` budget and cost
+    accounting silently read 0 there). A gateway-reported cost always wins
+    over the computed one; cached input is billed at ``cached_prompt`` when
+    given, else at the ``prompt`` price (over-counting is the safe direction
+    for a budget); prompt-cache *writes* (Anthropic's
+    ``cache_creation_input_tokens``) at ``cache_write_prompt`` when given.
 
     ``reasoning_effort`` is the vendor reasoning-intensity knob
     (``"minimal"`` / ``"low"`` / ``"medium"`` / ``"high"`` — model
@@ -109,15 +112,29 @@ class LLMConfig:
                 f"got {self.reasoning_scope!r}")
         if self.pricing is not None:
             bad = sorted(k for k, v in self.pricing.items()
-                         if k not in ("prompt", "completion", "cached_prompt")
+                         if k not in ("prompt", "completion", "cached_prompt",
+                                      "cache_write_prompt")
                          or isinstance(v, bool)
                          or not isinstance(v, (int, float)) or v < 0)
             if bad or not ({"prompt", "completion"}
                            & set(self.pricing)):
                 raise ValueError(
                     "LLMConfig.pricing must map 'prompt' and/or 'completion' "
-                    "(optionally 'cached_prompt') to non-negative "
-                    f"per-1M-token prices; bad keys/values: {bad}")
+                    "(optionally 'cached_prompt', 'cache_write_prompt') to "
+                    f"non-negative per-1M-token prices; bad keys/values: {bad}")
+
+
+# How a run ended. ``done`` / ``max_steps`` are completions; the rest are
+# cut short, each for a reason the host can show: ``cancelled`` (the stop
+# handle or a task cancellation), ``budget_exceeded`` (cost / token cap),
+# ``empty_response`` (nothing usable came back, including a content-filter
+# block), ``failed`` (a model call raised), ``abandoned`` (the consumer
+# walked away mid-run — set by AgentHost). Typed, so a host switching on it
+# gets exhaustiveness help instead of a silent typo.
+RunStatus = Literal[
+    "done", "max_steps", "cancelled", "budget_exceeded", "empty_response",
+    "failed", "abandoned",
+]
 
 
 @dataclass
@@ -126,7 +143,9 @@ class RunStats:
 
     Token fields are cumulative across every model call; ``cached_tokens``
     counts input tokens served from the provider's cache (a subset of
-    ``prompt_tokens``, not additive); ``context_tokens`` is the *input*
+    ``prompt_tokens``, not additive) and ``cache_write_tokens`` input tokens
+    written to it (Anthropic's ``cache_creation_input_tokens``; also part of
+    ``prompt_tokens``); ``context_tokens`` is the *input*
     context length of the last call (what the model actually saw —
     the number to compare against ``context_window`` for a fullness gauge).
     ``duration_s`` is the wall-clock length of the run, stamped when it
@@ -136,7 +155,7 @@ class RunStats:
     it did; ``None`` on every non-failed path.
     """
     final_text: str = ""
-    status: str = "done"
+    status: RunStatus = "done"
     error: str | None = None
     last_step: int = 0
     duration_s: float = 0.0
@@ -145,6 +164,7 @@ class RunStats:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
+    cache_write_tokens: int = 0
     reasoning_tokens: int = 0
     context_tokens: int = 0
     context_window: int | None = None

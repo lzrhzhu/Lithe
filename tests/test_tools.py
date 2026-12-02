@@ -5,12 +5,12 @@ answered as failed results instead of raising."""
 from __future__ import annotations
 
 from lithe import (
-    AgentContext, AgentRuntime, LLMConfig, ToolCategory, ToolRegistry,
+    AgentContext, AgentRuntime, LLMConfig, RunStats, ToolCategory, ToolRegistry,
     ToolResult, ToolSpec,
 )
 from lithe.tools import validate_args
 
-from _fakes import echo, resp, tc
+from _fakes import FakeTransport, echo, resp, tc
 
 
 def _ctx():
@@ -168,3 +168,73 @@ async def test_dispatch_non_object_args_is_failed_result_not_typeerror():
 def test_validate_args_non_dict_args_returns_message():
     assert validate_args({"type": "object", "properties": {}}, [1]) == \
         "参数应为 JSON 对象，得到 list"
+
+
+# -- a broken transform / middleware is a failed tool result, never a dead run --
+
+
+async def test_raising_transform_is_a_failed_result():
+    async def boom(ctx, name, args):
+        raise RuntimeError("transform exploded")
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e"), echo)
+    reg.add_transform(boom)
+    res = await reg.dispatch("echo", {"a": 1}, _ctx())
+    assert res.ok is False and "参数变换异常" in res.content and "exploded" in res.content
+
+
+async def test_junk_middleware_verdict_is_a_failed_result():
+    async def junk(ctx, name, args):
+        return "sure"
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e"), echo)
+    reg.add_middleware(junk)
+    res = await reg.dispatch("echo", {"a": 1}, _ctx())
+    assert res.ok is False and "中间件返回了无效结果" in res.content
+
+
+async def test_raising_middleware_is_a_failed_result():
+    async def boom(ctx, name, args):
+        raise RuntimeError("quota service down")
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e"), echo)
+    reg.add_middleware(boom)
+    res = await reg.dispatch("echo", {"a": 1}, _ctx())
+    assert res.ok is False and "quota service down" in res.content
+
+
+async def test_raising_transform_inside_a_run_ends_done_with_an_answered_call():
+    """The runtime used to let the exception escape the generator: no ERROR
+    event, a dead run, ``stats.status`` still "done"."""
+    async def boom(ctx, name, args):
+        raise RuntimeError("transform exploded")
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e"), echo)
+    reg.add_transform(boom)
+    transport = FakeTransport([resp(tool_calls=[tc("echo")]), resp("done")])
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport))
+    stats = RunStats()
+    events = [e async for e in rt.run(_ctx(), [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode(), stats=stats)]
+    refused = next(e for e in events if e["type"] == "tool_result")
+    assert refused["ok"] is False and "transform exploded" in refused["error"]
+    assert stats.status == "done" and stats.final_text == "done"
+
+
+def test_context_dict_roundtrip_is_json_safe_and_takes_shared():
+    import json
+
+    m: dict = {}
+    ctx = AgentContext(run_id="r", user_id="u", disabled_tools=frozenset({"b", "a"}),
+                       extra={"k": 1})
+    d = ctx.to_dict()
+    assert d["disabled_tools"] == ["a", "b"]
+    json.dumps(d)
+    back = AgentContext.from_dict({**d, "student_id": "u"}, shared=m)
+    assert back.disabled_tools == frozenset({"a", "b"}) and back.shared is m
+    assert back["k"] == 1 and back.user_id == "u"
