@@ -284,12 +284,17 @@ async def test_run_file_downloaded_script_approval_flow(tmp_path):
         return what.endswith("setup.py")
 
     reg, ctx = _reg(tmp_path, approver=approver)
-    # spelled with the other slash style and case: still the landing dir
-    yes = await reg.dispatch("run_file", {"path": "./Downloads/setup.py"}, ctx)
+    # spelled with the other slash style: still the landing dir, and the
+    # approved run goes through
+    yes = await reg.dispatch("run_file", {"path": "./downloads/setup.py"}, ctx)
     assert yes.ok and "fine" in yes.content
-    assert asked == ["运行下载的文件：./Downloads/setup.py"]
-    no = await reg.dispatch("run_file", {"path": "downloads/other.py"}, ctx)
+    assert asked == ["运行下载的文件：./downloads/setup.py"]
+    # spelled with the other case too: the question is still asked (the
+    # landing dir matches case-insensitively) — asserted on a denial,
+    # because only a case-insensitive filesystem would resolve the file
+    no = await reg.dispatch("run_file", {"path": "./Downloads/other.py"}, ctx)
     assert no.ok is False and no.summary == "用户已拒绝"
+    assert asked[-1] == "运行下载的文件：./Downloads/other.py"
 
 
 async def test_run_file_ordinary_paths_unaffected(tmp_path):
