@@ -18,8 +18,29 @@ def test_truncate_long_bounded_head_and_tail():
     big = "a" * 1000
     out = truncate_tool_result(big, cap=100)
     assert len(out) < len(big)
-    assert out.startswith("a" * 50) and out.endswith("a" * 50)
-    assert "已截断" in out
+    head, _, rest = out.partition("\n…[已截断")
+    assert "共 1000 字符" in rest
+    tail = rest.partition("]…\n")[2]
+    assert head and tail and set(head) == set(tail) == {"a"}
+    assert len(head) == len(tail)  # halved between head and tail
+    # the bound is on the whole result, marker included
+    assert len(out) <= 100
+
+
+def test_truncate_tool_result_is_idempotent():
+    """The bound applied twice is the bound applied once. The runtime caps a
+    result when it enters the context and replay caps the stored text again
+    with the same number; a second cut into the first one's kept head and
+    tail made the replayed turn differ from the sent one — which ends the
+    prompt-cache prefix at that block."""
+    once = truncate_tool_result("a" * 60_000 + "B" + "b" * 60_000)
+    assert len(once) <= 40_000
+    assert truncate_tool_result(once) == once
+
+
+def test_truncate_with_a_cap_too_small_keeps_the_marker():
+    out = truncate_tool_result("a" * 1000, cap=5)
+    assert "已截断" in out and len(out) < 1000
 
 
 # --- recap_text ---

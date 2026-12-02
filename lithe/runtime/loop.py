@@ -31,7 +31,9 @@ import httpx
 
 from lithe.context import AgentContext
 from lithe.events import Event, EventSink, EventType
-from lithe.memory import reasoning_summary_text
+from lithe.memory import (
+    DEFAULT_TOOL_RESULT_CAP, reasoning_summary_text, truncate_tool_result,
+)
 from lithe.modes import ToolCategory
 from lithe.runtime.accounting import (
     as_int as _as_int,
@@ -81,6 +83,41 @@ def _http_detail(exc: httpx.HTTPStatusError) -> str:
     detail = (m.group(1) if m else text).strip()
     detail = re.sub(r"\s*\[[^\]]*\]\s*$", "", detail).strip()
     return detail[:_ERROR_DETAIL_CAP] + ("…" if len(detail) > _ERROR_DETAIL_CAP else "")
+
+
+# A gateway refusing the request for exceeding the model's context window.
+# Anthropic: ``prompt is too long: 213456 tokens > 200000 maximum``; OpenAI
+# chat: ``your messages resulted in 130000 tokens ... maximum context length
+# is 128000 tokens`` (``code: context_length_exceeded``); OpenAI Responses
+# and relays: ``Your input exceeds the context window of this model.``
+_OVERFLOW_STATUS = frozenset({400, 413})
+_OVERFLOW_MARKERS = (
+    "prompt is too long", "context_length_exceeded", "context window",
+    "context length", "maximum context", "too many tokens",
+)
+
+
+def _context_overflow(exc: httpx.HTTPStatusError) -> tuple[int | None, int | None] | None:
+    """``(sent_tokens, limit_tokens)`` when *exc* is that rejection — either
+    number ``None`` when the gateway said no digit — or ``None`` when the
+    error is something else. The numbers size the trim; an unrelated 400
+    must never shed context for nothing, so only a body that says so counts.
+    """
+    response = getattr(exc, "response", None)
+    if getattr(response, "status_code", None) not in _OVERFLOW_STATUS:
+        return None
+    body = str(getattr(response, "text", "") or "").lower()
+    if not any(marker in body for marker in _OVERFLOW_MARKERS):
+        return None
+
+    def _num(pattern: str) -> int | None:
+        m = re.search(pattern, body)
+        return int(m.group(1).replace(",", "")) if m else None
+
+    sent = _num(r"(\d[\d,]*)\s*tokens?\s*>") or _num(r"resulted in\s*(\d[\d,]*)")
+    limit = _num(r">\s*(\d[\d,]*)") or _num(
+        r"(?:maximum context length|context window|context length|limit)\D{0,24}?(\d[\d,]*)")
+    return sent, limit
 
 
 def _advertised_names(tools_spec: list[dict] | None) -> frozenset[str]:
@@ -358,6 +395,45 @@ class AgentRuntime:
             ctx.shared.pop("_runtime_stop", None)
             ctx.shared.pop("_runtime_inbox", None)
 
+    def _overflow_budget(self, overflow: tuple[int | None, int | None],
+                         size_state: dict) -> int:
+        """Char budget for the trim-and-retry after a context-window
+        rejection: the gateway's limit less the trim policy's own headroom,
+        in chars at the ratio the rejected payload itself measured (fallback:
+        the running calibration); with no number to go on, half the
+        conversation."""
+        sent, limit = overflow
+        if limit:
+            threshold = self.context_token_threshold or 0.8
+            cpt = (size_state["chars"] / sent if sent else None) \
+                or size_state.get("cpt") or 2.0
+            return int(limit * min(max(threshold, 0.1), 0.9) * cpt)
+        return int(size_state["chars"]) // 2
+
+    async def _trim_for_overflow(self, ctx: AgentContext, messages: list[dict],
+                                 size_state: dict, step: int,
+                                 overflow: tuple[int | None, int | None]) -> Event:
+        """Shrink the live context after the gateway refused its size (old
+        tool outputs first, whole old exchanges if need be — pairing stays
+        valid, see :func:`~lithe.windowing._trim_context`), and say so.
+        Dropped turns stay recorded with the sinks; only the model's view
+        of them shrinks. The rewrite also ends the prompt-cache prefix at
+        the first changed block: a cost of recovering, not a choice."""
+        before = size_state["chars"]
+        size_state["chars"] = _trim_context(
+            messages, budget=self._overflow_budget(overflow, size_state))
+        sent, limit = overflow
+        log.warning(
+            "context window exceeded on step %d (sent=%s limit=%s tokens); "
+            "trimmed %d -> %d chars and retrying once",
+            step, sent, limit, before, size_state["chars"])
+        return await self._emit(ctx, {
+            "type": EventType.CONTEXT_TRIMMED, "step": step, "reason": "overflow",
+            "removed_chars": before - size_state["chars"],
+            "context_chars": size_state["chars"],
+            "sent_tokens": sent, "limit_tokens": limit,
+        })
+
     async def _run_steps(
         self,
         ctx: AgentContext,
@@ -505,7 +581,9 @@ class AgentRuntime:
         announced before any of them executes). ``wrap_up`` runs the model
         with tools withheld (``tool_choice="none"``) for the forced final
         summary of a run that exhausted its step budget. Mutates ``messages``
-        and ``stats``.
+        and ``stats``. A model call the gateway rejects for exceeding the
+        context window gets one trim-and-retry (``context_trimmed`` event,
+        then the call again over the shortened context).
         """
         if _stop_triggered(stop):
             stats.status = "cancelled"
@@ -577,10 +655,14 @@ class AgentRuntime:
         # prior turn's history, to a write tool in a read-only run used to be
         # dispatched all the same.
         advertised = _advertised_names(eff_tools)
-        # One retry when the model returns a completely empty response (no
-        # text, no tool calls) — a transient gateway hiccup that previously
-        # ended the run "successfully" with an empty final answer.
-        for empty_attempt in range(2):
+        # Two retries, each available once per step: an empty response (no
+        # text, no tool calls — a transient gateway hiccup that previously
+        # ended the run "successfully" with an empty final answer), and a
+        # context-window rejection (the live context is trimmed, then the
+        # call is resent — previously the run just failed, whatever the
+        # trim policy could have saved).
+        overflow_retried = False
+        for _attempt in range(3):
             result = None
             call_t0 = time.perf_counter()
             ttft_ms: int | None = None  # first streamed delta of this call
@@ -645,6 +727,13 @@ class AgentRuntime:
                         extra_headers=cfg.default_headers,
                     )
             except httpx.HTTPStatusError as exc:
+                overflow = None if overflow_retried else _context_overflow(exc)
+                if overflow is not None:
+                    overflow_retried = True
+                    yield await self._trim_for_overflow(
+                        ctx, messages, size_state, step, overflow)
+                    ctx_chars = size_state["chars"]
+                    continue
                 log.warning("agent model error: %s", exc)
                 message = f"模型请求失败（{exc.response.status_code}）"
                 detail = _http_detail(exc)
@@ -722,7 +811,7 @@ class AgentRuntime:
                 # tracks the conversation's actual CJK/code mix).
                 size_state["cpt"] = max(1.0, size_state["chars"]) / prompt
 
-            if (empty_attempt == 0 and not wrap_up and not tool_calls
+            if (not state.get("empty_retried") and not wrap_up and not tool_calls
                     and not content.strip()
                     and finish_reason not in ("length", "stream_cut", "content_filter")):
                 # Empty, untruncated, toolless: almost certainly a gateway
@@ -1002,12 +1091,19 @@ class AgentRuntime:
             yield await self._emit(ctx, tr)
             for ui in res.ui:
                 yield await self._emit(ctx, ui)
+            # One bound on a tool result's size in model context, applied
+            # here — to what the model sees AND what the store keeps — and
+            # again on replay: the two must agree, or the replayed turn
+            # differs from what was sent and ends the prompt-cache prefix at
+            # that block. No bundled or foreign tool needs its own ceiling
+            # for the cache's sake any more; head + tail survive.
+            model_content = truncate_tool_result(res.content, DEFAULT_TOOL_RESULT_CAP)
             await self._record(ctx, {
-                "role": "tool", "content": res.content, "tool_name": name,
+                "role": "tool", "content": model_content, "tool_name": name,
                 "tool_call_id": tcid,
                 "meta": {"ok": res.ok, "summary": res.summary, "ui": res.ui},
             })
-            messages.append({"role": "tool", "tool_call_id": tcid, "content": res.content,
+            messages.append({"role": "tool", "tool_call_id": tcid, "content": model_content,
                              **({"is_error": True} if not res.ok else {})})
             size_state["chars"] += _message_size(messages[-1])
         return

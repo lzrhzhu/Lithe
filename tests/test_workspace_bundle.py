@@ -459,8 +459,11 @@ async def test_read_file_numbers_every_line(tmp_path):
 # character, whitespace and indentation included. A miss is a hard error
 # that teaches the exactness discipline and shows the nearest real block
 # (read-only diagnostics); it never fuzzy-guesses a replacement location.
-# The tolerant whole-line ladder still lives in apply_patch, which anchors
-# edits with @@ context lines instead of a bare old/new pair.
+# The one thing it undoes rather than tolerates is read_file's own "N: "
+# prefix on every line (strip_line_numbers): the tool's decoration, not a
+# divergence in the file's content. The tolerant whole-line ladder still
+# lives in apply_patch, which anchors edits with @@ context lines instead
+# of a bare old/new pair.
 
 
 async def test_file_tool_summaries_carry_line_delta(tmp_path):
@@ -546,8 +549,10 @@ async def test_edit_strict_unicode_punctuation_rejected(tmp_path):
     assert ok.ok and ws.read("f.md") == "done\n"
 
 
-async def test_edit_strict_copied_line_number_prefix_rejected(tmp_path):
-    """old_text 照抄 read_file 的行号前缀时精确匹配失败，报错指引剥前缀。"""
+async def test_edit_undoes_copied_line_number_prefix(tmp_path):
+    """old_text 照抄 read_file 的行号前缀时：前缀是工具自己的装饰而非文件内容，
+    去掉后仍按真实内容精确匹配——定位靠的是精确命中，不是模糊猜测。结果里
+    说明已去前缀。"""
     ws = Workspace(tmp_path)
     reg, _ = _registry_with(ws)
     ctx = AgentContext(run_id="r", user_id="u")
@@ -555,12 +560,108 @@ async def test_edit_strict_copied_line_number_prefix_rejected(tmp_path):
     r = await reg.dispatch("edit_file",
                            {"path": "f.txt", "old_text": "2: change me",
                             "new_text": "changed"}, ctx)
-    assert r.ok is False and "行号前缀" in r.content
-    assert ws.read("f.txt") == "keep\nchange me\n"
-    ok = await reg.dispatch("edit_file",
-                            {"path": "f.txt", "old_text": "change me",
-                            "new_text": "changed"}, ctx)
-    assert ok.ok and ws.read("f.txt") == "keep\nchanged\n"
+    assert r.ok, r.content
+    assert ws.read("f.txt") == "keep\nchanged\n"
+    assert "行号前缀" in r.content
+    # 多行：只去 "N: "，原缩进保留；空行丢了编号也认
+    ws.write("g.py", "def a():\n    return 1\n\ndef b():\n    pass\n")
+    r = await reg.dispatch("edit_file",
+                           {"path": "g.py",
+                            "old_text": "1: def a():\n2:     return 1\n\n4: def b():",
+                            "new_text": "X"}, ctx)
+    assert r.ok, r.content
+    assert ws.read("g.py") == "X\n    pass\n"
+
+
+async def test_edit_line_number_lookalike_keeps_the_strict_path(tmp_path):
+    """缩进的 "1: x"（代码里的字面量）、不连续的编号都不是 read_file 的装饰：
+    照旧精确匹配、零命中报错；去前缀后多处命中也照旧按多处处理，不猜位置。"""
+    ws = Workspace(tmp_path)
+    reg, _ = _registry_with(ws)
+    ctx = AgentContext(run_id="r", user_id="u")
+    ws.write("n.txt", "alpha\nbeta\n")
+    r = await reg.dispatch("edit_file",
+                           {"path": "n.txt",
+                            "old_text": "    1: alpha\n    2: beta",
+                            "new_text": "x"}, ctx)
+    assert r.ok is False and ws.read("n.txt") == "alpha\nbeta\n"
+    r = await reg.dispatch("edit_file",
+                           {"path": "n.txt", "old_text": "1: alpha\n5: beta",
+                            "new_text": "x"}, ctx)
+    assert r.ok is False and ws.read("n.txt") == "alpha\nbeta\n"
+    ws.write("m.txt", "a\nb\na\n")
+    r = await reg.dispatch("edit_file",
+                           {"path": "m.txt", "old_text": "1: a", "new_text": "z"}, ctx)
+    assert r.ok is False and r.summary == "匹配多处"
+    assert ws.read("m.txt") == "a\nb\na\n"
+
+
+# --- listing bounds: never cut through the middle of a sorted tree ------------
+
+
+async def test_list_files_is_bounded_with_a_hint(tmp_path):
+    """list_files 有上限：超出时在边界处截断并说明总数与缩小范围的办法，
+    而不是让内核的保首尾截断把排序树中间的目录整段吞掉。"""
+    from lithe.bundles.workspace import _LIST_MAX_ENTRIES
+
+    ws = Workspace(tmp_path)
+    for i in range(_LIST_MAX_ENTRIES + 5):
+        ws.write(f"d{i % 7}/f{i:04d}.txt", "x")
+    reg, _ = _registry_with(ws)
+    ctx = AgentContext(run_id="r", user_id="u")
+    total = _LIST_MAX_ENTRIES + 5 + 7  # the files plus their seven directories
+
+    r = await reg.dispatch("list_files", {}, ctx)
+    assert r.ok
+    lines = [line for line in r.content.splitlines() if line.startswith("- [")]
+    assert len(lines) == _LIST_MAX_ENTRIES  # the seven directories sort before their files
+    assert r.content.count("- [f]") == _LIST_MAX_ENTRIES - 7
+    assert f"共 {total} 项" in r.content
+    assert "dirs" in r.content and "glob_files" in r.content
+
+    narrow = await reg.dispatch("list_files", {"dirs": ["d0"]}, ctx)
+    assert narrow.ok and "仅显示前" not in narrow.content
+
+
+async def test_read_file_on_a_big_directory_is_paged_by_default(tmp_path):
+    """目录读取没有 limit 时也有默认页大小：条目再多也分页，并说明怎样续读。"""
+    from lithe.bundles.workspace import _DIR_PAGE
+
+    ws = Workspace(tmp_path)
+    for i in range(_DIR_PAGE + 3):
+        ws.write(f"big/f{i:04d}.txt", "x")
+    reg, _ = _registry_with(ws)
+    ctx = AgentContext(run_id="r", user_id="u")
+
+    first = await reg.dispatch("read_file", {"path": "big"}, ctx)
+    assert first.ok
+    assert f"第 1–{_DIR_PAGE} 项，共 {_DIR_PAGE + 3} 项" in first.content
+    assert f"继续读用 offset={_DIR_PAGE + 1}" in first.content
+    assert "f0499.txt" in first.content and "f0500.txt" not in first.content
+    rest = await reg.dispatch("read_file", {"path": "big", "offset": _DIR_PAGE + 1}, ctx)
+    assert rest.ok and "f0500.txt" in rest.content and "f0502.txt" in rest.content
+
+
+async def test_read_file_truncates_at_a_line_boundary_and_says_how_to_continue(tmp_path):
+    """超过单次读取上限时在行边界截断（半行会被当成整行去构造 old_text），
+    并告诉模型显示到第几行、怎样续读。"""
+    ws = Workspace(tmp_path)
+    reg, _ = _registry_with(ws)
+    ctx = AgentContext(run_id="r", user_id="u")
+    ws.write("n.txt", "\n".join(f"{i:04d} " + "x" * 90 for i in range(400)) + "\n")
+
+    r = await reg.dispatch("read_file", {"path": "n.txt"}, ctx)
+    assert r.ok
+    body, sep, note = r.content.partition("\n\n（已截断")
+    assert sep, "400 lines of ~100 chars exceed the per-read cap"
+    shown = body.splitlines()
+    assert len(shown) < 400 and all(s.endswith("x") for s in shown)  # whole lines only
+    assert f"只显示第 1–{len(shown)} 行" in note and "共 400 行" in note
+    assert f"继续读用 offset={len(shown) + 1}" in note
+
+    rest = await reg.dispatch("read_file", {"path": "n.txt", "offset": len(shown) + 1}, ctx)
+    assert rest.ok
+    assert rest.content.splitlines()[0].startswith(f"{len(shown) + 1}: ")
 
 
 async def test_edit_strict_whitespace_divergence_is_zero_hit_not_multi(tmp_path):

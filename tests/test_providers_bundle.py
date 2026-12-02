@@ -36,6 +36,79 @@ def test_anthropic_preset_selects_messages_transport():
     assert isinstance(make_transport(cfg.transport), MessagesTransport)
 
 
+def test_anthropic_preset_fills_max_tokens_per_model_family():
+    """协议必填的 max_tokens：传输层的 4096 对所有模型都安全，却会把一次
+    300 行的 write_file 从 JSON 中间截断。预设按模型族补上更高的值——族内
+    取下限（claude-opus-4 的 32000 对 4/4.1 是上限，对后续 4.x 偏保守），
+    最长的族名优先，表外模型保留下限。"""
+    def cap(model):
+        return apply_preset("anthropic", model=model, api_key="k").get("max_tokens")
+
+    assert cap("claude-sonnet-4-5-20250929") == 32000
+    assert cap("claude-opus-4-1-20250805") == 32000
+    assert cap("claude-3-7-sonnet-20250219") == 64000
+    assert cap("claude-3-5-haiku-20241022") == 8192
+    assert cap("claude-sonnet-5") == 128000
+    # Bedrock / Vertex ids carry the family name too
+    assert cap("us.anthropic.claude-sonnet-4-5-20250929-v1:0") == 32000
+    assert cap("claude-3-opus-20240229") is None  # outside the table
+    assert cap(None) is None
+    # the table is metadata: it never reaches an LLMConfig as-is
+    assert "max_tokens_by_model" not in get_preset("anthropic")
+    assert "max_tokens" not in apply_preset("zai", model="glm-4.6")
+
+
+def test_max_tokens_override_beats_the_preset_table():
+    from lithe import LLMConfig
+
+    merged = apply_preset("anthropic", model="claude-sonnet-4-5", api_key="k",
+                          max_tokens=512)
+    assert merged["max_tokens"] == 512
+    cfg = LLMConfig(**merged)
+    assert cfg.max_tokens == 512
+
+
+def test_anthropic_preset_fills_context_window_per_model_family():
+    """声明了窗口，内核的中途裁剪才从字符估计变成按 token 校准的预算、用量事件
+    才有上下文占用比——此前每个 Claude 档案都没有声明。5 系 1M，其余 200k。"""
+    def window(model):
+        return apply_preset("anthropic", model=model, api_key="k").get("context_window")
+
+    assert window("claude-sonnet-4-5-20250929") == 200000
+    assert window("us.anthropic.claude-3-5-haiku-20241022-v1:0") == 200000
+    assert window("claude-opus-5") == 1000000
+    assert window("glm-4.6") is None  # not a Claude id: nothing to say
+    assert window(None) is None
+    assert "context_window_by_model" not in get_preset("anthropic")
+    assert "context_window" not in apply_preset("zai", model="glm-4.6")
+    declared = apply_preset("anthropic", model="claude-opus-5", api_key="k",
+                            context_window=128000)
+    assert declared["context_window"] == 128000
+
+
+def test_anthropic_preset_names_adaptive_thinking_for_the_models_that_take_it():
+    """只接受 adaptive thinking 的模型：宿主经 reasoning_effort 开启思考时，预设
+    在 extra_body 里指明模式（传输层读取）。老模型不指明，仍走手动预算；没开
+    思考、或等级是明确的 off（minimal）时什么都不加。"""
+    def extra(model, effort):
+        return apply_preset("anthropic", model=model, api_key="k",
+                            reasoning_effort=effort).get("extra_body")
+
+    for model in ("claude-sonnet-5-20260115", "claude-opus-4-8",
+                  "claude-opus-4-6-20260224", "claude-sonnet-4-6", "claude-fable-5"):
+        assert extra(model, "high") == {"thinking": {"type": "adaptive"}}, model
+    assert extra("claude-sonnet-4-5-20250929", "high") is None  # a manual-budget model
+    assert extra("claude-sonnet-5", None) is None                # thinking off
+    assert extra("claude-sonnet-5", "minimal") is None           # explicitly off
+    # the host's own thinking keys sit under the mode the preset named
+    merged = apply_preset("anthropic", model="claude-sonnet-5", api_key="k",
+                          reasoning_effort="low",
+                          extra_body={"thinking": {"display": "summarized"}})
+    assert merged["extra_body"] == {"thinking": {"type": "adaptive",
+                                                 "display": "summarized"}}
+    assert "adaptive_thinking" not in get_preset("anthropic")
+
+
 def test_get_preset_unknown_raises_with_known_list():
     with pytest.raises(ValueError, match="openai"):
         get_preset("nonexistent")

@@ -238,6 +238,7 @@ def parse_patch(patch_text: str) -> list[Hunk]:
 # fallback); re-exported here so patch callers keep one import point.
 
 from lithe.bundles._textmatch import (  # noqa: E402
+    has_line_numbers,
     seek_sequence,
     seek_tail,
 )
@@ -252,6 +253,12 @@ _MAX_FAIL_LINES = 5    # missing lines echoed per failed chunk
 def _chunk_error(path: str, seq: int, reason: str,
                  old_lines: list[str] | None = None) -> str:
     """One failed chunk, rendered for the combined patch error."""
+    if old_lines and has_line_numbers(old_lines):
+        # Not undone here as edit_file does: a patch's context lines are
+        # also its insert lines, so stripping them would write the file
+        # without the numbers the model meant to keep around the edit.
+        reason += ("（这些行带有 read_file 的 \"N: \" 行号前缀；"
+                   "patch 的上下文行与 - 行需要去掉前缀后再写）")
     note = f"[{path} 第 {seq + 1} 个 chunk] {reason}"
     if old_lines:
         shown = old_lines[:_MAX_FAIL_LINES]

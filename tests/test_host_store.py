@@ -546,6 +546,37 @@ async def test_undo_run_default_reverters_revert_file_writes(tmp_path):
     assert not (tmp_path / "ws" / "a.txt").exists()
 
 
+async def test_host_persists_reasoning_items_for_replay(tmp_path):
+    """StoreSink used to drop an assistant turn's reasoning items on the
+    floor, so LLMConfig.reasoning_scope="conversation" had nothing to
+    replay from a store. The row carries them verbatim — signature included,
+    the part a replay must round-trip exactly."""
+    from lithe import replay_messages
+
+    think = [{"type": "thinking", "thinking": "先查配置", "signature": "sig-1"}]
+
+    class _T:
+        async def complete(self, client, **kw):
+            return {"content": "想好了", "tool_calls": [], "reasoning": think, "usage": {}}
+
+    store = JsonlRunStore(tmp_path)
+    host = AgentHost(ToolRegistry(),
+                     LLMConfig(model="m", base_url="x", api_key="k", transport=_T()),
+                     store)
+    events = [e async for e in host.run(AgentContext(run_id="r1", user_id="u1"), "想一想")]
+    assert events[-1]["type"] == EventType.DONE
+
+    rows = store.messages_for_run("r1", "u1")
+    asst = next(r for r in rows if r["role"] == "assistant")
+    assert asst["reasoning"] == think
+    assert replay_messages(rows)[-1]["reasoning"] == think
+    # a reasoning-less turn adds no key: its row is what it always was
+    store.create_run("r2", "u1", "t")
+    store.add_message(StoredMessage(role="assistant", content="plain",
+                                    run_id="r2", user_id="u1"))
+    assert "reasoning" not in store.messages_for_run("r2", "u1")[0]
+
+
 # -- prompt-builder failures funnel into the error envelope ----------------------
 
 async def test_host_prompt_builder_failure_closes_run_failed(tmp_path):

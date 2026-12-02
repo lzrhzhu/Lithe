@@ -31,7 +31,7 @@ from lithe.bundles._revisions import (  # noqa: F401 — re-exported for callers
     _apply_revision, _check_fresh, _check_run_growth, _note_created,
     _record_revision, _stat, _ws_write_lock,
 )
-from lithe.bundles._textmatch import nearest_block
+from lithe.bundles._textmatch import nearest_block, strip_line_numbers
 from lithe.tools import ToolCategory, ToolRegistry, ToolResult, ToolSpec
 
 _DEFAULT_IGNORED = frozenset({
@@ -132,6 +132,11 @@ def _sniff_eol(target: Path) -> str | None:
 
 _SEARCH_MAX_MATCHES = 50
 _SEARCH_MAX_FILE = 1_000_000     # skip regex-scanning files larger than 1MB
+# Listing bounds. A listing is what the model plans its reads from, so it
+# is cut at a boundary the note names — never through the middle of a
+# sorted tree, where whole directories would vanish without a trace.
+_DIR_PAGE = 500                  # read_file on a directory, per page
+_LIST_MAX_ENTRIES = 800          # list_files, in total
 # A line longer than this is skipped rather than regex-matched: a pattern
 # with several overlapping alternations is polynomial in the subject, and
 # the whole match runs inside one uninterruptible re call.
@@ -638,6 +643,25 @@ def _encoding_refusal(rel: str, exc: Exception, *, writing: bool = False) -> Too
         f"继续读取只会得到乱码。请先转码（如 run_command/run_code）后再读。")
 
 
+def _cap_numbered(numbered: list[str], cap: int) -> tuple[str, int]:
+    """The leading lines of a numbered listing that fit ``cap`` characters,
+    as ``(text, lines_shown)``. Cut at a line boundary — a half-shown line
+    reads as a whole one, and the model builds ``old_text`` off these lines.
+    A first line longer than the cap itself is the one exception: cut, with
+    an ellipsis that says so."""
+    out: list[str] = []
+    size = 0
+    for line in numbered:
+        if out and size + len(line) + 1 > cap:
+            break
+        if not out and len(line) > cap:
+            out.append(line[:cap] + " …[本行过长，已截断]")
+            break
+        out.append(line)
+        size += len(line) + 1
+    return "\n".join(out), len(out)
+
+
 def _read_dir(ws: Workspace, target: Path, rel: str, args: dict) -> ToolResult:
     """ls-style ONE-LEVEL listing for read_file on a directory, with the same
     offset/limit paging as file reads. Symlinks list as opaque names (never
@@ -661,8 +685,10 @@ def _read_dir(ws: Workspace, target: Path, rel: str, args: dict) -> ToolResult:
     if start >= total:
         return ToolResult(True, "超出范围",
                           f"{label} 共 {total} 项，第 {start + 1} 项起已超出末尾。")
-    window = (entries[start:start + int(limit)]
-              if limit is not None else entries[start:])
+    # A directory with thousands of entries is paged like a file: the note
+    # below says how to continue, instead of one unbounded listing.
+    page = int(limit) if limit is not None else _DIR_PAGE
+    window = entries[start:start + page]
     shown = "\n".join(f"{start + j + 1}: {name}"
                       for j, name in enumerate(window))
     end = start + len(window)
@@ -779,17 +805,20 @@ def register_file_tools(
             window = lines[start:start + n]
             # every line carries its 1-based number — the model builds unique
             # old_text spans and patch @@ contexts off these numbers
-            shown = "\n".join(f"{start + j + 1}: {line}"
-                              for j, line in enumerate(window))[:max_read]
-            end = start + len(window)
-            return ToolResult(
-                True, f"读取 {rel} 第 {start + 1}–{end} 行",
-                shown + f"\n\n（{rel} 第 {start + 1}–{end} 行，共 {total} 行）")
-        numbered = "\n".join(f"{i}: {line}"
-                             for i, line in enumerate(content.splitlines(), 1))
-        shown = numbered[:max_read]
-        if len(numbered) > max_read:
-            shown += f"\n\n……（已截断，文件共 {len(content)} 字符）"
+            numbered = [f"{start + j + 1}: {line}" for j, line in enumerate(window)]
+            shown, shown_n = _cap_numbered(numbered, max_read)
+            end = start + shown_n
+            note = f"\n\n（{rel} 第 {start + 1}–{end} 行，共 {total} 行）"
+            if shown_n < len(window):
+                note += f"；本次只显示到第 {end} 行（单次读取长度上限），继续读用 offset={end + 1}"
+            elif end < total:
+                note += f"，继续读用 offset={end + 1}"
+            return ToolResult(True, f"读取 {rel} 第 {start + 1}–{end} 行", shown + note)
+        numbered = [f"{i}: {line}" for i, line in enumerate(content.splitlines(), 1)]
+        shown, shown_n = _cap_numbered(numbered, max_read)
+        if shown_n < len(numbered):
+            shown += (f"\n\n（已截断：只显示第 1–{shown_n} 行，文件共 {len(numbered)} 行、"
+                      f"{len(content)} 字符；继续读用 offset={shown_n + 1}）")
         return ToolResult(True, f"读取 {rel}", shown)
 
     async def write_file(ctx, args):
@@ -868,6 +897,18 @@ def register_file_tools(
             if stale is not None:
                 return stale
             count = content.count(old_text)
+            unnumbered = False
+            if count == 0:
+                # read_file's "N: " on every line is the tool's own
+                # decoration, not the file's content: taken back off, the
+                # span is still located by an exact match on the real lines
+                # (strip_line_numbers refuses anything not provably so).
+                stripped = strip_line_numbers(old_text)
+                if stripped is not None:
+                    count = content.count(stripped)
+                    unnumbered = count > 0
+                    if unnumbered:
+                        old_text = stripped
             if count == 0:
                 # Strict matching: a miss is a hard error, never a fuzzy
                 # guess at "what the model probably meant" — a guessed span
@@ -931,6 +972,9 @@ def register_file_tools(
             await asyncio.to_thread(_record_revision, ctx, ws, rel)
         diff = await asyncio.to_thread(_compact_diff, rel, content, new_content)
         body = f"已替换 {rel} 中的指定文本（{replaced} 处）。"
+        if unnumbered:
+            body += "\n（old_text 各行带有 read_file 的行号前缀，已去掉前缀后再匹配；"
+            body += "以后构造 old_text 请直接照抄不带行号的文件内容。）"
         if diff:
             body += "\n\n" + diff
         added, removed = await asyncio.to_thread(_line_delta, content, new_content)
@@ -1165,8 +1209,15 @@ def register_file_tools(
         entries = await asyncio.to_thread(ws.list, subdirs)
         if not entries:
             return ToolResult(True, "空", "工作区无文件。")
+        total = len(entries)
+        entries = entries[:_LIST_MAX_ENTRIES]
         lines = [f"- [{e['type'][:1]}] {e['path']} ({e['size']}B)" for e in entries]
-        return ToolResult(True, f"{len(entries)} 项", "\n".join(lines))
+        body = "\n".join(lines)
+        if total > len(entries):
+            body += (f"\n…（结果过多，仅显示前 {_LIST_MAX_ENTRIES} 项，共 {total} 项；"
+                     "请用 dirs 限定子目录，或用 glob_files 按模式查找）")
+        return ToolResult(True, f"{total} 项" + (
+            f"（显示 {len(entries)}）" if total > len(entries) else ""), body)
 
     def _revert_write(action, ctx):
         ws = workspace_for(ctx)

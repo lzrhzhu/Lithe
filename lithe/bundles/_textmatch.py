@@ -15,6 +15,10 @@ lands instead of failing the edit:
 Each pass scans the whole candidate range, so a weaker comparator never
 shadows a stronger hit at a later offset. ``apply_patch``'s chunk seeking and
 ``edit_file``'s whole-line fallback both build on these primitives.
+
+One decoration is undone rather than tolerated by a comparator: read_file's
+``"N: "`` line-number prefix on an ``edit_file`` ``old_text`` copied
+verbatim from its output (:func:`strip_line_numbers`).
 """
 from __future__ import annotations
 
@@ -43,11 +47,54 @@ def normalize_escapes(s: str) -> str:
     """Collapse runs of backslashes to a single backslash.
 
     Models routinely double-escape LaTeX/MathJax delimiters in tool-call
-    JSON — ``\\(`` arrives in ``old_text`` while the file holds ``\\(``
-    (or a quadrupled ``\\\\(`` collapses the same way). Folding both sides
+    JSON — ``\\\\(`` arrives in ``old_text`` while the file holds ``\\(``
+    (or a quadrupled ``\\\\\\\\(`` collapses the same way). Folding both sides
     makes the comparison immune to that mirror-image escaping.
     """
     return _BACKSLASH_RUN.sub(lambda _m: chr(92), s)
+
+
+# read_file's own decoration: every line as ``"N: <line>"``.
+_NUMBERED_LINE = re.compile(r"^(\d+):(?: |$)")
+
+
+def strip_line_numbers(text: str) -> str | None:
+    """*text* with read_file's line-number prefixes taken back off, or
+    ``None`` when that is not provably what *text* carries.
+
+    A model that copies lines out of ``read_file`` into ``edit_file``'s
+    ``old_text`` verbatim fails the exact match; the prefix is the tool's
+    own decoration, so undoing it locates exactly the span the model saw —
+    not a guess. But only when the text provably carries it: EVERY
+    non-empty line numbered at column 0 (read_file never indents a
+    number), the numbers consecutive and ascending, a blank line allowed
+    to have lost its ``"N: "``. Anything else — a dict or YAML literal
+    (``    1: foo``), arbitrary numbered prose — keeps the strict path.
+    """
+    out: list[str] = []
+    expected: int | None = None
+    for line in text.split("\n"):
+        m = _NUMBERED_LINE.match(line)
+        if m is None:
+            if line.strip():
+                return None
+            out.append(line)  # a blank line: its "N: " may have been trimmed
+            continue
+        n = int(m.group(1))
+        # +1 tolerates a blank line that lost its number just before
+        if expected is not None and n not in (expected, expected + 1):
+            return None
+        expected = n + 1
+        out.append(line[m.end():])
+    return "\n".join(out) if out != text.split("\n") else None
+
+
+def has_line_numbers(lines: list[str]) -> bool:
+    """Whether every line in *lines* carries read_file's ``"N: "`` prefix."""
+    if not lines:
+        return False
+    stripped = strip_line_numbers("\n".join(lines))
+    return stripped is not None and stripped != "\n".join(lines)
 
 
 # Ordered exact → rstrip → strip → unicode-folded → backslash-folded.

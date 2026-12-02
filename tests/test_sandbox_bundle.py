@@ -33,11 +33,12 @@ async def test_run_code_timeout(tmp_path):
 
 
 async def test_run_code_max_output_truncates(tmp_path):
-    res = await _runner(max_output=40).run_code(tmp_path, "print('A' * 1000)")
-    # 保首尾：头 20 + 截断标记 + 尾 20（尾部换行来自 print）
-    assert res["stdout"].startswith("A" * 20)
-    assert res["stdout"].rstrip("\n").endswith("A" * 19)
-    assert "已截断" in res["stdout"] and len(res["stdout"]) <= 120
+    res = await _runner(max_output=100).run_code(tmp_path, "print('A' * 1000)")
+    # 保首尾：头 35 + 截断标记 + 尾 35（尾部换行来自 print）；整体不超过
+    # max_output，标记也算在内——这样同一上限再套一次（回放时）结果不变
+    assert res["stdout"].startswith("A" * 35)
+    assert res["stdout"].rstrip("\n").endswith("A" * 34)
+    assert "已截断" in res["stdout"] and len(res["stdout"]) <= 100
 
 
 async def test_run_code_stderr_tail_kept_for_traceback(tmp_path):

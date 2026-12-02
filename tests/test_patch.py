@@ -214,6 +214,15 @@ def test_derive_reports_all_failed_chunks():
     assert "……共 7 行" in msg  # 超出逐行回显上限时给出总行数
 
 
+def test_derive_names_read_file_line_numbers_on_a_failed_chunk():
+    """chunk 行照抄了 read_file 的 "N: " 前缀：定位失败的信息直接点名原因——
+    这里不像 edit_file 那样代为去掉（上下文行同时也是插入行）。"""
+    with pytest.raises(PatchApplyError, match="行号前缀") as ei:
+        derive_new_contents("t.txt", [_chunk(["1: one", "2: two"], ["ONE"])],
+                            "one\ntwo\n")
+    assert "1: one" in str(ei.value)  # the echoed lines show the model its own text
+
+
 def test_derive_preserves_bom_and_normalizes_trailing_newline():
     original = "\ufeffa\nb"  # no trailing newline
     out = derive_new_contents("b.txt", [_chunk(["b"], ["c"])], original)

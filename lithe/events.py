@@ -50,6 +50,12 @@ class EventType:
     # worked). The text also enters `messages` and the record channel like
     # any user turn, so replay and persistence see it in order.
     USER_INJECTED = "user_injected"
+    # The live context was shrunk mid-run — today only after the gateway
+    # refused the request for exceeding the model's context window
+    # (``reason="overflow"``): how many chars went, how many remain, and the
+    # token counts the gateway named (None when it named none). The dropped
+    # turns stay recorded; only the model's view of them shrank.
+    CONTEXT_TRIMMED = "context_trimmed"
 
 
 # An event is an ordinary dict carrying a ``type`` tag plus arbitrary fields.

@@ -33,7 +33,7 @@ compatibility surface and the factory).
 from __future__ import annotations
 
 from lithe.transports.anthropic import (  # noqa: F401
-    _ANTHROPIC_VERSION, _EFFORT_THINKING_BUDGETS, _EPHEMERAL,
+    _ANTHROPIC_VERSION, _EFFORT_THINKING_BUDGETS, _EPHEMERAL, _EPHEMERAL_1H,
     _MESSAGES_DEFAULT_MAX_TOKENS, _STOP_REASON_MAP, _blocks_to_result,
     _image_source, _messages_to_anthropic, _parse_anthropic, _post_messages,
     _tool_choice_to_anthropic, _tool_input, _tools_to_anthropic, _user_blocks,

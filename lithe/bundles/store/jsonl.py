@@ -287,13 +287,18 @@ class JsonlRunStore:
 
     # -- messages -------------------------------------------------------------
     def add_message(self, msg: StoredMessage) -> None:
-        self._append(self._messages, {"kind": "message", "role": msg.role,
-                                      "content": msg.content, "run_id": msg.run_id,
-                                      "user_id": msg.user_id,
-                                      "tool_calls": msg.tool_calls,
-                                      "tool_name": msg.tool_name,
-                                      "tool_call_id": msg.tool_call_id,
-                                      "meta": msg.meta, "subagent": msg.subagent})
+        row = {"kind": "message", "role": msg.role,
+               "content": msg.content, "run_id": msg.run_id,
+               "user_id": msg.user_id,
+               "tool_calls": msg.tool_calls,
+               "tool_name": msg.tool_name,
+               "tool_call_id": msg.tool_call_id,
+               "meta": msg.meta, "subagent": msg.subagent}
+        if msg.reasoning is not None:
+            # only when there is any: a reasoning-less model's row is
+            # byte-identical to what it was before the field existed
+            row["reasoning"] = msg.reasoning
+        self._append(self._messages, row)
 
     def _msg_rows(self, run_ids, user_id, *, exclude_subagent) -> list[dict]:
         rids = set(run_ids)
@@ -305,11 +310,14 @@ class JsonlRunStore:
                 continue
             if exclude_subagent and ln.get("subagent"):
                 continue
-            out.append({"role": ln.get("role"), "content": ln.get("content"),
-                        "tool_calls": ln.get("tool_calls"),
-                        "tool_name": ln.get("tool_name"),
-                        "tool_call_id": ln.get("tool_call_id"),
-                        "meta": ln.get("meta"), "subagent": ln.get("subagent")})
+            row = {"role": ln.get("role"), "content": ln.get("content"),
+                   "tool_calls": ln.get("tool_calls"),
+                   "tool_name": ln.get("tool_name"),
+                   "tool_call_id": ln.get("tool_call_id"),
+                   "meta": ln.get("meta"), "subagent": ln.get("subagent")}
+            if ln.get("reasoning") is not None:
+                row["reasoning"] = ln.get("reasoning")
+            out.append(row)
         return out
 
     def messages_for_run(self, run_id, user_id) -> list[dict]:

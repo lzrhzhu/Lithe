@@ -20,22 +20,38 @@ from collections.abc import Callable
 
 from lithe.context import AgentContext
 
-DEFAULT_TOOL_RESULT_CAP = 8000
+# The bound on one tool result's size in model context, head + tail kept.
+# Applied twice by design: when the runtime enters a result into the live
+# conversation (and the store), and again here on replay — so a turn
+# replays exactly what the previous turn sent. A result rewritten on replay
+# differs at that block, and the first differing block ends a prompt-cache
+# prefix, so every later user message re-paid the whole history at full
+# input price. The 8000 this used to be sat below the bundled tools' own
+# ceilings (read_file 20000, run_command 16000 + 16000) and did that to
+# nearly every file read of a coding session.
+DEFAULT_TOOL_RESULT_CAP = 40_000
 DEFAULT_REPLAY_LIMIT = 12
 
 
 def truncate_tool_result(content: str, cap: int = DEFAULT_TOOL_RESULT_CAP) -> str:
-    """Bound a tool result's size for context replay, keeping head and tail.
+    """Bound a tool result's size to ``cap`` characters, keeping head and
+    tail.
 
     Code stdout / file reads often have the meaningful bit at the end; keeping
-    the tail — not just the head — lets the model recall what actually happened.
+    the tail — not just the head — lets the model recall what actually
+    happened. The result never exceeds ``cap``, marker included, which makes
+    the function idempotent: applying the same bound again — on replay, to
+    what the runtime already bounded when the result entered the context —
+    returns the text unchanged, so a turn replays exactly what was sent.
+    (It used to return ``cap`` plus the marker, and the second pass cut into
+    the first one's kept head and tail.) With a cap too small for the marker
+    itself, the marker alone is returned.
     """
     if len(content) <= cap:
         return content
-    keep = cap // 2
-    return (content[:keep]
-            + f"\n…[已截断：保留首尾，省略中间，共 {len(content)} 字符]…\n"
-            + content[-keep:])
+    marker = f"\n…[已截断：保留首尾，省略中间，共 {len(content)} 字符]…\n"
+    keep = max((cap - len(marker)) // 2, 0)
+    return content[:keep] + marker + (content[-keep:] if keep else "")
 
 
 def recap_text(older_runs: list[dict], acts_by_run: dict[str, list[str]]) -> str:

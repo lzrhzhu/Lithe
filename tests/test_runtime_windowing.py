@@ -1,8 +1,12 @@
 """Mid-run context windowing: shrinking old tool outputs under a character
 budget, escalating to dropping whole old exchanges under an omission note
 (pairing always valid, system/user never dropped), token-calibrated budgets
-from measured chars/token ratios, and message size accounting."""
+from measured chars/token ratios, message size accounting, and the
+trim-and-retry when the gateway rejects the request for exceeding the
+context window."""
 from __future__ import annotations
+
+import httpx
 
 from lithe import (
     AgentContext, AgentRuntime, LLMConfig, RunStats, ToolCategory,
@@ -283,3 +287,184 @@ def test_message_size_counts_list_content():
     ]}
     assert _message_size(m) == 5 + len(url)
     assert _message_size({"role": "user", "content": "hello"}) == 5
+
+
+# --- the gateway rejects the request: context window exceeded ------------------
+
+
+def _overflow_response(body, status=400) -> httpx.Response:
+    request = httpx.Request("POST", "https://gw/v1/messages")
+    return httpx.Response(status, request=request,
+                          json={"error": {"message": body}})
+
+
+class _Rejects:
+    """Refuses the first ``times`` calls like a full context window, answers
+    the rest; records what each call sent. ``complete`` and
+    ``complete_stream`` behave alike (nothing is delivered before the 400)."""
+
+    def __init__(self, body, *, times=1, status=400):
+        self._response = _overflow_response(body, status)
+        self._times = times
+        self.calls: list[list[dict]] = []
+
+    def _gate(self, messages) -> None:
+        self.calls.append([dict(m) for m in messages])
+        if len(self.calls) <= self._times:
+            raise httpx.HTTPStatusError("HTTP 400", request=self._response.request,
+                                        response=self._response)
+
+    async def complete(self, client, **kw):
+        self._gate(kw["messages"])
+        return resp("done")
+
+    async def complete_stream(self, client, **kw):
+        self._gate(kw["messages"])
+        yield {"result": resp("done")}
+
+
+def _chars(messages: list[dict]) -> int:
+    """The runtime's own measure of a message list (content plus the
+    ``tool_calls`` JSON), so a test's ``before`` is what it will report."""
+    from lithe.runtime import _context_size
+
+    return _context_size(messages)
+
+
+def _three_big_exchanges() -> list[dict]:
+    messages = [{"role": "user", "content": "hi"}]
+    for cid in ("c1", "c2", "c3"):
+        messages += _mk_exchange(cid, "a", "x" * 5000)
+    return messages
+
+
+async def test_context_window_rejection_trims_and_retries_once():
+    """网关因超出上下文窗口拒绝请求：按它给出的 token 数定量裁剪一次后重发，
+    run 继续——以前不论裁剪策略能救多少，run 都直接失败。"""
+    t = _Rejects("prompt is too long: 7600 tokens > 8000 maximum")
+    rt = AgentRuntime(ToolRegistry(),
+                      LLMConfig(model="m", base_url="x", api_key="k", transport=t),
+                      context_budget=None)  # the regular trim is off: only the recovery trims
+    ctx = AgentContext(run_id="r", user_id="u")
+    stats = RunStats()
+    messages = _three_big_exchanges()
+    before = _chars(messages)
+    events = [e async for e in rt.run(ctx, messages, [], stats=stats)]
+    assert stats.status == "done" and len(t.calls) == 2
+    trimmed = next(e for e in events if e["type"] == "context_trimmed")
+    assert trimmed["reason"] == "overflow"
+    assert trimmed["sent_tokens"] == 7600 and trimmed["limit_tokens"] == 8000
+    assert trimmed["removed_chars"] == before - trimmed["context_chars"] > 0
+    resent = t.calls[1]
+    # the window's worth at the ratio the rejected payload itself measured
+    # (15200 chars / 7600 tokens), less the trim policy's 20% headroom
+    assert _chars(resent) < before and _pairing_valid(resent)
+    assert resent[-1]["content"] == "x" * 5000  # what the model works from stays
+
+
+async def test_context_window_rejection_retries_once_only():
+    t = _Rejects("Your input exceeds the context window of this model.",
+                 times=5)  # no digits in the body: the trim falls back to half
+    rt = AgentRuntime(ToolRegistry(),
+                      LLMConfig(model="m", base_url="x", api_key="k", transport=t),
+                      context_budget=None)
+    ctx = AgentContext(run_id="r", user_id="u")
+    stats = RunStats()
+    messages = _three_big_exchanges()
+    events = [e async for e in rt.run(ctx, messages, [], stats=stats)]
+    assert stats.status == "failed" and len(t.calls) == 2
+    trimmed = next(e for e in events if e["type"] == "context_trimmed")
+    assert trimmed["sent_tokens"] is None and trimmed["limit_tokens"] is None
+    assert _chars(t.calls[1]) < _chars(t.calls[0])
+    assert any(e["type"] == "error" for e in events)
+
+
+async def test_context_window_rejection_recovers_on_the_stream_path():
+    t = _Rejects("prompt is too long: 7600 tokens > 8000 maximum")
+    rt = AgentRuntime(ToolRegistry(),
+                      LLMConfig(model="m", base_url="x", api_key="k", transport=t,
+                                stream=True),
+                      context_budget=None)
+    ctx = AgentContext(run_id="r", user_id="u")
+    stats = RunStats()
+    events = [e async for e in rt.run(ctx, _three_big_exchanges(), [], stats=stats)]
+    assert stats.status == "done" and len(t.calls) == 2
+    assert any(e["type"] == "context_trimmed" for e in events)
+
+
+async def test_unrelated_400_sheds_no_context():
+    """与窗口无关的 400（未知参数、坏消息）不得为此丢上下文：照旧一次即败。"""
+    t = _Rejects("unknown parameter: seed")
+    rt = AgentRuntime(ToolRegistry(),
+                      LLMConfig(model="m", base_url="x", api_key="k", transport=t),
+                      context_budget=None)
+    ctx = AgentContext(run_id="r", user_id="u")
+    stats = RunStats()
+    events = [e async for e in rt.run(ctx, _three_big_exchanges(), [], stats=stats)]
+    assert stats.status == "failed" and len(t.calls) == 1
+    assert not any(e["type"] == "context_trimmed" for e in events)
+
+
+def test_context_overflow_is_recognized_by_its_words_and_numbers():
+    from lithe.runtime.loop import _context_overflow
+
+    def exc(body, status=400):
+        return httpx.HTTPStatusError("HTTP 400", request=httpx.Request("POST", "https://g"),
+                                     response=_overflow_response(body, status))
+
+    # Anthropic names both numbers, the sent one first
+    assert _context_overflow(exc("prompt is too long: 213456 tokens > 200000 maximum")) \
+        == (213456, 200000)
+    # OpenAI chat-completions: the limit first, the sent count after
+    assert _context_overflow(exc("This model's maximum context length is 128000 tokens. "
+                                 "However, your messages resulted in 130000 tokens")) \
+        == (130000, 128000)
+    # a shape without digits still counts, with no numbers to size the trim
+    assert _context_overflow(exc("Your input exceeds the context window of this model.")) \
+        == (None, None)
+    assert _context_overflow(exc("max_tokens: 64001 > 64000, which is the maximum "
+                                 "allowed number of output tokens")) is None
+    assert _context_overflow(exc("prompt is too long: 10 tokens > 9 maximum", status=500)) is None
+
+
+# --- one bound on a tool result: entering the context, and again on replay -------
+
+
+async def test_huge_tool_result_is_bounded_in_context_and_in_the_record():
+    """A 120k-char tool result enters the context — and the store — at
+    DEFAULT_TOOL_RESULT_CAP, head + tail. Replay applies the same bound, so
+    what a turn replays is exactly what the previous turn sent, whatever
+    the tool (no bundled or foreign tool needs its own ceiling for the
+    prompt cache's sake); the record equals the message."""
+    from lithe.memory import DEFAULT_TOOL_RESULT_CAP, replay_messages
+
+    from _fakes import Sink
+
+    async def huge(ctx, args):
+        return ToolResult(True, "big", "A" * 60_000 + "MIDDLE" + "B" * 60_000)
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("huge", "h", category=ToolCategory.READ), huge)
+    sink = Sink()
+    rt = AgentRuntime(
+        reg, LLMConfig(model="m", base_url="x", api_key="k",
+                       transport=FakeTransport([resp(tool_calls=[tc("huge", {}, "c1")]),
+                                                resp("done")])),
+        sinks=[sink], context_budget=None)
+    messages = [{"role": "user", "content": "hi"}]
+    events = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                       messages, reg.specs_for_mode())]
+    assert events[-1]["type"] in ("assistant", "usage")
+    sent = next(m for m in messages if m.get("role") == "tool")["content"]
+    assert len(sent) <= DEFAULT_TOOL_RESULT_CAP + 60
+    assert "MIDDLE" not in sent
+    assert sent.startswith("A" * 50) and sent.endswith("B" * 50)
+    recorded = next(r for r in sink.records if r.get("role") == "tool")["content"]
+    assert recorded == sent
+    replayed = replay_messages([
+        {"role": "assistant", "content": "",
+         "tool_calls": [{"id": "c1", "type": "function",
+                         "function": {"name": "huge", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": recorded},
+    ])[1]["content"]
+    assert replayed == sent

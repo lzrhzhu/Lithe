@@ -1,5 +1,140 @@
 # Changelog
 
+## 0.2.3 (2026-12-02)
+
+The Claude-and-coding round: a review of how the kernel serves an Anthropic
+endpoint inside a coding agent found the prompt cache working inside a tool
+loop but undone at every turn boundary by the host side, a `max_tokens`
+floor that truncated file writes, no recovery when the real context window
+was hit, an `edit_file` round trip wasted on the tool's own line numbers,
+and `reasoning_effort` a hard 400 on the newest Claude models. All
+offline-tested against scripted gateways; the per-model numbers and the
+thinking-mode facts come from Anthropic's published model and
+adaptive-thinking pages.
+
+- **anthropic transport: adaptive thinking, and what each model rejects is
+  remembered** (`transports.anthropic`, `bundles.providers`). The newest
+  Claude models take ONLY `thinking: {"type": "adaptive"}` guided by
+  `output_config.effort` — a manual `{"type": "enabled", "budget_tokens"}` is
+  a 400 on Fable 5, Mythos 5, Opus 4.7 / 4.8 and Sonnet 5 — and Fable 5,
+  Mythos 5, Opus 4.7 / 4.8 and Sonnet 5 reject a non-default
+  `temperature` / `top_p` / `top_k` on EVERY request, thinking or not. Three
+  pieces fix that. (1) The provider preset lists the adaptive families;
+  when the host turns thinking on through `reasoning_effort` it names the
+  mode in `extra_body["thinking"]["type"]`, and the transport sends
+  `adaptive` + the effort level (`max` / `xhigh` pass through; on a
+  manual-only model they land on the top band). (2) Two more degradation
+  steps, ordered by the 400's own words: a body that names `thinking` with
+  no thinking input blocks switches a rejected manual budget to adaptive
+  (switched, not switched off), and only when that fails too is thinking
+  disabled outright; a body that names `temperature` / `top_p` / `top_k`
+  drops the sampling parameters. A replay complaint — thinking input blocks
+  present — still answers with the input-drop. (3) What a gateway+model
+  rejected is remembered for the process, like the cache shapes: adaptive
+  models, no-thinking models, sampling-rejecting models. A host without the
+  preset pays each diagnostic 400 once. The cascade is built by one
+  `_Degradation` state and one `_assemble` per pass for the streaming and
+  non-streaming paths alike, instead of two copies. Also: a cache
+  breakpoint never lands on a thinking block (the protocol does not allow
+  it) — a turn ending in one is marked at its last ordinary block.
+- **one bound on a tool result, and it holds on replay**
+  (`runtime.loop`, `memory`). `DEFAULT_TOOL_RESULT_CAP` is 40000 (was 8000,
+  below the bundled tools' own ceilings) and is now applied when a result
+  ENTERS the live conversation and the store, not only on replay: whatever
+  the tool — bundled, MCP, foreign — a turn replays exactly what the
+  previous turn sent, which is what keeps a prompt-cache prefix intact
+  across user messages. The test for it caught a second bug:
+  `truncate_tool_result` returned `cap` PLUS its marker, so applying the
+  same cap again cut into the first pass's kept head and tail and rewrote
+  the marker — the replayed turn differed from the sent one precisely when
+  the bound mattered. The result now never exceeds `cap`, marker included,
+  which makes the function idempotent; the kept head and tail are each
+  `(cap − marker) // 2`.
+- **an assistant turn's reasoning items are persisted** (`bundles.host`,
+  `bundles.store`). The loop's record carries them "for pass-back", the
+  docstring said — and `StoreSink` dropped them on the floor, so
+  `LLMConfig.reasoning_scope="conversation"` had nothing to replay from a
+  store and `run_timeline` never saw a stored turn's digest.
+  `StoredMessage.reasoning` (last field, default None) rides the Jsonl row
+  only when present — a reasoning-less model's rows are byte-identical to
+  before — and `replay_messages` already knew what to do with it.
+- **listings are bounded where they can say so** (`bundles.workspace`).
+  `list_files` caps at 800 entries with the total and the way to narrow
+  (`dirs`, `glob_files`); `read_file` on a directory pages by 500 when no
+  `limit` was given, with the usual `offset=` continuation; a `read_file`
+  cut by the per-read cap now cuts at a line boundary (a half-shown line
+  reads as a whole one, and the model builds `old_text` off these lines)
+  and says which lines it showed and how to continue. Before, a listing of
+  a large tree was the one unbounded result, and the kernel's head+tail
+  bound would have swallowed the middle of a sorted tree without a trace.
+- **anthropic preset: `max_tokens` and `context_window` default per model
+  family** (`lithe.bundles.providers`). The Messages transport's 4096 floor
+  is the only value every model the endpoint ever served accepts, and it
+  cut a 300-line `write_file` off mid-JSON — `finish_reason="length"`, a
+  tool call whose arguments no longer parse, a whole regeneration. And no
+  preset ever declared a context window, so the token-calibrated mid-run
+  trim never switched on for a Claude profile. The preset now carries
+  `max_tokens_by_model` and `context_window_by_model` tables (metadata,
+  like `notes`); `apply_preset` resolves each against the named model when
+  the host left the field unset — the family's documented value, or the
+  floor across its sub-versions where they differ (`claude-opus-4` 32000
+  for 4 and 4.1, safe for every later 4.x) — longest family name first,
+  matched as a substring so Bedrock / Vertex ids resolve too. Output: 5
+  series 128k, haiku-4.5 and 3.7-sonnet 64k, opus-4 / sonnet-4 32k, 3.5
+  8k. Window: 5 series 1M, every Claude since 2.1 200k. A model outside
+  the tables, or a host that sets the field, is unchanged. A 1M model
+  behind a gateway that has not enabled the 1M window recovers through the
+  next item.
+- **context-window rejection: trim and retry once** (`runtime.loop`,
+  `events`). A request the gateway refused for exceeding the model's
+  context window — Anthropic's `prompt is too long: 213456 tokens > 200000
+  maximum`, OpenAI's `context_length_exceeded` / `exceeds the context
+  window`, either status 400 or 413 — used to fail the run outright,
+  whatever the trim policy could have saved. The runtime now recognizes
+  the rejection by its words (an unrelated 400 sheds nothing), sizes a
+  trim from the numbers the gateway named (its limit less the trim
+  policy's headroom, in chars at the ratio the rejected payload itself
+  measured; half the conversation when it named none), runs
+  `_trim_context` — old tool outputs first, whole old exchanges if need
+  be, pairing kept valid — emits the new `context_trimmed` event
+  (`reason="overflow"`, chars removed and left, the token counts said),
+  and resends. Once per step; a second rejection fails as before. Works on
+  the streaming path too (nothing has been delivered when the 400 lands).
+  The rewrite ends the prompt-cache prefix at the first changed block — a
+  cost of recovering, not a choice.
+- **anthropic transport: the prefix breakpoint keeps a 1-hour TTL, a
+  gateway's rejections are remembered per gateway, and the 400 cascade
+  reads the 400** (`transports.anthropic`). Three fixes to one mechanism.
+  (1) The tools+system breakpoint now carries `ttl: "1h"`: a user who
+  thinks for ten minutes between turns came back to an expired 5-minute
+  cache and re-paid the whole prefix; the rolling message breakpoints keep
+  5 minutes (a step's next call is seconds away, and the 1h write bills 2×
+  vs 1.25×), and the longer TTL precedes the shorter as the protocol
+  requires. (2) Which shape a gateway rejects is remembered for the
+  *process*, per `base_url` — `AgentHost` builds a fresh runtime (and
+  transport) per run, so the old instance-level flag re-paid the same
+  diagnostic 400s on every turn; one relay's rejection still never
+  disables caching for another endpoint. (3) The cascade is thinking input
+  → 1-hour TTL → breakpoints, each cumulative, and a body that names
+  `cache_control` goes straight to the cache steps instead of paying a
+  thinking-less call for a rejection thinking never caused. A downgrade is
+  remembered only when a replay with it cleared the 400, as before.
+- **`edit_file` undoes read_file's line-number prefix on a copied
+  `old_text`** (`bundles.workspace`, `bundles._textmatch`). `read_file`
+  numbers every line; an `old_text` pasted from it verbatim failed the
+  exact match, and the strict rule (0.1.8) answered with a hint and a
+  round trip — the most common wasted step of a coding session. The
+  prefix is the tool's own decoration, not a divergence in the file, so
+  taking it back off still locates the span by an exact match on the real
+  lines — never a guess at a location. Only when the text provably carries
+  it: every non-empty line numbered at column 0 (read_file never indents a
+  number), the numbers consecutive and ascending; an indented dict or YAML
+  literal, or arbitrary numbered prose, keeps the strict path. A
+  de-numbered `old_text` that hits more than once is still the
+  multi-match refusal. The result says the prefix was removed.
+  `apply_patch` does not undo it (a chunk's context lines are also its
+  insert lines) but names it when a failed chunk carries it.
+
 ## 0.2.2 (2026-12-02)
 
 The safety-and-accounting round. A review of the README's "Safety defaults

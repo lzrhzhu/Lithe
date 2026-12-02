@@ -12,8 +12,8 @@ this Protocol against their own DB (Postgres, Redis, an event log, ...).
 Read methods return plain ``dict`` rows in the shape the kernel's
 :mod:`lithe.memory` transforms already consume
 (``role`` / ``content`` / ``tool_calls`` / ``tool_call_id`` / ``meta`` /
-``run_id`` / ``kind`` / ``target`` / ``status``), so replay stays a pure
-transform over rows.
+``run_id`` / ``kind`` / ``target`` / ``status``, plus ``reasoning`` on an
+assistant row that carried any), so replay stays a pure transform over rows.
 """
 
 from __future__ import annotations
@@ -38,6 +38,11 @@ class StoredMessage:
     subagent: str | None = None
     id: int | None = None
     ts: float | None = None
+    # An assistant turn's reasoning output items (Responses reasoning
+    # items, Messages thinking blocks), verbatim with their signatures:
+    # what a replay needs to pass them back. None for every other role and
+    # for reasoning-less models — the row stays byte-identical to before.
+    reasoning: Any = None
 
 
 @dataclass

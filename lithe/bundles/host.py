@@ -203,6 +203,10 @@ class StoreSink:
                     user_id=ctx.user_id,
                     tool_calls=record.get("tool_calls"),
                     subagent=ctx.subagent,
+                    # the reasoning items ride the record (the runtime
+                    # attaches them for pass-back); without them a replay
+                    # can never honor LLMConfig.reasoning_scope="conversation"
+                    reasoning=record.get("reasoning"),
                 )
             )
         elif role == "user":
