@@ -2,7 +2,7 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 第 1–3、5 批已完成并提交，未发版、未推送；第 4、6、7 批未开始。详见第 0 节（实施交接） |
+| 状态 | 第 1–5 批（含第 4 批的两家）已完成，随 v0.3.1 提交、推送并在 GitHub 发布；第 6、7 批见 0.1。详见第 0 节（实施交接） |
 | 适用范围 | `lithe` 内核包（`transports`、`bundles/providers.py`、`runtime/config.py`），以及 `lithe-cli` 的少量配套改动 |
 | 基线版本 | `lithe 0.2.3`、`lithe-cli 0.4.3` |
 | 一句话 | 把厂商差异从通用传输层的条件分支里搬出来，改成"每个厂商一个自成一体、直接走 httpx 的前端"，结构类比 GCC：前端按语言各写各的，中间表示和中端共用 |
@@ -15,11 +15,13 @@
 
 本节记录截至 2026-12-09 的实施状态，给下一次实施对话接手用。第 1–13 节和附录保持原样，与本节冲突时以本节为准。引言里的"第 6 节的批次顺序"指第 9 节，"第 9 节是需要真实密钥才能确认的事项"指第 11 节。
 
+12-09 晚些时候的增补也记在本节里，凡带"DeepSeek"字样的条目都是：第二家厂商前端 DeepSeek 官方端点入库。凡带"百炼"或 `dashscope_beijing` 字样的条目来自同一天并行的另一个对话：第三家厂商前端，阿里云百炼在北京地域的 OpenAI 兼容端点。两个对话在同一个工作区里各写各的，合在一起的检查结果见 0.1。
+
 ### 0.0 一分钟交接
 
-- **代码在哪**：第 1–3 批在提交 `1277ec4`；第 5 批、本文档和其余改动在紧随其后的提交里。版本号仍是 0.2.3，没有发版，也没有推送到远端。
-- **做完了什么**：传输层拆成"编解码器 + 前端 + 线路"三层，现有宿主线上的请求与 0.2.3 逐字节相同；第一家厂商前端 OpenCode Go 入库，发版门槛已过。
-- **下一步从哪开始**：0.7 节。不等维护者的决定也能推进的只有第 4 批，前提是拿到 DeepSeek 官方或百炼的密钥。
+- **代码在哪**：第 1–3 批在提交 `1277ec4`；第 5 批、本文档和其余改动在紧随其后的提交里；第 4 批的两家（DeepSeek 官方端点、百炼北京地域，都是 12-09）随 v0.3.1 提交、推送并在 GitHub 发布，版本号 0.3.1。
+- **做完了什么**：传输层拆成"编解码器 + 前端 + 线路"三层，现有宿主线上的请求与 0.2.3 逐字节相同；前三家厂商前端入库，发版门槛都已过：OpenCode Go；DeepSeek 官方端点（文档写明"带 `tools` 必须回传推理链"，第一家规则落在请求体里的厂商）；百炼北京地域（要不要回传推理链由模型决定：Kimi K3 读，Qwen 不读）。
+- **下一步从哪开始**：0.7 节。第 4 批的两家都做完了，接下来是 0.6 节里等维护者决定的事项，以及第 6 批。
 - **入口**：在线核对、发版门槛、重录样本都在 `examples/verify_vendors.py`；离线一致性测试在 `tests/_conformance.py`；加下一家厂商照 0.9 节做。
 
 ### 0.1 状态一览
@@ -30,20 +32,27 @@
 | 第 2 批：推理项来源标记 | 完成，已提交 | 新增 4 个用例（四种来源、流式占位标记、存储往返） |
 | 第 3 批：`session_id` | 完成，已提交 | 新增 21 个用例；三种内置协议的请求（方法、地址、请求头、请求体）与 0.2.3 的录制完全一致。2026-12-09 从 v0.2.3 的标签重新导出录了一遍，仍逐字节一致 |
 | 第 5 批：`opencode_go.py` | **完成，已提交**，发版门槛已过 | 0.4 节的七项都已关闭；一致性测试 63 条、前端单元测试 39 条全过；在线核对 57 项全过，见 0.5 |
-| 第 4、6、7 批 | 未开始 | 第 4 批缺 DeepSeek 官方和百炼的密钥；第 6 批依赖第 4 批；第 7 批依赖第 6 批 |
+| 第 4 批：`deepseek.py` | **完成，随 v0.3.1 发布**，发版门槛已过 | 在线核对先于代码：V1–V3 有了答案，见 0.5；一致性测试为它新增 11 条、前端单元测试 64 条全过；在线核对 80 项全过（两个模型），见 0.5 |
+| 第 4 批：`dashscope.py` | **完成，随 v0.3.1 发布**，发版门槛已过。实际的名字是 `dashscope_beijing`，见 0.2 | 在线核对先于代码：V4、V5 有了答案，见 0.5；一致性测试为它新增 20 条（两条规则各一个样本包）、前端单元测试 105 条全过；在线核对 125 项全过，另有 5 项只记录不判定，见 0.5 |
+| 第 6、7 批 | 未开始 | 第 6 批依赖第 4 批；第 7 批依赖第 6 批 |
 
-第 5 批先于第 4 批做，是因为实施中只拿到了 OpenCode 的密钥。
+第 5 批先于第 4 批做，是因为实施中只拿到了 OpenCode 的密钥。第 4 批的 DeepSeek 部分在 12-09 做，密钥由维护者在对话里提供（当时要求先不提交，后随 v0.3.1 一起发布）。
 
 | 提交 | 内容 | 单独跑四条检查 |
 | --- | --- | --- |
 | `1277ec4` | 第 1–3 批：编解码器、注册表、来源标记、`session_id`、线上指纹 | 通过。`pytest` 877 通过、0 失败、2 跳过 |
 | 其后一次提交（本文档所在） | 第 5 批：OpenCode Go 前端、一致性测试、核对脚本、本文档 | 通过。`pytest` 980 通过、0 失败、2 跳过 |
+| v0.3.1 的提交（12-09） | 第 4 批：DeepSeek 官方端点、百炼北京地域两个前端，版本号 0.3.1 | 通过。`pytest` 1180 通过、0 失败、2 跳过 |
 
 两次提交都单独导出跑过 `ruff check .`、`mypy`、`python -m pytest -q`、`python examples/minimal_host.py`。对照基线：干净的 0.2.3 是 850 通过、2 跳过。第 1–3 批之间在同一批文件里交织，实施时没有按批留存快照，所以合为一次提交。
 
+**DeepSeek 部分（当时未提交）的四条检查**，12-09 在工作区里跑：`ruff check .`、`mypy`、`python examples/minimal_host.py` 通过；`pytest` 是 1054 通过、1 失败、2 跳过。那 1 条失败是 `test_every_registered_frontend_has_a_pack`，原因在并行对话：它把 `dashscope_beijing` 注册进了 `FRONTENDS`，样本包还没接进 `tests/_conformance.py`。只算 DeepSeek 的改动，是 980 → 1055 通过（单元测试 64 条，一致性测试 12 条）。两个对话的改动合在一起之后，这个数要重新量。
+
+**两个对话的改动合在一起的四条检查**（12-09，百炼那边在最后量的）：`ruff check .`、`mypy`、`python examples/minimal_host.py` 通过；`pytest` 是 1180 通过、0 失败、2 跳过。980 → 1055 是 DeepSeek，1055 → 1180 是百炼（单元测试 105 条，一致性测试 20 条）。上面那 1 条失败在百炼的样本包接进 `tests/_conformance.py` 之后消失。
+
 ### 0.2 实施中做出的决定
 
-以下是偏离或细化原计划的地方。前几条的缘由也写在了 `CHANGELOG.md` 的 Unreleased 一节里。
+以下是偏离或细化原计划的地方。前几条的缘由也写在了 `CHANGELOG.md` 的 0.3.1 一节里。
 
 | 决定 | 原因 |
 | --- | --- |
@@ -61,6 +70,24 @@
 | 流式样本的调用 id 从 SSE 样本里取，不拿非流式样本的 | 两者是两次不同的生成，id 不同 |
 | 回传核对用真带推理链的轮次 | 12-08 的探测里，chat 和 Haiku 的工具调用轮不带推理，"回传"与"不回传"发的是同一个请求体 |
 | `examples/verify_vendors.py` 带 `--record` | 样本的 `_about` 写明是用它录的；一致性测试守住两处一致：探针请求集，以及拼接样本能从单条样本逐字节重建 |
+| **DeepSeek**：前端不组合 `ChatCompletionsTransport`，自己拼请求体、自己做出站消息，调用协议模块的客户端函数（`chat_completion`、`iter_chat_completion`）和编解码器的 `parse_completion` | 这家厂商唯一的差异在出站消息上，而通用 chat 前端对"不管谁应答"都把推理链剥掉，从外面改不了。客户端函数在调用时按模块名查找，测试打桩照旧有效（有一条测试守着）。第 5 批的组合方式不变：OpenCode 的差异都在请求的外围 |
+| DeepSeek 回传的范围：带 `tools` 的请求里，`replaying_turns` 给出的每个助手轮都带 `reasoning_content`，没有链的轮补空串；不带 `tools` 时集合为空 | 实测的范围正是"最后一条用户消息之后"，与 `reasoning_scope="loop"` 的默认值重合；空串从不被拒；不带 `tools` 时发了也不进上下文。"是否带 `tools`"看的是最终请求体，宿主经 `extra_body` 塞的 `tools` 也算 |
+| DeepSeek：`include_reasoning=False`（`LLMConfig.reasoning_replay=False`）照办，什么都不回传 | 宿主的话优先。端点对缺链的轮自己补回，或者返回 400，都是它自己的回答；前端不替宿主改主意 |
+| DeepSeek：只有带 `source: "reasoning_content"` 的推理项算这家端点的链；直接写在消息上的 `reasoning_content` 字段不算，照旧剥掉 | 内核的链只走推理项。`<think>` 块、`reasoning` 字段、加密明细、没有标签的旧数据都不是这家端点写的链，回传空串 |
+| DeepSeek 的名字就用 `deepseek` | 名字说的是核对过的端点：官方根地址的 chat-completions 路径，目录里的两个模型都问过。端点另外提供的 Responses、Anthropic 两种协议没有核对，前端不往那里路由 |
+| `deepseek` 预设的 `transport` 仍是 `chat`，只改了 `notes` | 已有预设改指向前端名是第 6 批的事（0.9 节第 4 步）。原来的 notes 写着"不回传、无需配置"，实测不成立，改成了事实和用法。要不要现在就把预设指向前端，列在 0.6 |
+| `openai_chat.py` 里三处点名 DeepSeek 的说明文字改了，行为一行没动 | 原文说"chat 协议从不回传，DeepSeek 的 `reasoning_content` 是每轮状态"，与实测和新前端相反。线上指纹测试守住行为 |
+| DeepSeek 样本：`text` 用端点的默认强度，`step1`、`step2` 用 `reasoning_effort: "low"`；每对回复最多问三次，取第一对都带链的；`step2` 不要求链 | 默认强度下模型在工具调用轮不给链（三次里三次为空），low 下几乎每次都给（二十多次里一次为空）。一致性测试只从前两个回复里读链。样本的 `_about` 里写明了 |
+| DeepSeek 的发版门槛用 `LLMConfig(reasoning_effort="low")` 跑，按摘要比对第二个请求带的链和第一个回复给的链；回复没给链的那次重问一次 | 默认强度下链条可能为空，门槛就成了空转。摘要比对不记录正文。这也顺带走通了 `reasoning_effort` 经前端原样上线路 |
+| `examples/verify_vendors.py` 加了 `--model`，按厂商分开校验 `--skip`、`--only` 的名字，并多一项兜底前端的对照检查（`fallback`） | 开发时只在 flash 上跑，省额度；默认两个模型都问。OpenCode 那一段的检查名和行为没变。对照检查把"`transport="chat"` 的工具循环在这个端点上跑得通"从推断变成实测，第一次跑就抓到了探针里的一个 `KeyError`，见 0.10 |
+| **百炼**的名字是 `dashscope_beijing`，不是计划里的 `dashscope` | 0.9 节的口径：名字说的是核对过的那个端点，不更宽。密钥按地域绑定：北京的密钥在新加坡地域的根地址上是 401；弗吉尼亚、东京没有核对，北京地域的业务空间专属域名（`{WorkspaceId}.cn-beijing.maas.aliyuncs.com`）也没有核对。模块、类名、注册表键、预设、样本文件、测试 id 都带 `beijing`。预设是新增的 `dashscope_beijing`；已有的 `qwen` 预设没动，改指向前端名是第 6 批的事 |
+| **百炼**前端只有一条按模型定的规则：模型 id 以 `kimi-k3` 开头（`kimi-k3`、`kimi-k3.1-pro`）时，把 `replaying_turns` 给出的助手轮的链作为 `reasoning_content` 发回去；其余模型什么都不发 | 实测没有任何模型要求回传，也没有模型拒绝回传；读不读因模型而异：Kimi K3 把发回去的链计入输入 token，`qwen-plus` 丢弃它。百炼文档对 Qwen 的多轮对话写明只保留 `content`、不要带 `reasoning_content`，对百炼部署的 Kimi K3 建议完整回传。表外模型不编规则，沿用协议的保守做法。`kimi/kimi-k3`（月之暗面经百炼部署）在这个账号上没有开通，核对不了，所以表按前缀 `kimi-k3` 匹配，`kimi/` 开头的 id 不匹配 |
+| **百炼**回传的链只取 `source` 为 `reasoning_content` 的推理项；没有链的轮不补空串，照常不带字段 | 只回传这家端点自己发出来的东西：`<think>` 块、加密明细的占位标记、没有标签的旧数据都不是。这一点与 DeepSeek 前端不同：那边端点要求字段必须在，所以补空串；这边没有要求，补了就是凭空造东西 |
+| **百炼**回传与否不看请求里有没有 `tools`，只看内核的回传策略 | 实测端点在带工具的循环、不带工具的追问、新用户消息之前的轮里都接受回传的链。范围完全由 `LLMConfig.reasoning_replay` / `reasoning_scope` 决定：默认 `loop` 只回传当前循环，百炼文档建议的"多轮对话完整回传"对应 `conversation`，写进了预设的 notes |
+| **百炼**前端不翻译 `reasoning_effort`，原样发送，也不替宿主加 `enable_thinking` | 实测读取这个字段的模型在 400 里各自列出取值（`qwen3.8-flash`、`kimi-k3` 是 `none` 到 `max`；`qwen4-max` 多一个 `off`；`deepseek-v4.1-flash` 多一个 `ultra`；`qwen3.5-27b` 没有 `max`；`glm-5.3` 只有 `low`、`high`、`max`），`qwen-plus`、`qwen-flash` 根本不读，什么值都是 200。内核对这个字段的约定就是原样透传，不认识的值由端点自己报。附录 A 里"推理强度写法是 `enable_thinking`"没有做成映射：哪些模型默认关、又不读这个字段，是一张会过期的表，而预设的约定是模型级开关留在 notes 里 |
+| **百炼**前端自己拼请求体、自己做出站消息（从 `openai_chat._chat_outbound` 起步再往上加），不组合 `ChatCompletionsTransport`，也没有它的两次 400 试探 | 与 DeepSeek 同理：差异在出站消息里。`max_tokens` 和 `stream_options` 在这个端点上的回答都已知：前者是正确写法（`max_completion_tokens` 也是 200，却让开源模型的推理链混进了 `content`），后者只在流式请求上发。表外模型的请求与兜底前端的请求逐字节相同，有一条测试守着 |
+| **百炼**样本包按规则录：一个 Qwen 模型（`strip`）加一个 Kimi K3（`replay`），各六条回复，请求上什么都不设 | 同一套一致性测试在一个包上断言"提取但不回传"，在另一个包上断言"提取并回传"。录制时要求每一对回复都带链：剥掉链的那条规则要有东西可剥。样本里没有拼接 |
+| **百炼**的发版门槛：每条规则一个模型（`qwen3.8-flash`、`kimi-k3`），流式与非流式各一次，按摘要比对第二个请求带的链 | Kimi K3 的链与第一个回复给的一致，Qwen 的不带。样本和门槛都用模型自己的默认设置（都开着思考），不设 `reasoning_effort` |
 
 ### 0.3 改动清单
 
@@ -87,6 +114,27 @@
 | `tests/samples_opencode_go.json` | 一致性测试的录制样本，只录了 Go 根地址。原名 `samples_opencode.json` |
 | `tests/test_frontends_opencode_go.py` | 新增。前端自己的规则：路由表、钉住协议、请求头优先级、组合、预设，39 条 |
 | `tests/test_providers_bundle.py` | 加一条：每条预设的 `transport` 都能经 `make_transport` 解析 |
+| `lithe/transports/vendors/deepseek.py` | 新增（12-09）。`DeepSeekTransport`、`chain_of`、`outbound`；文件头写了每条规则的依据和没有核对的事项。常量只有 `BASE_URL` |
+| `lithe/transports/vendors/__init__.py` | `FRONTENDS` 加 `deepseek`（12-09） |
+| `lithe/transports/openai_chat.py` | 只改说明文字（12-09）：`_chat_outbound`、`ChatCompletionsTransport` 的类说明和 `complete` 里的一句注释，不再把 DeepSeek 当作"chat 协议从不回传"的理由 |
+| `lithe/runtime/config.py` | `reasoning_replay` 的说明补一句（12-09）：会读回推理链的厂商前端也受它管 |
+| `lithe/context.py` | 只改说明（12-09）：`run_id`、`user_id`、`subagent` 与线路上的会话标识、客户端 `User-Agent` 各是什么、去哪；字段和存储键不变 |
+| `lithe/bundles/providers.py` | `deepseek` 预设的 `notes` 改成事实和用法（12-09）；`transport` 不变 |
+| `examples/verify_vendors.py` | DeepSeek 一段（12-09）：前端地址一项，加十组检查（`thinking`、`replay`、`tool-choice`、`stream`、`auth`、`catalog`、`request`、`cache`、`gate`、`fallback`）；`--record` 录 `tests/samples_deepseek.json`；`--model` 限定模型；`PENDING` 里去掉 deepseek |
+| `tests/samples_deepseek.json` | 新增（12-09）。`deepseek-flash` 的六条真实回复，只有响应体 |
+| `tests/_conformance.py` | `PACKS` 加 `deepseek:chat`（12-09） |
+| `tests/test_frontends_conformance.py` | 加一条（12-09）：DeepSeek 的样本包和录制脚本对得上 |
+| `tests/test_frontends_deepseek.py` | 新增（12-09）。前端自己的规则，64 条 |
+| `tests/test_chat_reasoning.py` | 只改模块说明（12-09）：不再说"deepseek 预设承诺不回传" |
+| `CHANGELOG.md`、`README.md` | 12-09：Unreleased 加三条，架构表的 `vendors` 一行补 DeepSeek |
+| `lithe/transports/vendors/dashscope_beijing.py` | 新增（12-09，百炼）。`DashScopeBeijingTransport`、`replays`、`chain_of`、`outbound`；文件头写了每条规则的依据和没有核对的事项。常量只有 `BASE_URL` 和 `REPLAYING_PREFIXES` |
+| `lithe/transports/vendors/__init__.py` | `FRONTENDS` 加 `dashscope_beijing`（12-09，百炼） |
+| `lithe/bundles/providers.py` | 新增 `dashscope_beijing` 预设，指向前端（12-09，百炼）；`qwen` 预设没动 |
+| `examples/verify_vendors.py` | 百炼一段（12-09）：前端地址与模型表一项，加十二组检查（`region`、`auth`、`shape`、`thinking`、`effort`、`tool-choice`、`replay`、`token-limit`、`request`、`usage`、`cache`、`gate`）；`--record` 录 `tests/samples_dashscope_beijing.json`；`PENDING` 里去掉 dashscope |
+| `tests/samples_dashscope_beijing.json` | 新增（12-09，百炼）。两条规则各六条真实回复，只有响应体 |
+| `tests/_conformance.py` | `PACKS` 加 `dashscope_beijing:strip`、`dashscope_beijing:replay`（12-09，百炼） |
+| `tests/test_frontends_dashscope_beijing.py` | 新增（12-09，百炼）。前端自己的规则，以及样本包与录制脚本的对应，105 条 |
+| `CHANGELOG.md`、`README.md` | 12-09（百炼）：Unreleased 加两条，测试总数改成两个对话合计的数；架构表的 `vendors`、`providers` 两行补百炼 |
 
 ### 0.4 第 5 批的收尾记录（2026-12-09）
 
@@ -138,7 +186,55 @@
 
 跑一次的全部请求约 70 个，24 秒。
 
-**第 11 节的状态**：V6、V7、V8 已核对。V1–V5、V9、V10 没有密钥，未核对；0.6 节有它们在 LiteLLM 里的做法，可以当作待核对的假设。
+**DeepSeek 官方**，2026-12-09，根地址 `https://api.deepseek.com`，路径 `/chat/completions`，模型 `deepseek-flash`、`deepseek-v4-pro`。先用临时脚本探了五轮（约 230 个请求），把结论写成 `examples/verify_vendors.py deepseek` 的检查之后再跑：只在 flash 上跑过几遍，两个模型完整地跑了三遍。最后完整的一遍是 80 项全过，另有 2 项只记录不判定；一次完整运行约 82 个请求。整件事在这个账号上花了 CNY 0.35（余额 1.90 → 1.55）。
+
+| 事项 | 结果 |
+| --- | --- |
+| V3 思考开关 | 默认开启：回复的消息里带 `reasoning_content`（字符串，可能为空），`usage` 里带 `reasoning_tokens`。关闭用 `reasoning_effort: "none"` 或 `thinking: {"type": "disabled"}`；两者都给时以 `thinking` 为准。`reasoning_effort` 取值 `none`、`minimal`、`low`、`medium`、`high`、`xhigh`、`ultra`、`max`，除 `none` 外都开着思考；别的值是 **422**（不是 400），正文列出这八个值 |
+| V1 不回传是否 400 | **分情况，和文档不一样**。端点自己生成过的轮，链丢了会被补回：200，而且 `prompt_tokens` 和回传时相同（flash 382/382、pro 376/376；flash 上换了工具结果、在前面加 system 消息或更早的对话、改助手轮的正文，也都补得回）。所以 `transport="chat"` 的工具循环在这个端点上跑得通，实测过：第二个请求不带链，循环照样 `done`。补不回才 400，正文是 `The reasoning_content in the thinking mode must be passed back to the API.`：端点没生成过的调用轮、循环里没带字段的最终回答、非思考模式下生成的历史拿到思考模式下发。流式路径上一样 |
+| V2 没有链的轮 | 要带字段，空串就行：当前循环里的调用轮、一轮里的第二个调用轮、同一轮的两个调用、最终回答，带 `reasoning_content: ""` 都是 200。不带或为 `null`，补得回就 200，补不回就 400。空串从不被拒 |
+| 范围 | 只管最后一条用户消息之后的助手轮；之前的轮不带也 200，伪造的调用轮也 200。请求不带 `tools` 时不要求，发了也不进上下文（flash 111/111、pro 91/91 个 prompt token）。思考模式关闭时同样不要求、不进上下文 |
+| 触发条件 | 看请求里有没有 `tools`：`tool_choice: "none"` 也算有 |
+| 链的正文 | 不校验：随意改写的链也是 200 |
+| `tool_choice` | 文档说思考模式下 `required` 和指定工具会 400。实测两个模型上 `required`、指定工具、`none` 都是 200，带着思考。内核只发 `auto` |
+| `temperature`、`top_p` | 思考模式下带了是 200。文档说思考模式下 `temperature` 无效，没有量 |
+| 流式 | 标准 chunk，以 `[DONE]` 结束，usage 在末块上；不带 `stream_options` 末块也带 usage；`stream_options` 不和 `stream: true` 一起发是 400 |
+| 请求字段 | 未知顶层字段被忽略（200）；`max_completion_tokens` 被忽略（设成 5，回答仍有 229 字符）；`max_tokens` 超出 `[1, 393216]` 是 400 并说明范围 |
+| 认证 | Bearer；`x-api-key` 也收。不带是 401；错的密钥是 401 `Authentication Fails` |
+| 地址 | `/chat/completions` 和 `/v1/chat/completions` 是同一个端点 |
+| 缓存 | 不需要会话头：1150 token 的提示发两遍，第二遍读到 896 个命中 token，请求上只有 Bearer |
+| 模型目录 | `GET /models` 要带密钥（不带是 401）。两个模型：上下文 1048576，最大输出 393216，强度 `low`、`high`、`max`，默认 `high` |
+| 别名 | `deepseek-chat`、`deepseek-reasoner`、`deepseek-v4-flash` 都能调，回复的 `model` 是 `deepseek-flash` |
+| 链的有无 | 默认强度（`high`）下，工具调用轮三次里三次没有链；`low` 下二十来次里见到一次为空。链为空时前端照规则发空串，门槛里那一次重问 |
+| 发版门槛 | `transport="deepseek"` 经 `AgentRuntime` 跑真实的多轮工具循环，两个模型、流式与非流式各一次。最后完整的一遍里四次都是 `done`：一次工具调用，两个请求，第二个请求带的链与第一个回复给的链摘要一致（47–72 字符）。连同之前的几遍，十八次都完成 |
+| 兜底前端的对照 | 同一个循环换 `transport="chat"`（默认强度）：也是 `done`，第二个请求的助手轮不带链。端点自己补回了。这一项要是变成 400，说明端点开始照文档做了 |
+
+没验证的：端点对丢了链的轮记多久；端点另外提供的 Responses、Anthropic 两种协议；图像和文件输入、联网工具、JSON 输出、strict 模式；上下文超限时的报错。
+
+**百炼（DashScope），北京地域**，2026-12-09，根地址 `https://dashscope.aliyuncs.com/compatible-mode/v1`，路径 `/chat/completions`。先用临时脚本探了九轮，把结论写成 `examples/verify_vendors.py dashscope_beijing` 的检查之后再跑：完整地跑了三遍。第一遍 89 项过、8 项失败，失败都在检查代码里（见本表之后）；第二遍 105 项全过；第三遍把检查补全之后是 125 项全过，另有 5 项只记录不判定。
+
+| 事项 | 结果 |
+| --- | --- |
+| 地域与密钥 | 密钥按地域绑定：这把北京密钥在新加坡根地址 `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` 上是 401 `invalid_api_key`。所以前端叫 `dashscope_beijing`（0.2 节）。`GET /models` 要带密钥，列出 196 个 id（只有 `id`、`object`、`created`、`owned_by`，没有能力信息） |
+| V4 回传边界 | **没有模型要求回传，也没有模型拒绝回传**。工具调用之后的那一轮，不带链、带原链、带空串、带伪造的链，都是 200：`qwen3.8-flash`、`qwen4-max`、`qwen3.5-27b`、`qwen-plus`、`kimi-k3`、`kimi-k3.1-pro`、`deepseek-v4.1-flash`、`deepseek-v4-pro`。读不读看 `prompt_tokens`：发回去的链计入输入——`kimi-k3` 271 → 312、`kimi-k3.1-pro` 271 → 304、`qwen3.8-flash` 387 → 402、`qwen4-max` 233 → 244、`qwen3.5-27b` 340 → 398、`deepseek-v4-pro` 359 → 371（伪造的链是 +11 到 +12）；`qwen-plus` 不计（207 / 207）。`preserve_thinking` 设不设，token 数都一样。`kimi-k3` 在追问（不带工具）、一轮里两次调用、新用户消息之前的轮、关着思考时也都接受回传 |
+| V5 `enable_thinking` 与 `tool_choice` | 开着思考时，`qwen-plus`（加 `enable_thinking: true`）的 `required` 和指定函数是 400，`qwen3.5-27b` 的 `required` 是 400，正文是 `The tool_choice parameter does not support being set to required or object in thinking mode`；`qwen3.8-flash`、`qwen4-max`、`kimi-k3`、`deepseek-v4.1-flash` 都收。`auto`、`none` 处处是 200。内核只发 `auto` 和 `none`，碰不到这条限制 |
+| 思考开关 | `enable_thinking` 是开关：`qwen3.8-flash`、`qwen3.5-27b`、`kimi-k3`、`deepseek-v4.1-flash` 不设就带链，设 `false` 就不带；`qwen-plus` 反过来，设 `true` 才带。`thinking: {"type": "enabled"}` 在 `qwen-plus` 上不起作用。`thinking_budget: 50` 在 `qwen-plus`、`qwen3.5-27b` 上正好是 50 个推理 token；`kimi-k3` 是 400 `Parameter thinking_budget is not supported.` |
+| `reasoning_effort` | 取值因模型而异，400 里逐个列出（清单见 0.2 节）。`none` 关闭思考，在把它列为取值的模型上；`deepseek-v4-pro`、`glm-5.3` 没有这个取值，给了就是 400。`qwen-plus`、`qwen-flash` 不读这个字段，乱填也是 200。另外见到 `minimal` 在 `qwen3.5-27b`、`qwen3.7-plus`、`qwen3.6-plus` 上没有链，在 `qwen3.8`、`qwen4`、Kimi 上有；这一条没有写成判定 |
+| 非流式与思考 | 文档说 `qwen3.5-27b` 这类开源版只支持流式思考，非流式会报错。实测非流式照样带链，没有见到那个报错 |
+| 流式 | 标准 chunk：`delta.reasoning_content` 在前，然后是 `content` 或工具调用碎片；末尾是带 `finish_reason` 的 chunk、一个 `choices` 为空的 usage chunk，再是 `data: [DONE]`。不带 `stream_options`，usage chunk 照样来。`stream: false` 配 `stream_options` 是 400 |
+| 用量 | `prompt_tokens`、`completion_tokens`、`total_tokens`，加 `prompt_tokens_details.cached_tokens`、`completion_tokens_details.reasoning_tokens`（部分模型另有 `text_tokens`、`image_tokens`）。内核的 `norm_usage` 直接读得出来 |
+| 隐式缓存 | `cached_tokens` 里能看到命中（256、127、384、512），也能看到同一个 700 token 的请求隔几秒重发三次都是 0。没有找到请求里能当键的东西，前端不发会话头。只记录，不判定 |
+| 请求字段 | `max_tokens` 是正确写法。`max_completion_tokens` 也是 200，但在 `qwen3.5-27b` 上每次都让推理链混进了 `content`、`reasoning_content` 为空（问到五次，五次如此）；兜底前端靠 400 才能发现该换写法，这里发现不了。未知顶层字段、消息里的未知字段、工具结果上的 `is_error` 都被忽略。`X-DashScope-Custom-Data`（审计日志用的标识头）被接受，前端不发它，宿主要用经 `default_headers`。不存在的模型是 404 `model_not_found` |
+| 认证 | 只认 Bearer。不带是 401（`You didn't provide an API key`）；`x-api-key` 算作没带；错的密钥是 401 `invalid_api_key`。长得不像密钥的 Bearer 也算作没带 |
+| 这个账号上调不了的模型 | `kimi/kimi-k3`（月之暗面经百炼部署）、`MiniMax/MiniMax-M3.1-Flash` 是 400 `The product is not activated`；`qwen-turbo` 是 429 `limit_requests` |
+| 发版门槛 | `transport="dashscope_beijing"` 经 `AgentRuntime` 跑真实的多轮工具循环，`qwen3.8-flash` 与 `kimi-k3`、流式与非流式各一次，最后三遍里（一遍只跑门槛）十二次都是 `done`：一次工具调用，两个请求，都带 Bearer、不带会话头。`kimi-k3` 第二个请求带的链与第一个回复给的链摘要一致；`qwen3.8-flash` 第二个请求的助手轮不带 `reasoning_content` |
+| 重录样本 | `--record` 录了一份两条规则的样本，拿它跑离线一致性测试，20 条全过 |
+
+第一遍里那 8 项失败都在检查代码里，不在前端里：门槛的探针写的是 `m["reasoning_content"]`，Qwen 模型的请求不带这个字段（那个对话后来也把它改成了 `.get`）；请求路径少算了根地址自带的 `/compatible-mode/v1`；把 400 里的取值表当成了对所有模型一样，实际 `qwen3.5-27b` 没有 `max`；把一个不像密钥的 Bearer 当成了"错的密钥"。其中取值表那一条是实测得到的新事实，前端的文件说明和预设 notes 按它改了。
+
+没验证的：新加坡、弗吉尼亚、东京地域；北京地域的业务空间专属域名；百炼另外提供的 Responses 兼容接口和 DashScope 原生接口；图像和文档输入；表里没有的模型；月之暗面部署的 Kimi。
+
+**第 11 节的状态**：V1–V3（DeepSeek）、V4、V5（百炼）和 V6–V8（OpenCode）已核对。V9、V10 没有密钥、未核对；0.6 节有它们在 LiteLLM 里的做法，可以当作待核对的假设。
 
 ### 0.6 关于 LiteLLM
 
@@ -163,22 +259,33 @@
 | Moonshot | 缺推理时补；悄悄丢掉 `temperature` | — |
 | OpenRouter | `reasoning` 与 `reasoning_details` 原样回传；加 `http-referer`、`x-title` 头 | V10 |
 
+其中 DeepSeek 一行已于 12-09 核对，结果见 0.5：这家端点对"历史缺推理"分两种情形，它自己生成过的轮自己补回，补不回才 400；前端在没有链的轮上补空串就够。LiteLLM 补的是什么，没有核对。
+
+百炼一行也于 12-09 核对（百炼），结果见 0.5：`reasoning_effort` 确实是原样透传，前端也这么做，不映射 `enable_thinking`；但"传 `thinking` 报不支持"不成立，`qwen-plus` 收下 `thinking: {"type": "enabled"}` 之后照样不思考，是忽略，不是报错。V4 的答案是：没有模型要求回传，Kimi K3 读得到发回去的链，`qwen-plus` 丢弃它。LiteLLM 那个没关的 #53133 是不是因此就不成立，没有核对。
+
 **等维护者决定**：
 
 1. 是否采纳上面的参考方式，并据此缩减第 4、6 批的范围，只为实际会配置的厂商做。
 2. Go 订阅下的费用口径。网关的 `usage.cost` 是 0，所以内核现在对 Go 调用记账为 0，`max_cost` 不起作用。候选是网关的 `opencode.allowance`（实际从套餐扣的数），或 `list_cost`（价目表估算，LiteLLM 用的）。
 3. 是否修 `anthropic.py` 的 `_finalize`，让自适应思考下也丢掉 `temperature`。在线核对到了 400，现有降级阶梯能恢复，但会多付一次 400。现有测试没有相反的断言。
 4. OpenCode 上原生是 Messages 的模型（qwen、minimax）默认走 chat 由网关转换，还是另外提供指定原生路径的办法。现在可以用 `base_url` 钉住协议。
+5. `deepseek` 预设的 `transport` 要不要现在就指向前端 `deepseek`。按 0.9 节第 4 步，已有预设改指向前端名是第 6 批的事，所以预设默认仍走 `chat` 兜底前端，`notes` 里写了工具循环要显式设 `transport="deepseek"`。提前改只是一行，代价是已有配置的线上请求会变：带 `tools` 时多出 `reasoning_content`。
+6. DeepSeek 的模型目录（两个模型都是 1M 上下文、384K 最大输出）要不要进预设的 `context_window_by_model`。没有它，内核的中途裁剪仍按字符估计。本批没有加。
+7. 内核字段要不要按 OpenCode 的说法改名。OpenCode Go 对客户端只要求两样：用**自己的 user agent** 标识自己（如 `my-coding-agent/1.0`），每个会话带一个稳定的 **session ID**（`x-opencode-session`）。内核里 `session_id`（`LLMConfig.session_id`；一次运行没给时用 `run_id` 兜底）已经是会话标识，也已经进了 OpenCode 的请求头；客户端身份由 OpenCode 前端自动发 `User-Agent: lithe/<版本>`（宿主可用 `default_headers` 覆盖）；`user_id` 只做存储的租户隔离，从不上线路。`run_id` 与 `session_id` 是两个层次（一次运行 / 一段会话），`user_id` 和"agent"无关。改名要动存储键、CLI 和宿主，建议保留现在的名字；这层对应 12-09 已写进 `AgentContext` 的说明。
+7. 百炼的名字 `dashscope_beijing` 是否合适（百炼）。计划里写的是 `dashscope`；按 0.9 节的口径和 OpenCode Go 的先例，名字只说核对过的端点，所以带了 `beijing`。要是维护者要 `dashscope`，改名涉及模块、类名、注册表键、预设、样本文件名、测试 id 和核对脚本的厂商参数，都是机械替换，改完要用新名字把在线核对再跑一遍。
+8. `qwen` 预设要不要现在就指向 `dashscope_beijing`，或者干脆删掉、只留 `dashscope_beijing`（百炼）。两个预设的默认地址相同，`qwen` 仍走 `chat` 兜底前端。对 Qwen 模型，两个前端发出的请求逐字节相同（有测试守着），所以改指向只影响在百炼上用 Kimi K3 的配置：工具循环里会多出 `reasoning_content`。
+9. 宿主要不要能经 `extra_body` 的 `preserve_thinking` 让 Qwen 也回传推理链（百炼）。实测发回去的链在 `qwen3.8-flash`、`qwen4-max`、`qwen3.5-27b` 上本来就读得到，`preserve_thinking` 设不设 token 数都一样；百炼文档对 Qwen 的建议是不要带。前端现在对 Qwen 一律不回传，宿主没有办法越过它。本批没有做。
+10. 百炼的模型要不要进预设的 `context_window_by_model`，同第 6 项（百炼）。没有核对各模型的窗口，本批没有加。
 
 （原第 5 项"名字是否也带 Go、预设默认根地址是否改为 Go"已于 12-09 定下并实施，见 0.2 节。）
 
 ### 0.7 接手顺序
 
-1. **可以马上做的**：0.6 节的四项决定。其中第 2 项（Go 的费用口径）会改到 `opencode_go.py` 的用量取法，最好在第 5 批发版前定。
-2. **有密钥才能做的**：第 4 批，需要 `DEEPSEEK_API_KEY` 或 `DASHSCOPE_API_KEY`。两家各自独立，有一家的密钥就先做那一家，做法照 0.9 节。
-3. **不必做的**：不必为每一家厂商都取密钥。只为实际会配置的厂商做；缺密钥的那家先不做，它的端点继续走 `transport="chat"` 的兜底前端。OpenCode 的密钥不能代替别家的密钥，它核对的是网关的行为，不是各家官方端点。
-4. **第 6、7 批**按原计划，分别依赖第 4 批和第 6 批。
-5. **发版**由维护者决定。按 7.5 节，这批工作落在 0.3.0。发版前记得重装 lithe-cli 虚拟环境里的内核副本。
+1. **可以马上做的**：0.6 节的决定，现在是十项，第 7–10 项是百炼那边加的。其中第 2 项（Go 的费用口径）会改到 `opencode_go.py` 的用量取法，最好在第 5 批发版前定；第 5 项（`deepseek` 预设指向谁）和第 8 项（`qwen` 预设指向谁）各只有一行。
+2. **有密钥才能做的**：第 4 批的两家都做完了。还要密钥才能做的只剩百炼的其余部分（百炼）：别的地域、北京地域的业务空间专属域名、月之暗面部署的 Kimi（要先在控制台开通）。做法照 0.9 节。
+3. **不必做的**：不必为每一家厂商都取密钥。只为实际会配置的厂商做；缺密钥的那家先不做，它的端点继续走 `transport="chat"` 的兜底前端。一家的密钥不能代替别家的密钥：OpenCode 的密钥核对的是网关的行为，不是各家官方端点的。
+4. **第 6、7 批**按原计划，分别依赖第 4 批和第 6 批。第 6 批的"预设改指向前端名"多了一个对象：`deepseek` 预设现在仍指向 `chat`。
+5. **发版**：维护者定了 0.3.1（0.3.0 这个号以前可能有过、已被删掉）。第 4 批的两家随它提交、推送并在 GitHub 发布；发版前记得重装 lithe-cli 虚拟环境里的内核副本。
 
 ### 0.8 环境与注意事项
 
@@ -190,6 +297,16 @@
 - PowerShell 5.1 的 `>` 重定向写出的是 UTF-16，重录指纹或样本时让 Python 自己写文件。
 - 在线核对脚本的用法：`python examples/verify_vendors.py opencode_go` 跑全部；`--only gate` 只跑发版门槛；`--skip cache` 跳过 33.8k token 的缓存探测；`--record tests/samples_opencode_go.json` 重录样本。密钥取自 `OPENCODE_API_KEY`，根地址取自 `OPENCODE_ROOT`（默认 Go）。
 - 做第 7 批之前记得：lithe-cli 的虚拟环境里装的是内核的副本，改完内核要重装。
+- DeepSeek 的密钥（12-09）同样只经进程环境变量注入，没有写进任何文件；`tests/samples_deepseek.json` 只有响应体，录完之后查过不含密钥。提供密钥的那条消息里留着 key，建议更换。
+- DeepSeek 这个账号的余额开始是 CNY 1.90，全部做完是 CNY 1.55，一共花了 CNY 0.35。探测五轮约 230 个请求，CNY 0.07；完整跑一遍核对（80 项，约 82 个请求）大约 CNY 0.05，pro 占大头。余额接口有延迟，单次的花费只能估。开发时用 `--model deepseek-flash` 只在 flash 上跑。计价分时段：工作日北京时间 9–12 点、14–18 点是高峰，价格加倍；12-09 的核对都在高峰里。
+- 核对脚本的 DeepSeek 用法：`python examples/verify_vendors.py deepseek` 全跑；`--only gate` 只跑发版门槛；`--only replay --model deepseek-flash` 只在一个模型上核对回传规则；`--record tests/samples_deepseek.json` 重录样本；`--skip cache` 跳过 1150 token 的缓存探测。密钥取自 `DEEPSEEK_API_KEY`，根地址取自 `DEEPSEEK_ROOT`（默认官方根地址）。
+- **12-09 有两个对话在同一个工作区里并行**：这个做 DeepSeek，另一个做百炼（`dashscope_beijing.py`）。两边都改了 `vendors/__init__.py`、`examples/verify_vendors.py`、`bundles/providers.py`，各自都用定点替换，到这个记录写下时为止没有互相覆盖。两边合在一起之后的四条检查见 0.1（1180 通过）；v0.3.1 提交前又跑过一遍。
+- 临时目录 `%TEMP%\kilo\deepseek-recon\` 下有：五轮探测的脚本和日志（`common.py`、`recon1.py`–`recon5.py`，各自的 `.log`）、最后一次完整核对的输出（`verify-final.log`）、HEAD 的导出（`head-export\`，用来数测试条数）。它们都不持久，也不在仓库里；事实已记录在 0.5。
+- 百炼的密钥（12-09）同样只经进程环境变量注入，没有写进任何文件；`tests/samples_dashscope_beijing.json` 只有响应体，录完之后查过不含密钥。提供密钥的那条消息里留着 key，建议更换。
+- 百炼账号的余额和花费没有量。探测九轮约 390 个请求，核对三遍；用的大多是 flash 档的模型，`qwen4-max`、`deepseek-v4-pro`、`kimi-k3.1-pro` 各只有十来个小请求。
+- 核对脚本的百炼用法：`python examples/verify_vendors.py dashscope_beijing` 全跑；`--only gate` 只跑发版门槛；`--skip cache` 跳过隐式缓存的探测（同一个请求发三次，每次隔 8 秒）；`--record tests/samples_dashscope_beijing.json` 重录样本。密钥取自 `DASHSCOPE_API_KEY`，根地址取自 `DASHSCOPE_ROOT`（默认北京地域的共享域名）。
+- 并行这件事，百炼那边的记录（12-09）：两边合在一起之后四条检查跑过，结果在 0.1。两边都改到的文件是 `vendors/__init__.py`、`examples/verify_vendors.py`、`bundles/providers.py`、`tests/_conformance.py`、`README.md`、`CHANGELOG.md` 和本文档，各自都用定点替换，没有互相覆盖。核对脚本里百炼一段的常量和函数用 `DASH_`、`dash_` 前缀，DeepSeek 一段用 `DS_`、`ds_`；百炼一段不调用 DeepSeek 一段的任何名字。
+- 临时目录 `%TEMP%\kilo\dashscope-recon\` 下有：九轮探测的脚本（`dsprobe.py`、`probe0.py`–`probe7.py`，另有读文档用的 `docgrep.py`）和三遍核对的输出（`run1.log`、`run3.log`）。它们都不持久，也不在仓库里；事实已记录在 0.5。
 
 ### 0.9 加下一家厂商的步骤
 
@@ -216,6 +333,16 @@
 - 同一个网关上不同路径的缓存规则可以不同：chat 的隐式缓存按会话分，Messages 的 `cache_control` 缓存不分。结论要写清楚是哪条路径。
 - 样本里拼接出来的东西要在文件里说明（`_spliced`），并由测试守住它能从单条样本逐字节重建。
 - 厂商名里带限定词时（`opencode_go`），"共享层不出现厂商名"的守护要把词干也算进去，否则会漏掉光写 `opencode` 的情况。
+- 文档写的坏结果，不一定在最简单的情形下出现。DeepSeek 文档说带 `tools` 不回传推理链就 400，实测端点会把它自己生成过的轮的链补回来；要构造一个端点补不回的轮（伪造的调用轮），才看得到 400。探测要先问"文档说的结果真的发生吗"，再问"什么时候发生"。计划里"从第二步起就会 400"的推断因此不成立，`CHANGELOG` 和预设 `notes` 都按实测写了。
+- 推理链有没有，取决于强度和提示。默认强度下 DeepSeek 在工具调用轮上不给链（三次里三次为空），`low` 下几乎每次都给。"有东西可回传"不能靠运气：录制和核对都要按强度选，并且重试。
+- 一条结论里的几件事要分开写。"兜底前端在这个端点上跑得通"是实测，"跑得通是因为端点自己补回"也是实测（prompt token 数相同），"端点记多久"没有测。混成一句就成了没有验证过的内容。
+- 记录线上请求的探针要按"字段可能不在"来写。DeepSeek 那一段的 `_ReplayTap` 起初写的是 `m["reasoning_content"]`，前端每次都带这个字段，所以一直没暴露；对照检查一跑兜底前端就 `KeyError`。现在是 `m.get(...)`。
+- 一条规则可能落在比计划更低的一层（百炼）。计划把百炼的回传当成端点级规则——"Qwen 不回传，Kimi K3 回传"；实测没有任何模型要求回传或拒绝回传，差别只在读不读。前端的表因此是"谁读得到"，不是"谁要求"，而且只写了核对过的两个模型。要先问"文档说的那个结果真的分模型吗"，再决定表长什么样。
+- 端点自己的报错就是文档（百炼）。`reasoning_effort` 的取值表每个模型都不一样，400 的正文里逐个列着。第一遍核对把它当成了端点级的事实，8 项失败里有 3 项是这个原因。写判定之前先把每个模型的报错原文读一遍。
+- 200 不等于没问题（百炼）。`max_completion_tokens` 是 200，却让开源模型的推理链混进了 `content`；兜底前端靠 400 才知道该换写法，这种情形发现不了。所以前端的文件说明要写明"哪个写法是对的"，不能只写"哪个会被拒"。
+- 文档会落后于端点（百炼）。文档说 `qwen3.5-27b` 非流式思考会报错，实测不会；文档说 `preserve_thinking` 控制模型读不读历史推理，实测设不设 token 数都一样。写进前端的每一条都要有实测的依据，文档只用来知道该问什么。
+- 密钥的形状本身就是线索（百炼）。这把密钥以 `sk-ws-` 开头、只在北京的根地址上有效，所以前端叫 `dashscope_beijing`。到另一个地域的根地址上试一次（一个 401）就把地域钉死了，比读文档便宜。
+- "回传被读到"要看 `prompt_tokens` 的差，不看回答像不像记得（百炼）。同一段历史，带链和不带链各发一次，输入 token 多出来的那部分就是链；四个 Qwen、两个 Kimi、两个 DeepSeek 模型都是这样比的，伪造的链也照数不误。
 
 ---
 

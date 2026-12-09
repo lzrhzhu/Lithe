@@ -2,8 +2,9 @@
 
 The six behaviors a frontend must have, whoever the vendor is (the plan's
 conformance suite), asserted on each pack in ``_conformance.PACKS`` — the
-three protocol frontends on synthetic replies and the OpenCode Go frontend's
-three routes on replies recorded from its live Go root:
+three protocol frontends on synthetic replies, the OpenCode Go frontend's
+three routes on replies recorded from its live Go root, and the DeepSeek
+frontend on replies recorded from the official endpoint:
 
 1. a call without tools answers, on the right wire;
 2. a tool loop sends a well-formed conversation: user → (reasoning) →
@@ -18,10 +19,10 @@ A failure names the frontend: that is the point — one suite, every
 frontend, and a vendor that joins the registry without a pack fails the
 last test instead of quietly shipping unchecked.
 
-The recorded pack is tied to the script that records it,
-``examples/verify_vendors.py``: the last test holds the two to one probe
-set and one splice, so a pack re-recorded from the endpoint is a pack this
-suite runs.
+The recorded packs are tied to the script that records them,
+``examples/verify_vendors.py``: the last tests hold each pack to its
+recorder — one probe set (and, for OpenCode Go, one splice) — so a pack
+re-recorded from its endpoint is a pack this suite runs.
 """
 from __future__ import annotations
 
@@ -33,7 +34,7 @@ import pytest
 
 from _conformance import (
     ASK, PACKS, TEXT_ASK, TOOL_CALL_ARGS, TOOL_RESULT, _registry, call_of,
-    call_of_stream, content_of, drive, recorded, uncovered_frontends,
+    call_of_stream, content_of, drive, recorded, recorded_deepseek, uncovered_frontends,
     wire_kinds, wire_tool_result,
 )
 
@@ -228,3 +229,21 @@ def test_the_pack_is_what_the_recorder_records():
         del route[key]
     recorder._with_reasoning(route)
     assert {key: route[key] for key in pair} == committed
+
+
+def test_the_deepseek_pack_is_what_the_recorder_records():
+    """The same tie for DeepSeek's pack: the probe set, the model and the
+    root the recorder names, and what the recorder holds each recorded pair
+    to — a chain on both replies of ``text`` and ``step1``, and the probe's
+    tool call on ``step1``."""
+    recorder = _recorder()
+    pack = recorded_deepseek()
+    assert pack["models"] == recorder.DS_RECORD_MODELS
+    assert pack["root"] == recorder.DS_ROOT
+    assert sorted(pack["chat"]) == sorted(
+        kind + suffix for kind in ("text", "step1", "step2") for suffix in ("", "_sse"))
+    for kind in ("text", "step1"):
+        assert recorder._ds_with_chain(pack["chat"][kind],
+                                       recorder._ds_stream_facts(pack["chat"][kind + "_sse"]))
+    assert recorder._ds_called(recorder._ds_plain_facts(pack["chat"]["step1"]))
+    assert recorder._ds_called(recorder._ds_stream_facts(pack["chat"]["step1_sse"]))

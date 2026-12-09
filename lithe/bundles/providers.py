@@ -150,9 +150,16 @@ PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://api.deepseek.com",
         "transport": "chat",
         "document_format": "none",
-        "notes": "deepseek-reasoner 的 reasoning_content 是每轮状态，内核仅在"
-                  "显示层使用、不回传（chat 协议的既定行为），无需配置。"
-                  "chat content 不收文档块。",
+        "notes": "DeepSeek 官方端点（chat-completions）。思考模式默认开启"
+                  "（reasoning_effort 默认 high，取值 none/minimal/low/medium/high/"
+                  "xhigh/ultra/max，none 关闭），也可经 extra_body 设 "
+                  "{\"thinking\": {\"type\": \"disabled\"}} 关闭，两者都给时以 thinking "
+                  "为准。带 tools 的请求要求当前工具循环（最后一条用户消息之后）里"
+                  "每个助手轮都带 reasoning_content，端点补不回时返回 400：厂商前端 "
+                  "transport=\"deepseek\" 按规则回传推理链（没有链的轮补空串），工具"
+                  "循环请显式用它；本预设默认的 chat 兜底前端不回传，靠端点对自己"
+                  "生成过的轮自行补回。max_tokens 取值 1 到 393216。chat content "
+                  "不收文档块。",
     },
     "openrouter": {
         "base_url": "https://openrouter.ai/api/v1",
@@ -195,6 +202,28 @@ PRESETS: dict[str, dict[str, Any]] = {
                  "免费模型只对 "
                  "OpenCode 本身开放，其他客户端会被拒。usage.cost 是网关报告的实际"
                  "费用（Go 额度内为 0），内核直接采用。",
+    },
+    "dashscope_beijing": {
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "transport": "dashscope_beijing",
+        "document_format": "none",
+        "notes": "阿里云百炼（DashScope）OpenAI 兼容模式，华北2（北京）地域的共享域名。"
+                 "只核对过这一地域：密钥按地域绑定，北京密钥在新加坡地域的根地址上是 401，"
+                 "其余地域与北京地域的业务空间专属域名"
+                 "（{WorkspaceId}.cn-beijing.maas.aliyuncs.com）都没有验证。"
+                 "前端只有一条按模型定的规则：助手轮要不要回传 reasoning_content。"
+                 "百炼部署的 Kimi K3（kimi-k3、kimi-k3.1-pro）读回传的推理链，前端按 "
+                 "LLMConfig.reasoning_replay / reasoning_scope 回传（默认只回传当前工具"
+                 "循环里的轮次；百炼文档建议多轮对话完整回传，对应 reasoning_scope="
+                 "\"conversation\"）；Qwen 按文档不回传，"
+                 "其余模型同样不回传。思考开关因模型而异：qwen3.8-flash、qwen4-max、"
+                 "qwen3.5-27b、kimi-k3、deepseek-v4 默认开启，qwen-plus 默认关闭（均为实测）。"
+                 "开关思考经 extra_body 设 enable_thinking（如 {\"enable_thinking\": false}），"
+                 "思考长度经 thinking_budget（kimi-k3 不支持）。reasoning_effort 原样发送："
+                 "读取它的模型在 400 里列出各自接受的取值（多数含 none，none 关闭思考），"
+                 "在 qwen-plus / qwen-flash 上被忽略。开启思考时 qwen-plus 与 "
+                 "qwen3.5 开源版不接受 tool_choice 为 required（400）；内核只发 auto/none。"
+                 "chat content 不收文档块。",
     },
 }
 

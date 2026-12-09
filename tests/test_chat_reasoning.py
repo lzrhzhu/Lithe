@@ -1,7 +1,10 @@
 """Chat-completions reasoning capture: DeepSeek/GLM-style ``reasoning_content``
 and inline ``<think>`` blocks must reach the display layer (REASONING events)
-without ever being replayed on the wire — the per-turn-state contract the
-deepseek preset's notes promise. All HTTP via httpx.MockTransport."""
+without the generic chat frontend ever replaying them on the wire — its
+conservative rule for an endpoint nothing is known about (a vendor whose
+endpoint reads a chain back replays it in its own frontend, and its own tests
+hold that: ``tests/test_frontends_deepseek.py``). All HTTP via
+httpx.MockTransport."""
 from __future__ import annotations
 
 import json

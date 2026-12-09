@@ -251,20 +251,24 @@ async def iter_chat_completion(
 _chat_reasoning_items = reasoning_items
 
 
-# Fields that carry per-turn reasoning state on an assistant message; chat
-# protocol never sends them back (strict gateways 400 on the unknown field).
+# Fields that carry per-turn reasoning state on an assistant message; the
+# generic frontend never sends them back (strict gateways 400 on the unknown
+# field).
 _REASONING_FIELDS = ("reasoning", "reasoning_content", "reasoning_details")
 
 
 def _chat_outbound(messages: list[dict]) -> list[dict]:
     """Strip reasoning state from assistant messages before the wire.
 
-    Chat protocol never replays reasoning — DeepSeek's ``reasoning_content``
-    is documented per-turn state, and a ``reasoning`` /
-    ``reasoning_details`` field is unknown to strict gateways (a 400). The
-    runtime attaches display/record items to assistant messages (so
-    Responses/Messages transports can replay theirs); the chat transport
-    drops them per message here.
+    The conservative rule for an endpoint nothing is known about: the plain
+    chat protocol says nothing about sending reasoning back, and a
+    ``reasoning`` / ``reasoning_details`` field is unknown to strict gateways
+    (a 400). The runtime attaches display/record items to assistant messages
+    (so Responses/Messages transports can replay theirs); the generic chat
+    frontend drops them per message here. Whether an endpoint reads a chain
+    back — requires it, even — is its vendor frontend's to state
+    (:mod:`lithe.transports.vendors`): that frontend starts from this and
+    adds.
     """
     out = []
     for m in messages:
@@ -300,14 +304,14 @@ class ChatCompletionsTransport:
     For an endpoint nothing is known about (``transport="chat"``, a custom
     ``base_url`` with no vendor named). Reasoning the response carries
     (``reasoning_content``, inline ``<think>`` blocks) is lifted into
-    display-only reasoning items for the runtime's REASONING events; the
-    chat protocol never sends them back (``_chat_outbound`` strips them
-    from outgoing messages). A 400's own words may name one alternative
-    spelling (``max_completion_tokens``; a stream without
-    ``stream_options``) — each gets one replay, remembered only once it
-    clears. A vendor with known differences is a vendor frontend
-    (:mod:`lithe.transports.vendors`), which states them up front instead
-    of probing.
+    display-only reasoning items for the runtime's REASONING events; nothing
+    of it goes back on the wire (``_chat_outbound`` strips it from outgoing
+    messages) — the reading of the protocol taken for whoever answers. A
+    400's own words may name one alternative spelling
+    (``max_completion_tokens``; a stream without ``stream_options``) — each
+    gets one replay, remembered only once it clears. A vendor with known
+    differences is a vendor frontend (:mod:`lithe.transports.vendors`),
+    which states them up front instead of probing.
 
     ``session_id`` is accepted and unused: this frontend knows of no
     endpoint that wants one on the wire, and guessing a header name for an
@@ -373,11 +377,12 @@ class ChatCompletionsTransport:
         extra_headers=None,
         session_id=None,
     ) -> TransportResult:
-        # include_reasoning / reasoning_scope are no-ops here: chat-completions
-        # reasoning (DeepSeek-style reasoning_content / <think>) is per-turn
-        # display state that must NOT be replayed — the responses-protocol
-        # reasoning items are the only pass-back flavor. The reasoning the
-        # response *carries* is captured for display (see _to_result).
+        # include_reasoning / reasoning_scope are no-ops here: for an
+        # endpoint nothing is known about, chat-completions reasoning
+        # (reasoning_content / <think>) is display state that is NOT sent
+        # back (see _chat_outbound). The reasoning the response *carries* is
+        # captured for display (see _to_result). A vendor whose endpoint
+        # reads the chain back replays it in its own frontend.
         payload_extra = _merge_extra(
             extra_body,
             self._payload_extra(

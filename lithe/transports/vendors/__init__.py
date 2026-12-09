@@ -43,23 +43,33 @@ it. A vendor whose differences are still unverified does not join; until
 then its endpoint is served by the generic fallback (``transport="chat"``),
 which probes, and its checks wait in ``examples/verify_vendors.py``.
 
-A name says the endpoint that was checked, no wider. OpenCode Go — the Go
-subscription's root — is the first to join
-(:mod:`lithe.transports.vendors.opencode_go`); it says Go because only that
-root was verified, and the pay-as-you-go root joins under a name of its own
-once it is checked.
+A name says the endpoint that was checked, no wider. Three have joined:
+OpenCode Go — the Go subscription's root
+(:mod:`lithe.transports.vendors.opencode_go`), which says Go because only
+that root was verified, its pay-as-you-go root joining under a name of its
+own once it is checked; DeepSeek's official endpoint
+(:mod:`lithe.transports.vendors.deepseek`), whose one difference from the
+chat-completions protocol is that the chain of thought has to go back with
+a tool loop; and DashScope's Beijing region
+(:mod:`lithe.transports.vendors.dashscope_beijing`), which says Beijing
+because only that region was verified and whose one difference is that
+whether the chain of thought goes back is each model's own rule.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 
 from lithe.transports.base import LLMTransport
+from lithe.transports.vendors.dashscope_beijing import DashScopeBeijingTransport
+from lithe.transports.vendors.deepseek import DeepSeekTransport
 from lithe.transports.vendors.opencode_go import OpenCodeGoTransport
 
 # Vendor name → frontend class. Keys are the names ``LLMConfig.transport``
 # and ``make_transport`` accept alongside "chat" / "responses" / "messages";
 # values are zero-argument factories (the frontend classes take none).
 FRONTENDS: dict[str, Callable[[], LLMTransport]] = {
+    "dashscope_beijing": DashScopeBeijingTransport,
+    "deepseek": DeepSeekTransport,
     "opencode_go": OpenCodeGoTransport,
 }
 

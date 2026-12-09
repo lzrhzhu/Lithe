@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.1 (2026-12-09)
 
 The vendor-frontend round. Vendor differences lived as conditional branches
 and probe ladders inside transports that every endpoint shared: a known
@@ -11,9 +11,13 @@ that know one vendor, wire plumbing that knows neither — and the first
 thing it gained is a place to put a vendor. The first vendor is in that
 place now: OpenCode Go, whose frontend states only what was checked against
 its live endpoint, and whose checks stay in `examples/verify_vendors.py`
-for the next vendor to be held to. Every other vendor still waits for the
-same. Nothing on the wire changed for an existing configuration, and no
-host changes a line. The suite is offline and goes 850 → 980 passed; the
+for the next vendor to be held to. DeepSeek's official endpoint is the next
+to be held to them, and the first thing its checks showed is that the
+documented rule it exists for is not quite what the endpoint does.
+DashScope's Beijing region follows, and its checks showed the one rule it
+was written for to be each model's own. Every other vendor still waits for
+the same. Nothing on the wire changed for an existing configuration, and no
+host changes a line. The suite is offline and goes 850 → 1180 passed; the
 live checks are run by hand, never in CI.
 
 - **refactor: the protocol translation is a codec — pure, and blind to
@@ -71,8 +75,9 @@ live checks are run by hand, never in CI.
   item without `source` predates the tag — stored history needs no
   migration — and reads as display-only. The tag survives the store and the
   replay validation (`memory._parse_reasoning` keeps the keys it does not
-  know). Nothing is replayed anywhere yet: the generic fallback still
-  strips every reasoning field on the way out.
+  know). That change replayed nothing anywhere: the generic fallback still
+  strips every reasoning field on the way out. The first frontend to read
+  the tag is DeepSeek's (below).
 - **feature: `LLMConfig.session_id`** (`runtime.config`, `runtime.loop`,
   `bundles.host`, `bundles.subagents`, `transports`). A neutral name for
   the conversation a run belongs to, which an endpoint that keys its prompt
@@ -172,8 +177,154 @@ live checks are run by hand, never in CI.
   the runtime. `--record` takes the sample pack from the endpoint with the
   probe set the offline suite drives; a test holds the two copies equal and
   rebuilds the committed splice from the committed single replies, byte for
-  byte. Vendors still unverified are listed with the key each needs, and
-  nothing is claimed for them.
+   byte. Vendors still unverified are listed with the key each needs, and
+   nothing is claimed for them.
+- **feature: DeepSeek's official endpoint is the second vendor in the
+  registry** (`transports.vendors.deepseek`, `bundles.providers`). Its
+  documentation states one rule the plain protocol does not have — a request
+  that carries `tools` must carry `reasoning_content` on every assistant
+  turn of the tool loop, or the API returns a 400 — and that rule is the
+  whole frontend. *What the live endpoint does* was asked before anything
+  was written, and is not quite the documentation. A chain dropped on a turn
+  the endpoint itself generated is filled back in — HTTP 200, and a prompt
+  as long as with the chain replayed, by token count every time it was
+  asked, on both models — so the generic fallback's tool loop completes on
+  the live endpoint (checked through the runtime: its second request
+  carries no chain, and the run ends `done`), the omission repaired by the
+  endpoint itself (how long it remembers a turn was not checked). The 400
+  comes for a turn it cannot fill in: one it never generated, a final
+  answer left without the field inside the loop, a history made in
+  non-thinking mode and sent in thinking mode. An empty string is never
+  refused. *What the
+  frontend sends*: on a request that carries `tools`, every assistant turn
+  of the kernel's replay span — the active loop by default, the same span
+  the endpoint requires — goes out with `reasoning_content`: its own chain
+  (the reasoning item tagged `reasoning_content`, joined if there are
+  several), or an empty string where it has none — a turn made without
+  thinking, by another endpoint, or stored before the tag existed. Nothing
+  is left to the endpoint's memory, and the reasoning-source tag has its
+  first reader. Without `tools`, before the last user message, and with
+  `LLMConfig.reasoning_replay=False` (the host's word, kept), nothing goes
+  back: the endpoint requires nothing there and leaves a sent chain out of
+  the context. *No probes*: `max_tokens` is the endpoint's spelling
+  (`max_completion_tokens` is ignored, not rejected) and
+  `stream_options.include_usage` is documented, so both are sent up front
+  and a 400 is raised as it came. *Address and auth*:
+  `https://api.deepseek.com` with `/chat/completions` appended, the key in a
+  Bearer. Thinking is on by default and is the host's to switch —
+  `LLMConfig.reasoning_effort` (`none` turns it off, seven other values are
+  taken) or a `thinking` object in `extra_body` — so the frontend adds no
+  field for it and sends no session header. Two things the documentation
+  says and the endpoint did not do are noted in the module rather than
+  relied on: `tool_choice` `required` and a named tool are documented as
+  refused under thinking and answered 200 on both models, and `temperature`
+  is accepted. The name is `deepseek`: the official root's chat-completions
+  path, asked of both models the catalog lists; the Responses and Anthropic
+  protocols the endpoint also serves were not checked and are not routed
+  to. The `deepseek` preset's notes no longer say the chain is never sent
+  back; its `transport` still names the fallback until the preset round
+  points presets at their frontends.
+- **design: a vendor frontend composes below the protocol's frontend when
+  the difference is inside it** (`transports.vendors.deepseek`). OpenCode
+  Go's frontend calls the three protocol frontends because its differences
+  are all around the request; this one's single difference is the outbound
+  rule, which the generic chat frontend fixes for whoever answers — it
+  never sends a chain back. So the frontend builds its own body (the
+  protocol's standard fields, in the endpoint's spelling) and its own
+  outbound messages, and calls what lies below that frontend: the protocol
+  module's client functions (`chat_completion`, `iter_chat_completion`,
+  looked up on the module at call time, as everywhere else) and the codec's
+  `parse_completion`. The docstrings of the generic fallback that named this
+  vendor as the reason the chat protocol never replays now state the rule
+  for what it is — the conservative reading for an unknown endpoint — with
+  no line of behavior changed.
+- **tests: DeepSeek through the one exercise, and its own rules on the
+  wire** (`tests/samples_deepseek.json`, `tests/test_frontends_deepseek.py`,
+  `examples/verify_vendors.py`). The conformance pack is six real replies of
+  `deepseek-flash` — three turns, each plain and as SSE — recorded with the
+  script's probe set, and a test ties the pack to its recorder (the probe
+  set, the model, the root, and what it holds each recorded pair to: a
+  chain on both replies of the first two turns, the probe's tool call on
+  the tool-call turn), so a pack re-recorded from the endpoint runs
+  unchanged. The unit tests hold the frontend's own rules: which turns carry
+  a chain and which chain, what never goes back, the body's spelling with
+  nothing probed (the generic fallback under the same 400 makes the retry
+  this frontend does not), the stream, the address, no session on the wire
+  — and, through the runtime over an endpoint that holds the rule strictly,
+  the same two requests failing under `transport="chat"` with the
+  endpoint's own words and completing under `transport="deepseek"`. The
+  script's DeepSeek section re-asks each fact the module states — 80 checks
+  over both models, the release gate among them: a real tool loop through
+  the runtime, plain and streamed, on each model, the second request's
+  chain compared with the first reply's by digest — beside a contrast run
+  of the same loop through the generic fallback, which the script expects
+  to complete for as long as the endpoint fills its own chains back in.
+  `--record` takes the pack.
+- **feature: DashScope's Beijing region is the third vendor in the
+  registry** (`transports.vendors.dashscope_beijing`,
+  `bundles.providers`). The OpenAI-compatible chat-completions endpoint of
+  Alibaba Cloud Model Studio, where whether a model reads a reasoning chain
+  sent back is each model's own rule, and the models do not agree. *What
+  the live endpoint does* was asked before anything was written. No model
+  checked needs a chain back and none refuses one: the turn after a tool
+  call was 200 with the chain not sent, sent as it came, sent empty and
+  sent fabricated, on four Qwen models, two Kimi K3 models and two DeepSeek
+  models. Which of them read it is the difference: a chain sent is counted
+  as input — it costs — on Kimi K3 as Model Studio hosts it (`kimi-k3`,
+  `kimi-k3.1-pro`), and likewise on the newer Qwen and the DeepSeek
+  models; `qwen-plus` discards it (207 prompt tokens sent or not), and
+  `preserve_thinking` changed no count. *What the frontend sends*: for Kimi
+  K3 the chain goes back on the assistant turns the kernel's replay policy
+  names — the policy the Responses and Messages frontends already follow
+  (`LLMConfig.reasoning_replay` / `reasoning_scope`), read off the
+  reasoning-source tag as DeepSeek's frontend reads it: what the endpoint
+  itself sent as `reasoning_content`, and nothing else; a turn without a
+  chain of its own goes back without one, nothing is made up for it. For
+  every other model nothing goes back — for Qwen because its documentation
+  says not to, for the rest because no rule is made up for them — and a
+  model the table does not name gets the generic fallback's request byte
+  for byte. *No probes*: `max_tokens` is the spelling sent — and
+  `max_completion_tokens` is a 200 too, which on an open-source model came
+  back with the chain inside `content`, a change a 400-triggered replay
+  could never notice — `stream_options.include_usage` is sent on streams,
+  and a 400 is raised as it came. `reasoning_effort` goes as given: the
+  vocabulary is each model's, named by the endpoint in its own 400, so an
+  invented value surfaces where the model minds and is a silent 200 on the
+  two that read none of it; the thinking switch (`enable_thinking`),
+  `thinking_budget` and the rest are the host's, through `extra_body`.
+  *Address and auth*: the region's shared root
+  `https://dashscope.aliyuncs.com/compatible-mode/v1` with
+  `/chat/completions` under it, the key in a Bearer and nothing else
+  (`x-api-key` reads as no key); no session on the wire — the prompt cache
+  is implicit, and nothing a request could set was found to key it. The
+  name says Beijing because a key belongs to its region and only that
+  region was checked: the Beijing key is 401 on the Singapore root, and the
+  other regions, the region's workspace-specific domain, the
+  Responses-compatible and the native DashScope endpoints, and the models
+  Moonshot serves through the same console were not.
+- **tests: DashScope through the one exercise, once per rule, and its own
+  rules on the wire** (`tests/samples_dashscope_beijing.json`,
+  `tests/test_frontends_dashscope_beijing.py`, `examples/verify_vendors.py`).
+  One pack per rule of the model table — a Qwen model (`strip`) and Kimi K3
+  (`replay`) — each six real replies recorded with nothing set on the
+  requests, so the same suite asserts the chain lifted and *not* replayed
+  on one pack and lifted and replayed on the other; the recorder holds
+  every recorded pair to a chain on both replies, so the rule that drops it
+  has something to drop. A test ties the pack to its recorder. The unit
+  tests hold the frontend's own rules: the table, which turns carry the
+  chain and which chain, nothing made up for a turn without one, the body
+  with nothing probed (the generic fallback under the same 400 makes the
+  retry this frontend does not), the stream, the address, no session on the
+  wire, a model outside the table getting the fallback's request byte for
+  byte — and, through the runtime, the first reply's chain going back on
+  step 2 for Kimi K3 and not for a Qwen model. The script's DashScope
+  section re-asks each fact the module states — 125 checks, the release
+  gate among them: a real tool loop through the runtime, plain and
+  streamed, on one model per rule, the second request's chain compared
+  with the first reply's by digest — and records, without judging, three
+  things seen: the implicit cache's hits, which come and go; what
+  `max_completion_tokens` does to an open-source model's answer; and a
+  model the account has not activated. `--record` takes the pack.
 
 ## 0.2.3 (2026-12-02)
 

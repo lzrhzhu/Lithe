@@ -32,7 +32,8 @@ class LLMConfig:
     conversation is. ``temperature`` / ``max_tokens`` are plain sampling
     parameters forwarded on every model call (``None`` leaves them unset).
     ``reasoning_replay`` (default True) asks a reasoning-capable transport to
-    pass reasoning items back (Responses / Messages protocols); set False
+    pass reasoning items back (Responses / Messages protocols, and a vendor
+    frontend whose endpoint reads a chain back); set False
     for gateways that reject reasoning input items. ``reasoning_scope`` selects which turns
     replay their reasoning: ``"loop"`` (default) scopes pass-back to the
     active tool loop (vendor's cost guidance — dropped once a new user

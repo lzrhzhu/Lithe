@@ -7,6 +7,25 @@ mapping for host-specific fields (a thesis app stashes ``thesis_id`` /
 ``ctx.get("thesis_id")``) so hosts can migrate tool code gradually from a raw
 ``dict`` context.
 
+Three names that are easy to mix up, and where each one goes:
+
+- ``run_id`` — one run (one call to :meth:`~lithe.AgentRuntime.run`). It is
+  the kernel's fallback value for ``LLMConfig.session_id``, the neutral
+  *conversation* identifier a frontend may put on the wire (OpenCode's
+  ``x-opencode-session``). A host that wants one session across runs sets
+  that config field (or ``extra["session_id"]``, applied by ``AgentHost``);
+  it is not sent to an endpoint that asks for no session.
+- ``user_id`` — the host's end user, used to scope its storage: every stored
+  run, message and action row is keyed by ``(run_id, user_id)`` so a
+  multi-tenant store never crosses users. It is **never sent to a model
+  endpoint**: the "client identifies itself" header some gateways ask for is
+  an HTTP ``User-Agent``, which the vendor frontend sends as
+  ``lithe/<version>`` unless the host sets one, and handing a business id to
+  a third party is exactly what ``session_id``'s random-value guidance
+  avoids.
+- ``subagent`` — the tag of the worker an engine delegated to, again for
+  storage and undo bookkeeping, not for the wire.
+
 ``shared`` is per-run, cross-context state, shared *by reference* with derived
 contexts (a subagent's context gets the orchestrator's very same dict). It is
 the vehicle for in-run coordination the kernel and bundles need to see from

@@ -7,9 +7,13 @@ answer, a turn that calls a tool, the answer after the tool's result), each
 plain and as SSE, plus the facts of its wire (the URL, the auth header, the
 session header, whether reasoning goes back) — and :func:`drive` runs the
 same two requests through it over a scripted gateway. ``PACKS`` holds one
-per built-in protocol (synthetic, protocol-shaped replies) and one per
-route of the OpenCode Go frontend (real replies recorded from the live Go root,
-``samples_opencode_go.json``); ``tests/test_frontends_conformance.py`` asserts
+per built-in protocol (synthetic, protocol-shaped replies), one per
+route of the OpenCode Go frontend (real replies recorded from the live Go
+root, ``samples_opencode_go.json``), one for DeepSeek's official endpoint
+(real replies recorded from it, ``samples_deepseek.json``) and two for
+DashScope's Beijing region (real replies recorded from it, one per rule of
+its model table, ``samples_dashscope_beijing.json``);
+``tests/test_frontends_conformance.py`` asserts
 the six behaviors on every run. A new vendor is a new frontend and one pack,
 and a test fails while a registered frontend has none.
 
@@ -34,9 +38,15 @@ from lithe import (
 )
 from lithe.transports import ChatCompletionsTransport, MessagesTransport, ResponsesTransport
 from lithe.transports.vendors import FRONTENDS
+from lithe.transports.vendors.dashscope_beijing import (
+    BASE_URL as DASHSCOPE_URL, DashScopeBeijingTransport,
+)
+from lithe.transports.vendors.deepseek import BASE_URL as DEEPSEEK_URL, DeepSeekTransport
 from lithe.transports.vendors.opencode_go import BASE_URL, OpenCodeGoTransport
 
 SAMPLES = Path(__file__).with_name("samples_opencode_go.json")
+DEEPSEEK_SAMPLES = Path(__file__).with_name("samples_deepseek.json")
+DASHSCOPE_SAMPLES = Path(__file__).with_name("samples_dashscope_beijing.json")
 
 ASK = "What's the weather in Paris right now? Use the tool."
 TEXT_ASK = "What is 17*23? Answer with the number only."
@@ -179,6 +189,17 @@ def synthetic(protocol: str) -> dict:
 def recorded() -> dict:
     """The OpenCode gateway's real replies, by route, as recorded on its Go root."""
     return json.loads(SAMPLES.read_text(encoding="utf-8"))
+
+
+def recorded_deepseek() -> dict:
+    """DeepSeek's official endpoint's real replies, as recorded from it."""
+    return json.loads(DEEPSEEK_SAMPLES.read_text(encoding="utf-8"))
+
+
+def recorded_dashscope() -> dict:
+    """DashScope's Beijing-region endpoint's real replies, as recorded from
+    it: one route per rule of the frontend's model table."""
+    return json.loads(DASHSCOPE_SAMPLES.read_text(encoding="utf-8"))
 
 
 # -- what a sample says, read with the protocol's own eyes -----------------------
@@ -343,6 +364,30 @@ def _opencode_go(recorded_routes: dict) -> list[Pack]:
     return packs
 
 
+def _deepseek(recorded_pack: dict) -> Pack:
+    """The DeepSeek frontend on the official endpoint's chat-completions path:
+    what was recorded from it. The frontend sends a model as it is given, so
+    the pack's is the one recorded."""
+    return Pack(
+        "deepseek:chat", "chat", DeepSeekTransport, DEEPSEEK_URL,
+        DEEPSEEK_URL + "/chat/completions", recorded_pack["chat"],
+        replays_reasoning=True, model=recorded_pack["models"]["chat"],
+        auth={"authorization": "Bearer k"}, frontend=DeepSeekTransport)
+
+
+def _dashscope_beijing(recorded_routes: dict) -> list[Pack]:
+    """The DashScope Beijing frontend's two rules, on what was recorded from
+    the endpoint: a Qwen model, which is sent no chain, and Kimi K3, which
+    is sent the chain of each turn the kernel's replay policy names."""
+    return [
+        Pack(f"dashscope_beijing:{rule}", "chat", DashScopeBeijingTransport, DASHSCOPE_URL,
+             DASHSCOPE_URL + "/chat/completions", recorded_routes[rule],
+             replays_reasoning=replays, model=recorded_routes["models"][rule],
+             auth={"authorization": "Bearer k"}, frontend=DashScopeBeijingTransport)
+        for rule, replays in (("strip", False), ("replay", True))
+    ]
+
+
 PACKS: list[Pack] = [
     _builtin("chat", "chat", ChatCompletionsTransport, "http://gw/v1",
              "http://gw/v1/chat/completions", {"authorization": "Bearer k"}, False),
@@ -351,6 +396,8 @@ PACKS: list[Pack] = [
     _builtin("messages", "messages", MessagesTransport, "http://gw/v1",
              "http://gw/v1/messages", {"x-api-key": "k"}, True),
     *_opencode_go(recorded()),
+    _deepseek(recorded_deepseek()),
+    *_dashscope_beijing(recorded_dashscope()),
 ]
 
 
