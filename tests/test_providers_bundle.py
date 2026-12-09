@@ -118,6 +118,15 @@ def test_get_preset_unknown_raises_with_known_list():
     assert get_preset(" ZAI ")["transport"] == "chat"
 
 
+def test_every_preset_s_transport_resolves():
+    """预设的 transport 字段是协议名或已注册的前端名，每条都要解析得出来：
+    解析不了的预设要到运行时才在 make_transport 里报 ValueError。"""
+    from lithe.transports import make_transport
+
+    for name in known_providers():
+        assert make_transport(get_preset(name)["transport"]) is not None, name
+
+
 def test_apply_preset_scalar_override_wins():
     merged = apply_preset("zai", base_url="https://my-proxy.example/v1",
                           model="glm-4.6", api_key="sk-x")

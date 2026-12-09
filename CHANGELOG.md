@@ -2,18 +2,19 @@
 
 ## Unreleased
 
-The vendor-frontend round, first three steps. Vendor differences lived as
-conditional branches and probe ladders inside transports that every
-endpoint shared: a known vendor paid the same diagnostic 400s as an unknown
-one, and each difference added for one endpoint was a merge layer for them
-all. The transport layer is now shaped like a compiler — codecs that know
-one protocol, frontends that know one vendor, wire plumbing that knows
-neither — and the first thing it gained is a place to put a vendor. The
-vendor frontends themselves are not in this change: a frontend states what
-an endpoint does instead of probing for it, so each one waits until its
-differences were checked against the live endpoint. Nothing on the wire
-changed, and no host changes a line. All offline; the suite goes 850 → 877
-passed.
+The vendor-frontend round. Vendor differences lived as conditional branches
+and probe ladders inside transports that every endpoint shared: a known
+vendor paid the same diagnostic 400s as an unknown one, and each difference
+added for one endpoint was a merge layer for them all. The transport layer
+is now shaped like a compiler — codecs that know one protocol, frontends
+that know one vendor, wire plumbing that knows neither — and the first
+thing it gained is a place to put a vendor. The first vendor is in that
+place now: OpenCode Go, whose frontend states only what was checked against
+its live endpoint, and whose checks stay in `examples/verify_vendors.py`
+for the next vendor to be held to. Every other vendor still waits for the
+same. Nothing on the wire changed for an existing configuration, and no
+host changes a line. The suite is offline and goes 850 → 980 passed; the
+live checks are run by hand, never in CI.
 
 - **refactor: the protocol translation is a codec — pure, and blind to
   vendors** (`transports.codecs`). What each wire format says on paper
@@ -35,8 +36,7 @@ passed.
   `base.replaying_turns` resolves it against a message list once for every
   protocol, and the codec receives only the result: the indexes that
   replay.
-- **refactor: a registry for vendor frontends, empty on purpose**
-  (`transports.vendors`). `FRONTENDS` maps a vendor name to its frontend
+- **refactor: a registry for vendor frontends** (`transports.vendors`). `FRONTENDS` maps a vendor name to its frontend
   class and `make_transport` consults it after the three protocol names, so
   `LLMConfig(transport="<vendor>")` resolves the way `"chat"` does; an
   unknown name still raises `ValueError`, listing every accepted one. The
@@ -45,7 +45,7 @@ passed.
   is known about, which is where the probe-on-400 ladders belong and where
   they stay. No vendor joins the registry until each of its differences was
   verified against the live endpoint; until then its endpoint is served by
-  the fallback, which probes.
+  the fallback, which probes. OpenCode Go is the first to join (below).
 - **tests: two structure guards** (`tests/test_transport_structure.py`). A
   vendor module never imports another vendor module (the registry is the
   one place allowed to name them), and no vendor name appears in `codecs/`
@@ -104,8 +104,76 @@ passed.
   from the 0.2.3 tree (`tests/wire_fingerprint.json`), also with a session
   id set. It is the proof of the promise above (nothing on the wire
   changed), and it stays for the vendor frontends: an existing
-  configuration's requests are not theirs to change. A wanted change is
-  re-recorded, and said so alongside it.
+   configuration's requests are not theirs to change. A wanted change is
+   re-recorded, and said so alongside it.
+- **feature: OpenCode Go is the first vendor in the registry**
+  (`transports.vendors.opencode_go`, `bundles.providers`). Its gateway serves
+  the three wire protocols behind one address and one key, so the frontend
+  owns four things and composes the rest: it calls the three protocol
+  frontends and inherits nothing, so a change in how the chat or the
+  Messages wire is spoken reaches this gateway exactly as it reaches the
+  protocol's own endpoint. (1) *The address* — the root with the protocol's
+  path under it, and each model sent down the path it is native to:
+  `claude-*` to Messages, `gpt-*` to Responses, everything else to
+  chat-completions, the one path every model answers on; a `base_url` that
+  already names a protocol's root pins that protocol instead. (2) *Auth* —
+  Bearer on every path, the Messages path included, beside the protocol's
+  own `x-api-key` (the gateway takes either, and checks the Bearer). (3)
+  *The session header* — `x-opencode-session`, which Go refuses a request
+  without (400 `MissingSessionID` on all three paths, an empty value
+  counting as missing) and which, on the chat path, keys the prompt cache:
+  the same 33k-token prefix read 33792 tokens back under the same session
+  and none under a new one. It is the first frontend to put
+  `LLMConfig.session_id` on a wire, so a run whose host set no session
+  speaks under its own id. The Messages path's explicit `cache_control`
+  cache is not parted by session, and the module says so. (4) *The client's
+  name* — a `User-Agent`, unless the host sends its own. A frontend's name
+  is the endpoint that was checked, no wider: the module, the class, the
+  registry key, the `opencode_go` preset and its default address all say Go,
+  because only the Go root was verified. The pay-as-you-go root is the same
+  gateway under another `base_url`, and the one thing checked there is the
+  402 it gives a Go key; it joins under a name of its own once it is
+  checked. Everything the module states was checked against the live Go
+  root before it was written down, and the release gate — a real multi-turn
+  tool loop through the runtime on all three paths, plain and streamed —
+  was run, not inferred.
+- **tests: one exercise, every frontend** (`tests/_conformance.py`,
+  `tests/test_frontends_conformance.py`, `tests/samples_opencode_go.json`).
+  The layout's own proof: the six behaviors a frontend must have whoever
+  the vendor is — a plain call, a tool loop, streamed deltas that add up,
+  normalized usage, reasoning lifted and replayed by the frontend's own
+  rule, a cancelled stream that is closed — are asserted on every pack, and
+  a vendor that joins the registry without a pack fails a test instead of
+  shipping unchecked. The built-in protocols run on synthetic replies;
+  OpenCode Go's three routes on real replies recorded from the gateway's Go
+  root — which is why the pack, the test ids and the frontend itself say
+  Go: the pay-as-you-go root was not recorded from. Two things in that pack are said out loud
+  rather than passed off as recordings. The Responses tool-call turn that
+  carries a reasoning item is a splice of two recorded replies, plain and
+  streamed (the model gives no reasoning before a tool call) — the shape
+  the kernel sends when a model does, which the live endpoint was checked
+  to accept. And a streamed run is held to the stream's own tool-call id,
+  since a recorded stream is another generation than the recorded plain
+  reply. `tests/test_frontends_opencode_go.py` holds the frontend's own rules
+  to the wire: the model table on both roots, an address that pins a
+  protocol, the session header (the run's value, never a fixed one, and
+  none without one), Bearer beside `x-api-key`, `User-Agent`, and
+  composition — everything but the address, the key, the model and the
+  headers reaches exactly one protocol frontend untouched.
+- **tooling: `examples/verify_vendors.py`**. The checks a vendor must pass
+  before its frontend may state anything, kept instead of re-discovered:
+  run by hand, never in CI; the key comes from the environment and is
+  printed nowhere. For OpenCode Go it re-asks every fact the module states —
+  the session header absent and empty on each path, five auth combinations,
+  each path's shape plain and streamed, `reasoning_effort`, reasoning
+  replayed and not replayed with a real chain on all three paths,
+  `cache_control`, the catalog the model table rests on, the usage fields,
+  the 402 and the free-model refusal — and runs the release gate through
+  the runtime. `--record` takes the sample pack from the endpoint with the
+  probe set the offline suite drives; a test holds the two copies equal and
+  rebuilds the committed splice from the committed single replies, byte for
+  byte. Vendors still unverified are listed with the key each needs, and
+  nothing is claimed for them.
 
 ## 0.2.3 (2026-12-02)
 

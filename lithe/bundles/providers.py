@@ -14,7 +14,9 @@ What a preset deliberately does and does not carry:
   appends ``/chat/completions``; ``responses`` presets carry the full
   endpoint URL instead, matching ``ResponsesTransport``).
 - ``transport`` — usually ``"chat"``; presets on other protocols
-  (``"responses"`` / ``"messages"``) name it.
+  (``"responses"`` / ``"messages"``) name it, and so does a preset whose
+  vendor has a frontend of its own registered by name (``"opencode_go"``,
+  see :mod:`lithe.transports.vendors`).
 - ``document_format`` — the document-content-block *dialect* the endpoint
   family accepts (see :mod:`lithe.bundles.documents`): ``"inline-file"``
   (OpenRouter family, incl. self-built routers speaking its format behind
@@ -177,6 +179,22 @@ PRESETS: dict[str, dict[str, Any]] = {
         "transport": "chat",
         "document_format": "none",
         "notes": "Kimi 系列模型。chat content 不收文档块。",
+    },
+    "opencode_go": {
+        "base_url": "https://opencode.ai/inference/go",
+        "transport": "opencode_go",
+        "document_format": "none",
+        "notes": "OpenCode Go 订阅的网关根地址（只核对过 Go：按量付费的根地址"
+                 " https://opencode.ai/inference 用 Go 密钥是 402，其余行为没有验证）。"
+                 "一个 key 走三种协议：前端按模型"
+                 "选路径（claude-* 走 Messages，gpt-* 走 Responses，其余走 chat），"
+                 "认证统一为 Bearer。每个请求带 x-opencode-session，值为 "
+                 "LLMConfig.session_id（未设置时用 run_id）：Go 必需，也是 chat 路径"
+                 "提示缓存命中的键——换一个会话标识，同样的前缀要重新全价计费；"
+                 "要跨运行命中就把它放进 AgentContext.extra[\"session_id\"]。"
+                 "免费模型只对 "
+                 "OpenCode 本身开放，其他客户端会被拒。usage.cost 是网关报告的实际"
+                 "费用（Go 额度内为 0），内核直接采用。",
     },
 }
 

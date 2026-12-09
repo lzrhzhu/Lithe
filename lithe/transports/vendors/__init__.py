@@ -26,7 +26,8 @@ in ``tests/test_transport_structure.py`` hold them:
   the protocol frontends — plain calls and composition, nothing inherited.
   A change to one vendor cannot reach another. (A change inside a protocol
   frontend reaches every frontend that speaks that protocol, a vendor's
-  included.)
+  included: that is what the conformance suite, ``tests/_conformance.py``,
+  runs every frontend through.)
 - the shared layers (:mod:`lithe.transports.codecs`, :mod:`lithe.wire`) name
   no vendor. What one vendor does differently is that vendor's frontend's
   business.
@@ -40,19 +41,27 @@ and only once each of its differences was checked against the live
 endpoint: a frontend states what an endpoint does, it does not probe for
 it. A vendor whose differences are still unverified does not join; until
 then its endpoint is served by the generic fallback (``transport="chat"``),
-which probes. The registry is empty on that purpose: no vendor's
-differences have been checked against its live endpoint yet.
+which probes, and its checks wait in ``examples/verify_vendors.py``.
+
+A name says the endpoint that was checked, no wider. OpenCode Go — the Go
+subscription's root — is the first to join
+(:mod:`lithe.transports.vendors.opencode_go`); it says Go because only that
+root was verified, and the pay-as-you-go root joins under a name of its own
+once it is checked.
 """
 from __future__ import annotations
 
 from collections.abc import Callable
 
 from lithe.transports.base import LLMTransport
+from lithe.transports.vendors.opencode_go import OpenCodeGoTransport
 
 # Vendor name → frontend class. Keys are the names ``LLMConfig.transport``
 # and ``make_transport`` accept alongside "chat" / "responses" / "messages";
 # values are zero-argument factories (the frontend classes take none).
-FRONTENDS: dict[str, Callable[[], LLMTransport]] = {}
+FRONTENDS: dict[str, Callable[[], LLMTransport]] = {
+    "opencode_go": OpenCodeGoTransport,
+}
 
 
 def frontend_names() -> tuple[str, ...]:

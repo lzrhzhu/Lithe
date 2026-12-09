@@ -34,8 +34,14 @@ _VENDOR_PKG = "lithe.transports.vendors"
 
 
 def _vendor_names() -> list[str]:
-    """Every vendor the kernel knows by name: preset table + frontend registry."""
-    return sorted(set(known_providers()) | set(frontend_names()))
+    """Every vendor the kernel knows by name: preset table + frontend registry.
+
+    A name may narrow a vendor to one of its endpoints (``opencode_go`` is
+    OpenCode's Go subscription); the vendor on its own is then a name a
+    shared layer may not use either, so the stem of such a name is added.
+    """
+    names = set(known_providers()) | set(frontend_names())
+    return sorted(names | {name.split("_")[0] for name in names if "_" in name})
 
 
 def _import_targets(source: str) -> set[str]:
@@ -146,6 +152,9 @@ def test_shared_layers_name_no_vendor():
     names = _vendor_names()
     assert {"chat", "responses", "messages"}.isdisjoint(names), (
         "protocol names are not vendor names")
+    # a narrowed name (``<vendor>_<endpoint>``) brings its vendor along: the
+    # bare vendor is still a name a shared layer may not use
+    assert all(name.split("_")[0] in names for name in names if "_" in name)
 
     # The scanner can fail, on every spelling a vendor name takes.
     flagged = _vendor_mentions(
