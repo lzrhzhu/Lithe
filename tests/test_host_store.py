@@ -577,6 +577,38 @@ async def test_host_persists_reasoning_items_for_replay(tmp_path):
     assert "reasoning" not in store.messages_for_run("r2", "u1")[0]
 
 
+async def test_host_persists_the_reasoning_source_tag(tmp_path):
+    """A chat-shaped reasoning item's ``source`` is what tells a frontend
+    whether the chain may be replayed on the next request. It is an extra
+    key on the item, so it has to survive the store AND the replay
+    validation (``memory._parse_reasoning`` keeps the keys it does not
+    know) — a tag lost in storage turns every replayed turn into
+    "display-only, never replayable"."""
+    from lithe import replay_messages
+
+    item = [{"type": "reasoning", "thinking": "先想", "source": "reasoning_content"}]
+
+    class _T:
+        async def complete(self, client, **kw):
+            return {"content": "答", "tool_calls": [], "reasoning": item, "usage": {}}
+
+    store = JsonlRunStore(tmp_path)
+    host = AgentHost(ToolRegistry(),
+                     LLMConfig(model="m", base_url="x", api_key="k", transport=_T()),
+                     store)
+    events = [e async for e in host.run(AgentContext(run_id="r1", user_id="u1"), "想一想")]
+    assert events[-1]["type"] == EventType.DONE
+
+    rows = store.messages_for_run("r1", "u1")
+    asst = next(r for r in rows if r["role"] == "assistant")
+    assert asst["reasoning"] == item
+    replayed = replay_messages(rows)[-1]
+    assert replayed["reasoning"] == item
+    # the stored form is the same JSON either way (one column or a parsed list)
+    assert replay_messages([{**asst, "reasoning": json.dumps(item)}])[-1][
+        "reasoning"] == item
+
+
 # -- prompt-builder failures funnel into the error envelope ----------------------
 
 async def test_host_prompt_builder_failure_closes_run_failed(tmp_path):

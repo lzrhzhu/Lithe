@@ -1,5 +1,112 @@
 # Changelog
 
+## Unreleased
+
+The vendor-frontend round, first three steps. Vendor differences lived as
+conditional branches and probe ladders inside transports that every
+endpoint shared: a known vendor paid the same diagnostic 400s as an unknown
+one, and each difference added for one endpoint was a merge layer for them
+all. The transport layer is now shaped like a compiler — codecs that know
+one protocol, frontends that know one vendor, wire plumbing that knows
+neither — and the first thing it gained is a place to put a vendor. The
+vendor frontends themselves are not in this change: a frontend states what
+an endpoint does instead of probing for it, so each one waits until its
+differences were checked against the live endpoint. Nothing on the wire
+changed, and no host changes a line. All offline; the suite goes 850 → 877
+passed.
+
+- **refactor: the protocol translation is a codec — pure, and blind to
+  vendors** (`transports.codecs`). What each wire format says on paper
+  moved out of the three transport modules into
+  `lithe.transports.codecs.{chat_completions,responses,messages}`: dict in,
+  dict out, no I/O, no configuration. Every name the functions carried
+  where they used to live stays importable from there and from
+  `lithe.transports` (`_messages_to_anthropic`, `_parse_output`,
+  `strip_think`, `_chat_reasoning_items`, ...); the codec spells them
+  without a vendor in them (`messages_to_turns`, `parse_output`,
+  `reasoning_items`). The chat stream's folding of SSE payloads —
+  tool-call fragments joined by index, the reasoning chain reassembled, the
+  `[DONE]` check — is one object (`ChatStreamAssembler`) that the client
+  function feeds and reads, so the retry policy keeps its facts
+  (`delivered`, `saw_done`) without owning the assembly. One signature
+  changed on purpose: which assistant turns replay their reasoning is the
+  kernel's policy (`LLMConfig.reasoning_replay` / `reasoning_scope`), not a
+  rule of any protocol, so a codec no longer takes it as a switch.
+  `base.replaying_turns` resolves it against a message list once for every
+  protocol, and the codec receives only the result: the indexes that
+  replay.
+- **refactor: a registry for vendor frontends, empty on purpose**
+  (`transports.vendors`). `FRONTENDS` maps a vendor name to its frontend
+  class and `make_transport` consults it after the three protocol names, so
+  `LLMConfig(transport="<vendor>")` resolves the way `"chat"` does; an
+  unknown name still raises `ValueError`, listing every accepted one. The
+  three protocol modules are the frontends for their makers' endpoints —
+  `openai_chat` doubles as the generic *fallback* for an endpoint nothing
+  is known about, which is where the probe-on-400 ladders belong and where
+  they stay. No vendor joins the registry until each of its differences was
+  verified against the live endpoint; until then its endpoint is served by
+  the fallback, which probes.
+- **tests: two structure guards** (`tests/test_transport_structure.py`). A
+  vendor module never imports another vendor module (the registry is the
+  one place allowed to name them), and no vendor name appears in `codecs/`
+  or `wire.py`. Both scanners are shown to fail on synthetic sources before
+  they are trusted on the tree, and the vendor list is read from the preset
+  table and the registry, so a new vendor joins the guard without a test
+  edit. Holding `wire.py` to the second rule cost one sentence of
+  user-visible text: the 400 hint for `extra_body` fields said that one
+  vendor's official endpoint rejects unknown parameters; it now says that
+  some official endpoints do.
+- **chat reasoning items say where they came from** (`transports.codecs`).
+  The kernel stored every chat-shaped reasoning chain as the same
+  `{"type": "reasoning", "thinking": text}`, whether the endpoint had sent
+  it as `reasoning_content`, as `reasoning`, as `<think>` blocks leaked
+  into the content, or as encrypted `reasoning_details` with nothing
+  readable — and whether it may be replayed is a per-endpoint, even a
+  per-model rule that the text cannot tell. Each item now carries a
+  `source` (`reasoning_content` / `reasoning` / `think_tag` /
+  `reasoning_details`). The one item that needed care is the streamed case
+  where only encrypted details arrived: the assembler writes a readable
+  marker under `reasoning_content`, and that marker is tagged with the
+  details' source, so it can never be mistaken for a replayable chain. An
+  item without `source` predates the tag — stored history needs no
+  migration — and reads as display-only. The tag survives the store and the
+  replay validation (`memory._parse_reasoning` keeps the keys it does not
+  know). Nothing is replayed anywhere yet: the generic fallback still
+  strips every reasoning field on the way out.
+- **feature: `LLMConfig.session_id`** (`runtime.config`, `runtime.loop`,
+  `bundles.host`, `bundles.subagents`, `transports`). A neutral name for
+  the conversation a run belongs to, which an endpoint that keys its prompt
+  cache by session wants on every request. The kernel carries it and puts
+  it nowhere: only a frontend knows whether its endpoint wants one and
+  where it goes, and none of the built-in protocols sends anything. Three
+  ways it gets a value — the host's config; the host's context
+  (`AgentContext.extra["session_id"]`, the cross-run spelling, applied by
+  `AgentHost.run` to that run's config through a copy, never to the shared
+  object); and, when the host set neither, the run's id, so every step of
+  one run shares one value with zero host setup. A delegation speaks under
+  the run's session either way.
+- **compat: a host transport that predates `session_id` keeps working**
+  (`transports.make_transport`). `LLMTransport.complete` and
+  `complete_stream` take the keyword now, which would have been a
+  `TypeError` mid-run in every custom transport written with the parameters
+  spelled out. `make_transport` inspects a custom instance and, when a
+  method takes neither the keyword nor `**kwargs`, returns a wrapper that
+  drops it on the way in and forwards everything else — attributes
+  included, so a host reading its own fields off `runtime.transport` still
+  can. A transport that accepts the keyword (or `**kwargs`) is returned
+  as-is and sees it. The wrapper's stream relay closes the legacy generator
+  in the same task on a mid-stream cancellation, as the built-in streams
+  do.
+- **tests: the wire has a fingerprint** (`tests/test_wire_fingerprint.py`).
+  One scripted two-step tool loop runs through each built-in protocol,
+  streaming on and off, and every HTTP request — method, URL, the headers
+  the transport set, the JSON body — is compared with a recording taken
+  from the 0.2.3 tree (`tests/wire_fingerprint.json`), also with a session
+  id set. It is the proof of the promise above (nothing on the wire
+  changed), and it stays for the vendor frontends: an existing
+  configuration's requests are not theirs to change. A wanted change is
+  re-recorded, and said so alongside it.
+
 ## 0.2.3 (2026-12-02)
 
 The Claude-and-coding round: a review of how the kernel serves an Anthropic

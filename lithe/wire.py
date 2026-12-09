@@ -4,10 +4,13 @@ Everything here is shared by *every* wire protocol the kernel speaks —
 retry policy (which statuses are retryable, ``Retry-After`` parsing,
 equal-jitter backoff), header assembly, SSE frame parsing, and the 400
 diagnosis annotation for host-supplied ``extra_body`` fields. The chat
-client (:mod:`lithe.transports.openai_chat`) and every transport
-(:mod:`lithe.transports`) build on this module, so the transport layer
-never depends on a legacy client — the chat client and the transports are
-siblings over ``wire``.
+client and every transport (:mod:`lithe.transports`) build on this module,
+so the transport layer never depends on a legacy client — the chat client
+and the transports are siblings over ``wire``.
+
+No vendor is named here, by rule: what one endpoint does differently from
+the protocols is its frontend's business (:mod:`lithe.transports.vendors`),
+and a test holds this module to it.
 
 This module is part of the storage-free agent kernel — it depends only
 on the standard library and httpx, never on a host application.
@@ -65,8 +68,8 @@ def bearer_headers(api_key: str, extra: dict | None = None) -> dict:
     """Standard ``Authorization: Bearer`` + JSON content-type header.
 
     ``extra`` (e.g. ``LLMConfig.default_headers``) is merged on top, so a
-    host can add gateway-specific headers (OpenRouter's ``HTTP-Referer`` /
-    ``X-Title``, ``OpenAI-Organization``, ...) or override the defaults.
+    host can add gateway-specific headers (attribution headers, an
+    organization id, a session id, ...) or override the defaults.
     """
     headers = {"Authorization": f"Bearer {api_key}",
                "Content-Type": "application/json"}
@@ -84,9 +87,10 @@ _ERROR_BODY_CAP = 200
 def safe_url(url: Any) -> str:
     """``scheme://host/path`` of *url* — no query string, no userinfo.
 
-    Gateways that take the key as ``?key=`` (Gemini's OpenAI-compat mode,
-    many self-hosted routers) would otherwise see it reproduced in every
-    log line, error event and stored ``run_final`` row that quotes the URL.
+    Gateways that take the key as ``?key=`` (some providers' compatibility
+    modes, many self-hosted routers) would otherwise see it reproduced in
+    every log line, error event and stored ``run_final`` row that quotes
+    the URL.
     """
     try:
         parts = urlsplit(str(url))
@@ -139,8 +143,8 @@ def raise_for_status(resp: httpx.Response) -> None:
 def extra_body_hint(extra_body: dict | None) -> str | None:
     """Diagnosis hint for a 400 that may stem from host-supplied body fields.
 
-    Strict gateways (OpenAI's API among them) reject unknown request
-    arguments with a 400; lenient ones silently ignore them. When a request
+    Strict gateways reject unknown request arguments with a 400; lenient
+    ones silently ignore them. When a request
     carried ``LLMConfig.extra_body`` fields and came back 400, point at them
     — the alternative is a generic "bad request" that hides the one knob the
     host actually controls. ``None`` when there is nothing to point at.
@@ -149,7 +153,7 @@ def extra_body_hint(extra_body: dict | None) -> str | None:
         return None
     keys = ", ".join(sorted(map(str, extra_body)))
     return (f"请求携带了 LLMConfig.extra_body 字段（{keys}）。"
-            f"严格的网关会拒绝不认识的参数（OpenAI 官方端点即如此）；"
+            f"严格的网关会拒绝不认识的参数（部分官方端点即如此）；"
             f"请确认该端点支持这些字段，或移除后再试")
 
 
@@ -160,8 +164,8 @@ def _annotate_extra_body(exc: Exception, extra_body: dict | None) -> Exception:
     The hint rides both the message (logs, ``log.warning``) and a
     ``lithe_hint`` attribute (the runtime appends it to the run's error
     event), and the response body's first 200 chars are folded into the
-    message when cheaply available — OpenAI-style 400s name the offending
-    argument there.
+    message when cheaply available — a strict gateway's 400 names the
+    offending argument there.
     """
     hint = extra_body_hint(extra_body)
     if hint is None or not isinstance(exc, httpx.HTTPStatusError) \

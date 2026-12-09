@@ -19,6 +19,7 @@ import contextlib
 import inspect
 import json
 import logging
+from dataclasses import replace
 from typing import Any
 from collections.abc import AsyncIterator, Callable, Collection
 
@@ -143,6 +144,22 @@ def assemble_messages(
             messages.append({"role": "user", "content": h["content"]})
     messages.append({"role": "user", "content": task})
     return messages
+
+
+def llm_config_for_run(cfg: LLMConfig, ctx: AgentContext) -> LLMConfig:
+    """The LLM config one run's runtime uses: ``cfg``, with the session id
+    the host put on the context — ``ctx.extra["session_id"]``, the value
+    that stays stable *across* runs, the same convention as
+    ``extra["conversation_id"]`` — in place of the configured one.
+
+    A copy, never a mutation: the host's config object is shared by every
+    run and every subagent. Without the key, or when it says what the
+    config already says, ``cfg`` itself is returned.
+    """
+    session_id = ctx.extra.get("session_id")
+    if session_id is None or session_id == cfg.session_id:
+        return cfg
+    return replace(cfg, session_id=session_id)
 
 
 class StoreSink:
@@ -403,7 +420,9 @@ class AgentHost:
             )
             runtime = AgentRuntime(
                 self.registry,
-                self.llm_config,
+                # this run's config: the host's, under the session id the
+                # host put on the context (a copy — the host's stays shared)
+                llm_config_for_run(self.llm_config, ctx),
                 sinks=[StoreSink(self.store,
                                  capture_actions=self.capture_actions),
                        *self.sinks],

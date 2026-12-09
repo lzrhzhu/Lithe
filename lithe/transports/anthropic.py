@@ -1,12 +1,16 @@
-"""The Anthropic Messages API transport (``/messages``).
+"""The Anthropic Messages API transport (``/messages``) — the protocol's
+official frontend.
 
 Chat ``messages`` become ``(system, turns)`` with ``tool_use`` /
 ``tool_result`` content blocks, and ``content[]`` blocks parse back into the
-unified :class:`~lithe.transports.base.TransportResult`. Thinking blocks
-replay within the tool loop like Responses reasoning items (signature
-included — it must round-trip exactly for the model to reattach its chain).
+unified :class:`~lithe.transports.base.TransportResult`; that translation is
+the codec's (:mod:`lithe.transports.codecs.messages`) and holds there for
+every frontend that speaks this protocol — this module keeps the names the
+functions carried while they lived here. Thinking blocks replay within the
+tool loop like Responses reasoning items (signature included — it must
+round-trip exactly for the model to reattach its chain).
 
-Protocol-specific mechanics kept here and nowhere else: the ``x-api-key``
+Frontend-specific mechanics kept here and nowhere else: the ``x-api-key``
 auth header, the required ``max_tokens`` (with a conservative default), the
 effort→thinking mapping (manual token-budget bands, or adaptive mode with
 an effort level), prompt-cache ``cache_control`` breakpoints (1-hour TTL on
@@ -28,8 +32,11 @@ from collections.abc import AsyncGenerator, AsyncIterator
 import httpx
 
 from lithe.transports.base import (
-    TransportResult, _flatten_text, _merge_extra, _to_int, norm_finish_reason,
-    norm_usage,
+    TransportResult, _merge_extra, _to_int, replaying_turns,
+)
+from lithe.transports.codecs.messages import (
+    blocks_to_result, image_source, messages_to_turns, parse_messages,
+    tool_choice_to_messages, tool_input, tools_to_messages, user_blocks,
 )
 from lithe.wire import (
     _annotate_extra_body, _jitter, _retry_after, _retryable_status,
@@ -166,82 +173,16 @@ def anthropic_headers(api_key: str, extra: dict | None = None) -> dict:
     return headers
 
 
-def _image_source(url: str) -> dict:
-    """Map a chat ``image_url`` URL onto a Messages image ``source``.
-
-    Inline ``data:<mediatype>;base64,<data>`` URLs (the OpenAI vision shape)
-    become base64 sources; remote ``http(s)://`` URLs become url sources.
-    Anything else raises — same discipline as the Responses mapping: a
-    silently dropped block would have the model answer about an image it
-    never saw.
-    """
-    if url.startswith("data:"):
-        head, _, data = url.partition(",")
-        media_type = head[len("data:") :].split(";", 1)[0] or "image/png"
-        return {"type": "base64", "media_type": media_type, "data": data}
-    if url.startswith("http://") or url.startswith("https://"):
-        return {"type": "url", "url": url}
-    raise ValueError(
-        f"cannot map image_url {url[:60]!r} onto the messages input "
-        f"format (supported: data:/http(s):// URLs)"
-    )
-
-
-def _user_blocks(content: Any) -> list[dict]:
-    """Chat user content → Messages content blocks (text / image).
-
-    Empty text parts are dropped (the protocol rejects empty text blocks);
-    a wholly empty message yields no blocks, skipping the turn.
-    """
-    if not isinstance(content, list) or not content:
-        text = _flatten_text(content)
-        return [{"type": "text", "text": text}] if text else []
-    out: list[dict] = []
-    for part in content:
-        if isinstance(part, str):
-            if part:
-                out.append({"type": "text", "text": part})
-            continue
-        if not isinstance(part, dict):
-            raise ValueError(
-                f"cannot map content block {part!r} onto the messages "
-                f"input format (supported: text, image_url)"
-            )
-        ptype = part.get("type")
-        if ptype in ("text", "input_text", "output_text"):
-            text = part.get("text") or ""
-            if text:
-                out.append({"type": "text", "text": text})
-        elif ptype == "image_url":
-            iu = part.get("image_url")
-            url = iu.get("url") if isinstance(iu, dict) else None
-            if not isinstance(url, str) or not url:
-                raise ValueError("image_url block without a usable url")
-            out.append({"type": "image", "source": _image_source(url)})
-        else:
-            raise ValueError(
-                f"cannot map content block type {ptype!r} onto the messages "
-                f"input format (supported: text, image_url)"
-            )
-    return out
-
-
-def _tool_input(args: Any) -> dict:
-    """Chat tool-call ``arguments`` (a JSON string) → the protocol's dict.
-
-    A malformed string degrades to ``{}`` — the runtime re-validates
-    arguments at dispatch anyway, and a hard failure here would turn a
-    replayable history into an API-rejected payload.
-    """
-    if isinstance(args, dict):
-        return args
-    if isinstance(args, str) and args.strip():
-        try:
-            parsed = json.loads(args)
-        except ValueError:
-            return {}
-        return parsed if isinstance(parsed, dict) else {}
-    return {}
+# The names these carried while they were defined here. ``lithe.transports``
+# re-exports them and tests import them from there; the definitions moved to
+# the codec, which every Messages-speaking frontend shares.
+_image_source = image_source
+_user_blocks = user_blocks
+_tool_input = tool_input
+_tools_to_anthropic = tools_to_messages
+_tool_choice_to_anthropic = tool_choice_to_messages
+_blocks_to_result = blocks_to_result
+_parse_anthropic = parse_messages
 
 
 def _messages_to_anthropic(
@@ -250,213 +191,34 @@ def _messages_to_anthropic(
     include_reasoning: bool = True,
     reasoning_scope: str = "loop",
 ) -> tuple[str | None, list[dict]]:
-    """Translate chat ``messages`` to Messages ``(system, turns)``.
+    """Chat ``messages`` → Messages ``(system, turns)``, with the kernel's
+    reasoning-replay policy applied (see
+    :func:`lithe.transports.base.replaying_turns`).
 
-    - ``system`` messages → one top-level ``system`` string (aggregated)
-    - ``user`` / ``assistant`` → role turns with content blocks
-    - ``assistant`` ``tool_calls`` → ``tool_use`` blocks (canonical order:
-      thinking replay first, then text, then tool_use)
-    - ``{role:"tool"}`` results → ``tool_result`` blocks batched into the
-      user turn that immediately follows the assistant tool_use turn
-    - ``assistant`` ``reasoning`` → thinking / redacted_thinking blocks,
-      re-emitted verbatim (signature included — it must round-trip exactly
-      for the model to reattach its chain), scoped like Responses reasoning
-      items (``reasoning_scope``: ``"loop"`` = active tool loop only,
-      ``"conversation"`` = every turn)
+    ``assistant`` ``reasoning`` becomes ``thinking`` / ``redacted_thinking``
+    blocks, re-emitted verbatim (signature included — it must round-trip
+    exactly for the model to reattach its chain). Which turns replay them is
+    decided here, in the frontend — never inside the codec, which only
+    receives the outcome — so the scope stays one policy for every protocol
+    that replays, with the Responses spelling of it:
 
-    Consecutive same-role chat turns merge into one turn (the protocol
-    requires alternating user/assistant roles); empty text is dropped.
+    - ``"loop"`` (default): only turns after the last user message — the
+      active tool loop. Reasoning from previous turns (and thus from a
+      previous model, after a host-side model switch) is dropped once a new
+      user message arrives, per the vendor's cost guidance.
+    - ``"conversation"``: every assistant turn that carries thinking blocks
+      replays them — cross-turn reasoning continuity for hosts that prefer
+      quality over token cost. The kernel still never compresses reasoning;
+      a host decides when (or whether) to compact.
     """
-    if reasoning_scope not in ("loop", "conversation"):
-        raise ValueError(
-            f"unknown reasoning_scope: {reasoning_scope!r} "
-            "(use 'loop' or 'conversation')"
-        )
-    system_parts: list[str] = []
-    turns: list[dict] = []
-    last_user_idx = -1
-    for i, msg in enumerate(messages):
-        if isinstance(msg, dict) and msg.get("role") == "user":
-            last_user_idx = i
-
-    def _append(role: str, blocks: list[dict]) -> None:
-        if not blocks:
-            return
-        if turns and turns[-1]["role"] == role:
-            turns[-1]["content"].extend(blocks)
-        else:
-            turns.append({"role": role, "content": list(blocks)})
-
-    pending_results: list[dict] = []
-
-    def _flush_results() -> None:
-        if pending_results:
-            _append("user", pending_results)
-            pending_results.clear()
-
-    for idx, msg in enumerate(messages):
-        if not isinstance(msg, dict):
-            continue
-        role = msg.get("role")
-        content = msg.get("content")
-
-        if role == "system":
-            text = _flatten_text(content)
-            if text:
-                system_parts.append(text)
-            continue
-
-        if role == "tool":
-            result_block: dict = {
-                "type": "tool_result",
-                "tool_use_id": msg.get("tool_call_id"),
-                "content": content
-                if isinstance(content, str)
-                else _flatten_text(content),
-            }
-            if msg.get("is_error"):
-                # The runtime marks failed tool results; without the flag
-                # Messages shows a refusal ("非法路径") as a plain result and
-                # the model reads it as success.
-                result_block["is_error"] = True
-            pending_results.append(result_block)
-            continue
-
-        # A non-tool message after tool results: flush them into their own
-        # user turn first so they sit right after the assistant tool_use
-        # turn, whatever comes next.
-        _flush_results()
-
-        if role == "assistant":
-            blocks: list[dict] = []
-            if include_reasoning and (
-                reasoning_scope == "conversation" or idx > last_user_idx
-            ):
-                for r in msg.get("reasoning") or []:
-                    if isinstance(r, dict) and r.get("type") in (
-                        "thinking",
-                        "redacted_thinking",
-                    ):
-                        blocks.append(dict(r))
-            text = _flatten_text(content)
-            if text:
-                blocks.append({"type": "text", "text": text})
-            for tc in msg.get("tool_calls") or []:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function")
-                if not isinstance(fn, dict):
-                    fn = {}
-                blocks.append(
-                    {
-                        "type": "tool_use",
-                        "id": tc.get("id") or tc.get("call_id"),
-                        "name": fn.get("name") or "",
-                        "input": _tool_input(fn.get("arguments", "")),
-                    }
-                )
-            _append("assistant", blocks)
-        else:  # user (any other role maps onto user, like _messages_to_input)
-            _append("user", _user_blocks(content))
-    _flush_results()
-
-    system = "\n\n".join(p for p in system_parts if p).strip() or None
-    return system, turns
-
-
-def _tools_to_anthropic(tools: list[dict]) -> list[dict]:
-    """Flatten chat tools ``{type:function, function:{...}}`` → Messages tools."""
-    out: list[dict] = []
-    for t in tools:
-        if not isinstance(t, dict):
-            continue
-        if t.get("type") == "function" and isinstance(t.get("function"), dict):
-            fn = t["function"]
-            out.append(
-                {
-                    "name": fn.get("name"),
-                    "description": fn.get("description", ""),
-                    "input_schema": fn.get("parameters") or {"type": "object"},
-                }
-            )
-        else:
-            out.append(t)  # pass server/built-in tools through
-    return out
-
-
-def _tool_choice_to_anthropic(choice: Any) -> dict | None:
-    """Map chat ``tool_choice`` onto the protocol's object form.
-
-    ``"none"`` maps to ``None`` — the protocol cannot express "tools present
-    but do not use them", so the caller drops the tools list entirely.
-    """
-    if choice is None or choice == "auto":
-        return {"type": "auto"}
-    if choice == "required":
-        return {"type": "any"}
-    if choice == "none":
-        return None
-    if isinstance(choice, dict):
-        if choice.get("type") == "function" and isinstance(
-            choice.get("function"), dict
-        ):
-            return {"type": "tool", "name": choice["function"].get("name")}
-        return choice
-    return {"type": "auto"}
-
-
-def _blocks_to_result(
-    blocks: list, usage: dict | None, stop_reason: str | None
-) -> TransportResult:
-    """Parse Messages ``content[]`` blocks into the unified shape.
-
-    ``tool_use.input`` (a dict) is serialized back to the chat shape's
-    JSON-string ``arguments``; streaming callers pre-join fragments into
-    ``input_json`` instead. Thinking blocks are captured as ``reasoning``
-    items regardless of any replay setting — the runtime decides.
-    """
-    content_parts: list[str] = []
-    tool_calls: list[dict] = []
-    reasoning: list[dict] = []
-    for block in blocks:
-        if not isinstance(block, dict):
-            continue
-        btype = block.get("type")
-        if btype == "text":
-            if block.get("text"):
-                content_parts.append(block["text"])
-        elif btype == "tool_use":
-            raw = block.get("input_json")
-            if raw is None:
-                inp = block.get("input")
-                raw = json.dumps(inp) if isinstance(inp, dict) else (inp or "{}")
-            tool_calls.append(
-                {
-                    "id": block.get("id"),
-                    "type": "function",
-                    "function": {
-                        "name": block.get("name") or "",
-                        "arguments": raw or "{}",
-                    },
-                }
-            )
-        elif btype in ("thinking", "redacted_thinking"):
-            reasoning.append(block)
-    return {
-        "content": "".join(content_parts),
-        "tool_calls": tool_calls,
-        "reasoning": reasoning,
-        "usage": norm_usage(usage),
-        "finish_reason": norm_finish_reason(stop_reason),
-    }
-
-
-def _parse_anthropic(data: dict) -> TransportResult:
-    """Parse a Messages response body via :func:`_blocks_to_result`."""
-    content = data.get("content")
-    if not isinstance(content, list):
-        content = []
-    return _blocks_to_result(content, data.get("usage"), data.get("stop_reason"))
+    return messages_to_turns(
+        messages,
+        replay=replaying_turns(
+            messages,
+            include_reasoning=include_reasoning,
+            reasoning_scope=reasoning_scope,
+        ),
+    )
 
 
 async def _post_messages(
@@ -593,6 +355,9 @@ class MessagesTransport:
     remembered for the process — per gateway for the cache shapes, per
     gateway and model for the thinking and sampling ones — so later calls,
     from ANY transport instance, skip what was rejected.
+
+    ``session_id`` is accepted and unused: this endpoint takes no session
+    identifier, so none is put on the wire.
     """
 
     def __init__(self) -> None:
@@ -698,10 +463,10 @@ class MessagesTransport:
         if temperature is not None:
             payload["temperature"] = temperature
         if tools:
-            ts = _tools_to_anthropic(tools)
+            ts = tools_to_messages(tools)
             if ts and tool_choice != "none":
                 payload["tools"] = ts
-                payload["tool_choice"] = _tool_choice_to_anthropic(tool_choice)
+                payload["tool_choice"] = tool_choice_to_messages(tool_choice)
         if reasoning_effort is not None:
             budget = _EFFORT_THINKING_BUDGETS.get(reasoning_effort)
             if budget:
@@ -913,7 +678,7 @@ class MessagesTransport:
                     extra_body=extra_body,
                 )
                 self._remember_downgrade(state, base_url, model)
-                return _parse_anthropic(data)
+                return parse_messages(data)
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code != 400:
                     raise
@@ -945,6 +710,7 @@ class MessagesTransport:
         reasoning_effort=None,
         extra_body=None,
         extra_headers=None,
+        session_id=None,
     ) -> TransportResult:
         return await self._complete_with_fallback(
             client,
@@ -1081,7 +847,7 @@ class MessagesTransport:
                         "marking the %d delivered blocks as cut", len(blocks))
                     stop_reason = stop_reason or "stream_cut"
                 yield {
-                    "result": _blocks_to_result(
+                    "result": blocks_to_result(
                         [blocks[i] for i in sorted(blocks)], usage, stop_reason
                     )
                 }
@@ -1127,6 +893,7 @@ class MessagesTransport:
         reasoning_effort=None,
         extra_body=None,
         extra_headers=None,
+        session_id=None,
     ) -> AsyncIterator[dict]:
         """Streamed variant of :meth:`complete` over the Messages API.
 

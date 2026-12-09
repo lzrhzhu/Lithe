@@ -181,6 +181,84 @@ def test_outbound_strips_reasoning_details_too():
     assert "reasoning_details" in messages[0]  # caller's list untouched
 
 
+# --- source tags: where each reasoning item was lifted from -------------------
+
+
+def _sources(msg, content=""):
+    """``source`` of every reasoning item ``_to_result`` lifts off a message."""
+    data = {"choices": [{"message": {**msg, "content": content}}]}
+    return [item["source"]
+            for item in ChatCompletionsTransport._to_result(data)["reasoning"]]
+
+
+def test_reasoning_items_carry_their_source():
+    """前端要决定一段推理能不能回传，必须知道它是从哪个字段来的——文本本身分不清
+    可回传的链和不可回传的占位标记。四种来源各打各的标签，文本不受影响。"""
+    assert _sources({"reasoning_content": "先想"}) == ["reasoning_content"]
+    assert _sources({"reasoning": "先想"}) == ["reasoning"]
+    assert _sources({}, "<think>内部推理</think>回答") == ["think_tag"]
+    assert _sources({"reasoning_details": [
+        {"type": "reasoning.text", "text": "step", "id": "r1"}]}) == [
+        "reasoning_details"]
+    assert _sources({"reasoning_details": [
+        {"type": "reasoning.encrypted", "data": "gAAA"}]}) == ["reasoning_details"]
+    # a chain plus a leaked block is two items, each tagged for itself
+    assert _sources({"reasoning_content": "先想"}, "<think>x</think>回答") == [
+        "reasoning_content", "think_tag"]
+    # the tag rides the item; the text is what it was
+    r = ChatCompletionsTransport._to_result({"choices": [{"message": {
+        "content": "回答", "reasoning_content": "先想"}}]})
+    assert r["reasoning"] == [{"type": "reasoning", "thinking": "先想",
+                               "source": "reasoning_content"}]
+
+
+async def test_stream_tags_the_reassembled_chain_as_reasoning_content():
+    body = _sse(
+        {"choices": [{"delta": {"reasoning_content": "先想"}}]},
+        {"choices": [{"delta": {"content": "回答"}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    )
+
+    async def handler(request):
+        return httpx.Response(200, content=body,
+                              headers={"content-type": "text/event-stream"})
+
+    parts = []
+    async with _client(handler) as client:
+        async for part in iter_chat_completion(
+                client, base_url="http://x", api_key="k", model="m",
+                messages=[]):
+            parts.append(part)
+    result = next(p["result"] for p in parts if "result" in p)
+    assert _sources(result["choices"][0]["message"]) == ["reasoning_content"]
+
+
+async def test_stream_tags_the_encrypted_marker_as_reasoning_details():
+    """流式路径把「只有加密推理」记成 reasoning_content 下的一句占位话。它代表的是
+    reasoning_details，不是一条可回传的链——标签必须说实话，否则按来源决定回传的
+    前端会把这句占位话当成链发回端点。"""
+    body = _sse(
+        {"choices": [{"delta": {"reasoning_details": [
+            {"type": "reasoning.encrypted", "data": "gAAA"}]}}]},
+        {"choices": [{"delta": {"content": "回答"}}]},
+        {"choices": [{"delta": {}, "finish_reason": "stop"}]},
+    )
+
+    async def handler(request):
+        return httpx.Response(200, content=body,
+                              headers={"content-type": "text/event-stream"})
+
+    parts = []
+    async with _client(handler) as client:
+        async for part in iter_chat_completion(
+                client, base_url="http://x", api_key="k", model="m",
+                messages=[]):
+            parts.append(part)
+    msg = next(p["result"] for p in parts if "result" in p)["choices"][0]["message"]
+    assert "加密" in msg["reasoning_content"]  # the display text is as it was
+    assert _sources(msg) == ["reasoning_details"]
+
+
 # --- runtime end-to-end: chat reasoning becomes REASONING events ---------------
 
 async def test_chat_transport_reasoning_reaches_events():

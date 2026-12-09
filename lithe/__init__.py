@@ -8,10 +8,12 @@ DB, a file, or drop) and reads prior turns through an optional memory provider
 
 Layout:
   - wire       : protocol-neutral wire plumbing (retry, Retry-After, headers,
-                 SSE framing, 400 diagnosis) shared by every transport
-  - transports : one LLMTransport per wire protocol (base contract,
-                 openai_chat client+transport, openai_responses, anthropic)
-                 + factory
+                  SSE framing, 400 diagnosis) shared by every transport
+  - transports : frontends — one LLMTransport per endpoint (base contract,
+                  openai_chat client + generic fallback transport,
+                  openai_responses, anthropic, and a registry of
+                  self-contained vendor frontends under vendors/) over the
+                  pure per-protocol codecs they share (codecs/) + factory
   - events     : Event vocabulary, EventSink, SSE serialization
   - context    : AgentContext (typed, mapping-compatible)
   - windowing  : conversation sizing + safe mid-run context compaction

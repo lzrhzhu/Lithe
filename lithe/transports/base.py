@@ -4,8 +4,9 @@ An :class:`LLMTransport` sends one model request and returns the *unified*
 shape ``{content, tool_calls, usage, ...}`` (see :data:`TransportResult`) so
 the runtime never branches on chat-completions vs Responses vs Messages wire
 formats. The helpers here — usage normalization, content flattening, the
-``extra_body`` merge discipline — are protocol-agnostic by construction and
-are imported by each transport module, never copied.
+``extra_body`` merge discipline, the reasoning-replay scope — are
+protocol-agnostic by construction and are imported by each transport module,
+never copied.
 
 Wire-level plumbing (retry, ``Retry-After``, headers, SSE framing) lives one
 level lower, in :mod:`lithe.wire`.
@@ -31,8 +32,19 @@ class LLMTransport(Protocol):
     (reasoning continuity for reasoning models). ``include_reasoning`` tells
     the transport whether the runtime wants reasoning replayed at all;
     ``reasoning_scope`` selects which turns replay it (``"loop"``: active
-    tool loop only, ``"conversation"``: every turn — see
-    ``lithe.transports.openai_responses._messages_to_input``).
+    tool loop only, ``"conversation"``: every turn — resolved by
+    :func:`replaying_turns`).
+
+    A transport may also offer ``complete_stream``, taking the same keyword
+    arguments as :meth:`complete`; the runtime uses it when
+    ``LLMConfig.stream`` is set and falls back to :meth:`complete` when it
+    is absent.
+
+    ``session_id`` is the neutral conversation identifier from
+    ``LLMConfig.session_id`` (the run's id when the host set none). What it
+    is used for — a request header on an endpoint that keys its prompt cache
+    by session, nothing elsewhere — is each frontend's decision; a
+    transport that has no use for it ignores it.
     """
 
     async def complete(
@@ -55,6 +67,7 @@ class LLMTransport(Protocol):
         reasoning_effort: str | None = None,
         extra_body: dict | None = None,
         extra_headers: dict | None = None,
+        session_id: str | None = None,
     ) -> TransportResult: ...
 
 
@@ -105,6 +118,46 @@ def _merge_extra(extra_body: dict | None, internal: dict) -> dict:
         else:
             merged[key] = val
     return merged
+
+
+def replaying_turns(
+    messages: list[dict], *, include_reasoning: bool, reasoning_scope: str
+) -> frozenset[int]:
+    """Indexes of the assistant messages whose reasoning goes back on the wire.
+
+    The kernel's replay policy — ``LLMConfig.reasoning_replay`` and
+    ``reasoning_scope`` — resolved against one message list, so that a codec
+    only ever receives the outcome as data, never the policy as a switch:
+
+    - ``include_reasoning=False``: nothing replays.
+    - ``reasoning_scope="loop"`` (the default): only the turns after the
+      last user message — the active tool loop. Reasoning from previous
+      turns (and thus from a previous model, after a host-side model
+      switch) is dropped once a new user message arrives, per the vendor's
+      cost guidance.
+    - ``reasoning_scope="conversation"``: every assistant turn replays —
+      cross-turn reasoning continuity for hosts that prefer quality over
+      token cost. The kernel still never compresses reasoning; a host
+      decides when (or whether) to compact.
+
+    The scope is validated here, once, for every protocol that replays.
+    """
+    if reasoning_scope not in ("loop", "conversation"):
+        raise ValueError(
+            f"unknown reasoning_scope: {reasoning_scope!r} "
+            "(use 'loop' or 'conversation')"
+        )
+    if not include_reasoning:
+        return frozenset()
+    last_user_idx = -1
+    for i, msg in enumerate(messages):
+        if isinstance(msg, dict) and msg.get("role") == "user":
+            last_user_idx = i
+    return frozenset(
+        i for i, msg in enumerate(messages)
+        if isinstance(msg, dict) and msg.get("role") == "assistant"
+        and (reasoning_scope == "conversation" or i > last_user_idx)
+    )
 
 
 def _to_int(val) -> int:

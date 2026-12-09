@@ -655,6 +655,13 @@ class AgentRuntime:
         # prior turn's history, to a write tool in a read-only run used to be
         # dispatched all the same.
         advertised = _advertised_names(eff_tools)
+        # The conversation identifier a frontend may put on the wire (an
+        # endpoint that keys its prompt cache by session keeps its cache
+        # hits from one value across a run's steps): the host's, else this
+        # run's id — every step of one run shares one value with zero host
+        # setup. What it is used for, if anything, is the frontend's
+        # decision; the runtime only carries it.
+        session_id = cfg.session_id or ctx.run_id or None
         # Two retries, each available once per step: an empty response (no
         # text, no tool calls — a transient gateway hiccup that previously
         # ended the run "successfully" with an empty final answer), and a
@@ -680,7 +687,8 @@ class AgentRuntime:
                         reasoning_scope=cfg.reasoning_scope,
                         reasoning_effort=cfg.reasoning_effort,
                         extra_body=cfg.extra_body,
-                        extra_headers=cfg.default_headers)
+                        extra_headers=cfg.default_headers,
+                        session_id=session_id)
                     # aclosing: a cancellation (or a mid-stream failure) must
                     # close the transport stream — and drop the underlying
                     # HTTP response — instead of leaving it to the GC.
@@ -725,6 +733,7 @@ class AgentRuntime:
                         reasoning_effort=cfg.reasoning_effort,
                         extra_body=cfg.extra_body,
                         extra_headers=cfg.default_headers,
+                        session_id=session_id,
                     )
             except httpx.HTTPStatusError as exc:
                 overflow = None if overflow_retried else _context_overflow(exc)

@@ -1,0 +1,856 @@
+{
+ "chat": {
+  "plain": {
+   "requests": [
+    {
+     "body": {
+      "max_tokens": 256,
+      "messages": [
+       {
+        "content": "SYS",
+        "role": "system"
+       },
+       {
+        "content": "你好",
+        "role": "user"
+       }
+      ],
+      "model": "m",
+      "reasoning_effort": "low",
+      "temperature": 0.3,
+      "tool_choice": "auto",
+      "tools": [
+       {
+        "function": {
+         "description": "Echo a value back",
+         "name": "echo",
+         "parameters": {
+          "properties": {
+           "x": {
+            "type": "integer"
+           }
+          },
+          "type": "object"
+         }
+        },
+        "type": "function"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "authorization": "Bearer k",
+      "content-type": "application/json",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/chat/completions"
+    },
+    {
+     "body": {
+      "max_tokens": 256,
+      "messages": [
+       {
+        "content": "SYS",
+        "role": "system"
+       },
+       {
+        "content": "你好",
+        "role": "user"
+       },
+       {
+        "content": "",
+        "role": "assistant",
+        "tool_calls": [
+         {
+          "function": {
+           "arguments": "{\"x\": 1}",
+           "name": "echo"
+          },
+          "id": "c1",
+          "type": "function"
+         }
+        ]
+       },
+       {
+        "content": "echoed:{'x': 1}",
+        "role": "tool",
+        "tool_call_id": "c1"
+       }
+      ],
+      "model": "m",
+      "reasoning_effort": "low",
+      "temperature": 0.3,
+      "tool_choice": "auto",
+      "tools": [
+       {
+        "function": {
+         "description": "Echo a value back",
+         "name": "echo",
+         "parameters": {
+          "properties": {
+           "x": {
+            "type": "integer"
+           }
+          },
+          "type": "object"
+         }
+        },
+        "type": "function"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "authorization": "Bearer k",
+      "content-type": "application/json",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/chat/completions"
+    }
+   ],
+   "run": {
+    "events": [
+     "step",
+     "usage",
+     "tool_call",
+     "tool_result",
+     "step",
+     "assistant",
+     "usage"
+    ],
+    "final_text": "完成",
+    "status": "done"
+   }
+  },
+  "stream": {
+   "requests": [
+    {
+     "body": {
+      "max_tokens": 256,
+      "messages": [
+       {
+        "content": "SYS",
+        "role": "system"
+       },
+       {
+        "content": "你好",
+        "role": "user"
+       }
+      ],
+      "model": "m",
+      "reasoning_effort": "low",
+      "stream": true,
+      "stream_options": {
+       "include_usage": true
+      },
+      "temperature": 0.3,
+      "tool_choice": "auto",
+      "tools": [
+       {
+        "function": {
+         "description": "Echo a value back",
+         "name": "echo",
+         "parameters": {
+          "properties": {
+           "x": {
+            "type": "integer"
+           }
+          },
+          "type": "object"
+         }
+        },
+        "type": "function"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "authorization": "Bearer k",
+      "content-type": "application/json",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/chat/completions"
+    },
+    {
+     "body": {
+      "max_tokens": 256,
+      "messages": [
+       {
+        "content": "SYS",
+        "role": "system"
+       },
+       {
+        "content": "你好",
+        "role": "user"
+       },
+       {
+        "content": "",
+        "role": "assistant",
+        "tool_calls": [
+         {
+          "function": {
+           "arguments": "{\"x\":1}",
+           "name": "echo"
+          },
+          "id": "c1",
+          "type": "function"
+         }
+        ]
+       },
+       {
+        "content": "echoed:{'x': 1}",
+        "role": "tool",
+        "tool_call_id": "c1"
+       }
+      ],
+      "model": "m",
+      "reasoning_effort": "low",
+      "stream": true,
+      "stream_options": {
+       "include_usage": true
+      },
+      "temperature": 0.3,
+      "tool_choice": "auto",
+      "tools": [
+       {
+        "function": {
+         "description": "Echo a value back",
+         "name": "echo",
+         "parameters": {
+          "properties": {
+           "x": {
+            "type": "integer"
+           }
+          },
+          "type": "object"
+         }
+        },
+        "type": "function"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "authorization": "Bearer k",
+      "content-type": "application/json",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/chat/completions"
+    }
+   ],
+   "run": {
+    "events": [
+     "step",
+     "usage",
+     "tool_call",
+     "tool_result",
+     "step",
+     "assistant_delta:完",
+     "assistant_delta:成",
+     "assistant",
+     "usage"
+    ],
+    "final_text": "完成",
+    "status": "done"
+   }
+  }
+ },
+ "messages": {
+  "plain": {
+   "requests": [
+    {
+     "body": {
+      "max_tokens": 6144,
+      "messages": [
+       {
+        "content": [
+         {
+          "cache_control": {
+           "type": "ephemeral"
+          },
+          "text": "你好",
+          "type": "text"
+         }
+        ],
+        "role": "user"
+       }
+      ],
+      "model": "m",
+      "system": [
+       {
+        "cache_control": {
+         "ttl": "1h",
+         "type": "ephemeral"
+        },
+        "text": "SYS",
+        "type": "text"
+       }
+      ],
+      "thinking": {
+       "budget_tokens": 2048,
+       "type": "enabled"
+      },
+      "tool_choice": {
+       "type": "auto"
+      },
+      "tools": [
+       {
+        "description": "Echo a value back",
+        "input_schema": {
+         "properties": {
+          "x": {
+           "type": "integer"
+          }
+         },
+         "type": "object"
+        },
+        "name": "echo"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json",
+      "x-api-key": "k",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/messages"
+    },
+    {
+     "body": {
+      "max_tokens": 6144,
+      "messages": [
+       {
+        "content": [
+         {
+          "text": "你好",
+          "type": "text"
+         }
+        ],
+        "role": "user"
+       },
+       {
+        "content": [
+         {
+          "cache_control": {
+           "type": "ephemeral"
+          },
+          "id": "c1",
+          "input": {
+           "x": 1
+          },
+          "name": "echo",
+          "type": "tool_use"
+         }
+        ],
+        "role": "assistant"
+       },
+       {
+        "content": [
+         {
+          "cache_control": {
+           "type": "ephemeral"
+          },
+          "content": "echoed:{'x': 1}",
+          "tool_use_id": "c1",
+          "type": "tool_result"
+         }
+        ],
+        "role": "user"
+       }
+      ],
+      "model": "m",
+      "system": [
+       {
+        "cache_control": {
+         "ttl": "1h",
+         "type": "ephemeral"
+        },
+        "text": "SYS",
+        "type": "text"
+       }
+      ],
+      "thinking": {
+       "budget_tokens": 2048,
+       "type": "enabled"
+      },
+      "tool_choice": {
+       "type": "auto"
+      },
+      "tools": [
+       {
+        "description": "Echo a value back",
+        "input_schema": {
+         "properties": {
+          "x": {
+           "type": "integer"
+          }
+         },
+         "type": "object"
+        },
+        "name": "echo"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json",
+      "x-api-key": "k",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/messages"
+    }
+   ],
+   "run": {
+    "events": [
+     "step",
+     "usage",
+     "tool_call",
+     "tool_result",
+     "step",
+     "assistant",
+     "usage"
+    ],
+    "final_text": "完成",
+    "status": "done"
+   }
+  },
+  "stream": {
+   "requests": [
+    {
+     "body": {
+      "max_tokens": 6144,
+      "messages": [
+       {
+        "content": [
+         {
+          "cache_control": {
+           "type": "ephemeral"
+          },
+          "text": "你好",
+          "type": "text"
+         }
+        ],
+        "role": "user"
+       }
+      ],
+      "model": "m",
+      "stream": true,
+      "system": [
+       {
+        "cache_control": {
+         "ttl": "1h",
+         "type": "ephemeral"
+        },
+        "text": "SYS",
+        "type": "text"
+       }
+      ],
+      "thinking": {
+       "budget_tokens": 2048,
+       "type": "enabled"
+      },
+      "tool_choice": {
+       "type": "auto"
+      },
+      "tools": [
+       {
+        "description": "Echo a value back",
+        "input_schema": {
+         "properties": {
+          "x": {
+           "type": "integer"
+          }
+         },
+         "type": "object"
+        },
+        "name": "echo"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json",
+      "x-api-key": "k",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/messages"
+    },
+    {
+     "body": {
+      "max_tokens": 6144,
+      "messages": [
+       {
+        "content": [
+         {
+          "text": "你好",
+          "type": "text"
+         }
+        ],
+        "role": "user"
+       },
+       {
+        "content": [
+         {
+          "cache_control": {
+           "type": "ephemeral"
+          },
+          "id": "c1",
+          "input": {
+           "x": 1
+          },
+          "name": "echo",
+          "type": "tool_use"
+         }
+        ],
+        "role": "assistant"
+       },
+       {
+        "content": [
+         {
+          "cache_control": {
+           "type": "ephemeral"
+          },
+          "content": "echoed:{'x': 1}",
+          "tool_use_id": "c1",
+          "type": "tool_result"
+         }
+        ],
+        "role": "user"
+       }
+      ],
+      "model": "m",
+      "stream": true,
+      "system": [
+       {
+        "cache_control": {
+         "ttl": "1h",
+         "type": "ephemeral"
+        },
+        "text": "SYS",
+        "type": "text"
+       }
+      ],
+      "thinking": {
+       "budget_tokens": 2048,
+       "type": "enabled"
+      },
+      "tool_choice": {
+       "type": "auto"
+      },
+      "tools": [
+       {
+        "description": "Echo a value back",
+        "input_schema": {
+         "properties": {
+          "x": {
+           "type": "integer"
+          }
+         },
+         "type": "object"
+        },
+        "name": "echo"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "anthropic-version": "2023-06-01",
+      "content-type": "application/json",
+      "x-api-key": "k",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/messages"
+    }
+   ],
+   "run": {
+    "events": [
+     "step",
+     "usage",
+     "tool_call",
+     "tool_result",
+     "step",
+     "assistant_delta:完",
+     "assistant_delta:成",
+     "assistant",
+     "usage"
+    ],
+    "final_text": "完成",
+    "status": "done"
+   }
+  }
+ },
+ "responses": {
+  "plain": {
+   "requests": [
+    {
+     "body": {
+      "include": [
+       "reasoning.encrypted_content"
+      ],
+      "input": [
+       {
+        "content": [
+         {
+          "text": "你好",
+          "type": "input_text"
+         }
+        ],
+        "role": "user"
+       }
+      ],
+      "instructions": "SYS",
+      "max_output_tokens": 256,
+      "model": "m",
+      "reasoning": {
+       "effort": "low"
+      },
+      "temperature": 0.3,
+      "tool_choice": "auto",
+      "tools": [
+       {
+        "description": "Echo a value back",
+        "name": "echo",
+        "parameters": {
+         "properties": {
+          "x": {
+           "type": "integer"
+          }
+         },
+         "type": "object"
+        },
+        "strict": false,
+        "type": "function"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "authorization": "Bearer k",
+      "content-type": "application/json",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/responses"
+    },
+    {
+     "body": {
+      "include": [
+       "reasoning.encrypted_content"
+      ],
+      "input": [
+       {
+        "content": [
+         {
+          "text": "你好",
+          "type": "input_text"
+         }
+        ],
+        "role": "user"
+       },
+       {
+        "arguments": "{\"x\": 1}",
+        "call_id": "c1",
+        "name": "echo",
+        "type": "function_call"
+       },
+       {
+        "call_id": "c1",
+        "output": "echoed:{'x': 1}",
+        "type": "function_call_output"
+       }
+      ],
+      "instructions": "SYS",
+      "max_output_tokens": 256,
+      "model": "m",
+      "reasoning": {
+       "effort": "low"
+      },
+      "temperature": 0.3,
+      "tool_choice": "auto",
+      "tools": [
+       {
+        "description": "Echo a value back",
+        "name": "echo",
+        "parameters": {
+         "properties": {
+          "x": {
+           "type": "integer"
+          }
+         },
+         "type": "object"
+        },
+        "strict": false,
+        "type": "function"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "authorization": "Bearer k",
+      "content-type": "application/json",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/responses"
+    }
+   ],
+   "run": {
+    "events": [
+     "step",
+     "usage",
+     "tool_call",
+     "tool_result",
+     "step",
+     "assistant",
+     "usage"
+    ],
+    "final_text": "完成",
+    "status": "done"
+   }
+  },
+  "stream": {
+   "requests": [
+    {
+     "body": {
+      "include": [
+       "reasoning.encrypted_content"
+      ],
+      "input": [
+       {
+        "content": [
+         {
+          "text": "你好",
+          "type": "input_text"
+         }
+        ],
+        "role": "user"
+       }
+      ],
+      "instructions": "SYS",
+      "max_output_tokens": 256,
+      "model": "m",
+      "reasoning": {
+       "effort": "low"
+      },
+      "stream": true,
+      "temperature": 0.3,
+      "tool_choice": "auto",
+      "tools": [
+       {
+        "description": "Echo a value back",
+        "name": "echo",
+        "parameters": {
+         "properties": {
+          "x": {
+           "type": "integer"
+          }
+         },
+         "type": "object"
+        },
+        "strict": false,
+        "type": "function"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "authorization": "Bearer k",
+      "content-type": "application/json",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/responses"
+    },
+    {
+     "body": {
+      "include": [
+       "reasoning.encrypted_content"
+      ],
+      "input": [
+       {
+        "content": [
+         {
+          "text": "你好",
+          "type": "input_text"
+         }
+        ],
+        "role": "user"
+       },
+       {
+        "arguments": "{\"x\": 1}",
+        "call_id": "c1",
+        "name": "echo",
+        "type": "function_call"
+       },
+       {
+        "call_id": "c1",
+        "output": "echoed:{'x': 1}",
+        "type": "function_call_output"
+       }
+      ],
+      "instructions": "SYS",
+      "max_output_tokens": 256,
+      "model": "m",
+      "reasoning": {
+       "effort": "low"
+      },
+      "stream": true,
+      "temperature": 0.3,
+      "tool_choice": "auto",
+      "tools": [
+       {
+        "description": "Echo a value back",
+        "name": "echo",
+        "parameters": {
+         "properties": {
+          "x": {
+           "type": "integer"
+          }
+         },
+         "type": "object"
+        },
+        "strict": false,
+        "type": "function"
+       }
+      ],
+      "top_p": 0.9
+     },
+     "headers": {
+      "authorization": "Bearer k",
+      "content-type": "application/json",
+      "x-extra": "1"
+     },
+     "method": "POST",
+     "url": "http://gw/v1/responses"
+    }
+   ],
+   "run": {
+    "events": [
+     "step",
+     "usage",
+     "tool_call",
+     "tool_result",
+     "step",
+     "assistant_delta:完",
+     "assistant_delta:成",
+     "assistant",
+     "usage"
+    ],
+    "final_text": "完成",
+    "status": "done"
+   }
+  }
+ }
+}

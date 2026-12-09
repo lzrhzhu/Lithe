@@ -36,7 +36,7 @@ from lithe import (
     ToolCategory, ToolRegistry, ToolResult, ToolSpec,
 )
 from lithe.modes import categories_for
-from lithe.bundles.host import AgentHost, StoreSink
+from lithe.bundles.host import AgentHost, StoreSink, llm_config_for_run
 from lithe.bundles.store.protocol import StoredMessage, action_to_row
 
 log = logging.getLogger("lithe.subagents")
@@ -335,7 +335,13 @@ class SubagentEngine:
             stats.status = "budget_exceeded"
             stats.error = "the run's budget was exhausted before this delegation started"
             return stats, []
-        runtime = AgentRuntime(self.host.registry, self._llm_for(spec),
+        # ``_llm_for`` carries the host config's own session id over
+        # (dataclasses.replace); the one the host put on the *context* —
+        # the cross-run value — is applied here, as the orchestrator's run
+        # applies it, so a delegation speaks to the endpoint under the same
+        # session as the run it belongs to.
+        runtime = AgentRuntime(self.host.registry,
+                               llm_config_for_run(self._llm_for(spec), sub_ctx),
                                sinks=[StoreSink(self.host.store,
                                                 capture_actions=self.capture_actions)],
                                max_steps=steps,

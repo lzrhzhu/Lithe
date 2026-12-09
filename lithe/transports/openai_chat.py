@@ -1,36 +1,40 @@
-"""The OpenAI chat-completions wire protocol: client + transport.
+"""The chat-completions wire protocol: HTTP client + generic fallback frontend.
 
-Two layers, one module, because they are one protocol:
+Three layers in one module, because they are one protocol:
 
 - :func:`chat_completion` / :func:`iter_chat_completion` — the request
   boilerplate (headers, POST, ``raise_for_status``, JSON parse + shape
-  validation, retry loop with jittered backoff; the streamed variant
-  reassembles SSE chunks into a response-shaped dict). A 200 with no
-  ``choices`` / ``message`` is treated as a retryable failure rather than
-  silently returned as an empty "success". Retry/backoff, ``Retry-After``,
-  headers and SSE framing come from :mod:`lithe.wire`.
-- :class:`ChatCompletionsTransport` — maps those API-shaped responses onto
-  the unified :class:`~lithe.transports.base.TransportResult`. What is
-  chat-specific stays here: reasoning leakage (``reasoning_content`` /
-  inline ``<think>`` blocks) is lifted into display-only reasoning items,
-  and the outbound pass strips reasoning state the chat protocol must never
-  replay (:func:`strip_think` is exported for hosts that render chat-model
-  output themselves).
+  validation, retry loop with jittered backoff; the streamed variant folds
+  its SSE payloads through
+  :class:`~lithe.transports.codecs.chat_completions.ChatStreamAssembler`).
+  A 200 with no ``choices`` / ``message`` is treated as a retryable failure
+  rather than silently returned as an empty "success". Retry/backoff,
+  ``Retry-After``, headers and SSE framing come from :mod:`lithe.wire`.
+- the codec — the pure response-side translation lives in
+  :mod:`lithe.transports.codecs.chat_completions`; the names that used to be
+  defined here (``strip_think``, ``_chat_reasoning_items``, ``_THINK_RE`` …)
+  are re-exported below, where tests and hosts import them from.
+- :class:`ChatCompletionsTransport` — the *generic fallback frontend*: for
+  an endpoint nothing is known about. What it does is the conservative
+  reading of the protocol for "whoever answers": reasoning state is never
+  replayed (:func:`_chat_outbound`), and a 400's own words may ask for one
+  known alternative spelling (``max_completion_tokens``, no
+  ``stream_options``) — one replay each, remembered only once it clears.
 """
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
-import re
 from typing import Any
 from collections.abc import AsyncGenerator, AsyncIterator
 
 import httpx
 
-from lithe.transports.base import (
-    TransportResult, _flatten_text, _merge_extra, norm_finish_reason, norm_usage,
+from lithe.transports.base import TransportResult, _merge_extra
+from lithe.transports.codecs.chat_completions import (  # noqa: F401 — strip_think re-exported
+    THINK_BLOCK_RE, THINK_RE, ChatStreamAssembler, parse_completion,
+    reasoning_items, strip_think,
 )
 from lithe.wire import (
     _annotate_extra_body, _jitter, _retry_after, _retryable_status,
@@ -43,16 +47,11 @@ log = logging.getLogger("lithe.transports")
 # filters / caplog assertions naming it stay stable across the move.
 chat_log = logging.getLogger("llm")
 
-_THINK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
-
-# Inline reasoning leakage in agent-style chat content (extracted into a
-# display-only reasoning item; the tags never reach the user's answer).
-_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.IGNORECASE | re.DOTALL)
-
-
-def strip_think(text: str) -> str:
-    """Remove ``<think>…</think>`` reasoning leakage from agent-style models."""
-    return _THINK_RE.sub("", text).strip()
+# The names these carried while they were defined here. ``lithe.transports``
+# re-exports them and tests import them from there; the definitions moved to
+# the codec, which every chat-speaking frontend shares.
+_THINK_RE = THINK_RE
+_THINK_BLOCK_RE = THINK_BLOCK_RE
 
 
 def _content(message: dict | None) -> str:
@@ -186,7 +185,10 @@ async def iter_chat_completion(
     url = f"{base_url.rstrip('/')}/chat/completions"
     last_exc: Exception | None = None
     for attempt in range(attempts):
-        delivered = False
+        # Fresh per attempt: what THIS attempt delivered decides whether a
+        # failure may be retried (the assembler tracks it — reasoning that
+        # was received but never yielded as text counts as delivered too).
+        stream = ChatStreamAssembler()
         try:
             async with client.stream("POST", url, json=payload, headers=headers) as resp:
                 if resp.status_code == 429 and attempt + 1 < attempts:
@@ -210,113 +212,24 @@ async def iter_chat_completion(
                     body = (await resp.aread()).decode("utf-8", "replace")
                     raise RuntimeError(
                         f"chat 流式响应不是 SSE（content-type={ctype}）：{body[:200]}")
-                content_parts: list[str] = []
-                reasoning_parts: list[str] = []
-                saw_encrypted_reasoning = False
-                tool_frags: dict[int, dict] = {}
-                usage: dict = {}
-                finish_reason = None
-                saw_done = False
                 async for _event, data_txt in iter_sse_lines(resp):
-                    if data_txt == "[DONE]":
-                        saw_done = True
-                        break
-                    try:
-                        chunk = json.loads(data_txt)
-                    except ValueError:
-                        continue
-                    if not isinstance(chunk, dict):
-                        continue
-                    if chunk.get("error") is not None:
-                        # OpenRouter-style relays report a provider failure
-                        # as an in-band {"error": ...} frame and then [DONE].
-                        # It has no choices, so skipping it turned a gateway
-                        # error into an empty "success".
-                        err = chunk["error"]
-                        why = (err.get("message") if isinstance(err, dict)
-                               else str(err)) or data_txt[:200]
-                        raise RuntimeError(f"chat 流错误：{why}")
-                    if isinstance(chunk.get("usage"), dict):
-                        usage = chunk["usage"]
-                    choices = chunk.get("choices") or []
-                    if not choices:
-                        continue
-                    choice = choices[0]
-                    finish_reason = choice.get("finish_reason") or finish_reason
-                    delta = choice.get("delta") or {}
-                    text = delta.get("content")
-                    if text and not isinstance(text, str):
-                        # a gateway streaming block-list content
-                        text = _flatten_text(text)
-                    if text:
-                        content_parts.append(text)
-                        delivered = True
+                    for text in stream.feed(data_txt):
                         yield {"delta": text}
-                    # Reasoning chunks (DeepSeek/GLM-style ``reasoning_content``
-                    # deltas; OpenRouter streams the same as ``reasoning``):
-                    # per-turn display state, accumulated onto the assembled
-                    # message — the transport lifts it into a display-only
-                    # reasoning item and never sends it back.
-                    rtoken = delta.get("reasoning_content")
-                    if not isinstance(rtoken, str) or not rtoken:
-                        rtoken = delta.get("reasoning")
-                    if isinstance(rtoken, str) and rtoken:
-                        reasoning_parts.append(rtoken)
-                        delivered = True
-                    elif delta.get("reasoning_details"):
-                        # GPT-6-style relays stream encrypted reasoning items
-                        # — no readable text exists; flag their presence so
-                        # the assembled message can carry an honest marker.
-                        saw_encrypted_reasoning = True
-                        delivered = True
-                    for frag in delta.get("tool_calls") or []:
-                        if not isinstance(frag, dict):
-                            continue
-                        idx = frag.get("index") or 0
-                        slot = tool_frags.setdefault(
-                            idx, {"id": None, "name": None, "args": []})
-                        if frag.get("id"):
-                            slot["id"] = frag["id"]
-                        fn = frag.get("function") or {}
-                        if fn.get("name"):
-                            slot["name"] = fn["name"]
-                        if fn.get("arguments"):
-                            slot["args"].append(fn["arguments"])
-            if not saw_done:
-                # No [DONE]: a relay that closed early (upstream failure,
-                # proxy timeout). Nothing delivered is a retryable failure;
-                # a partial answer is marked cut, never reported complete —
-                # the rule the Responses stream already followed.
-                if not delivered and not tool_frags:
-                    raise RuntimeError(
-                        "chat 流在 [DONE] 前结束，且未收到任何内容")
-                log.warning(
-                    "[assistant-stream] stream ended without [DONE]; "
-                    "marking the delivered content as cut")
-                finish_reason = finish_reason or "stream_cut"
-            tool_calls = [
-                # A missing id stays None here: the runtime's
-                # _normalize_assistant is the single synthesis point, so a
-                # gateway that never sends ids gets collision-free ids
-                # everywhere (messages, records, events) instead of
-                # per-response "call_0"-style ids that collide across steps.
-                {"id": slot["id"], "type": "function",
-                 "function": {"name": slot["name"] or "",
-                              "arguments": "".join(slot["args"])}}
-                for _, slot in sorted(tool_frags.items())
-            ]
-            message: dict = {"content": "".join(content_parts)}
-            reasoning_text = "".join(reasoning_parts).strip()
-            if not reasoning_text and saw_encrypted_reasoning:
-                reasoning_text = "（模型思考中；本端点仅返回加密推理，无可显示内容）"
-            if reasoning_text:
-                message["reasoning_content"] = reasoning_text
-            if tool_calls:
-                message["tool_calls"] = tool_calls
-            yield {"result": {"choices": [{"message": message,
-                                           "finish_reason": finish_reason}],
-                              "usage": usage}}
-            return
+                    if stream.saw_done:
+                        break
+                if not stream.saw_done:
+                    # No [DONE]: a relay that closed early (upstream failure,
+                    # proxy timeout). Nothing delivered is a retryable failure;
+                    # a partial answer is marked cut, never reported complete —
+                    # the rule the Responses stream already followed.
+                    if not stream.delivered and not stream.has_tool_fragments:
+                        raise RuntimeError(
+                            "chat 流在 [DONE] 前结束，且未收到任何内容")
+                    log.warning(
+                        "[assistant-stream] stream ended without [DONE]; "
+                        "marking the delivered content as cut")
+                yield {"result": stream.result()}
+                return
         except Exception as exc:  # noqa: BLE001
             last_exc = exc
             fatal = (isinstance(exc, httpx.HTTPStatusError)
@@ -324,7 +237,7 @@ async def iter_chat_completion(
             chat_log.warning("[%s] stream attempt %d/%d failed%s: %s",
                              log_name, attempt + 1, attempts,
                              " (fatal, not retrying)" if fatal else "", exc)
-            if delivered or fatal:
+            if stream.delivered or fatal:
                 # Re-raise annotated when a 400 may stem from extra_body
                 # fields (bare `raise` would skip the final annotation).
                 raise _annotate_extra_body(exc, extra_body) from exc
@@ -334,47 +247,8 @@ async def iter_chat_completion(
     raise _annotate_extra_body(last_exc, extra_body)
 
 
-def _chat_reasoning_items(msg: dict, content: str) -> list[dict]:
-    """Display-only reasoning items from a chat-completions message.
-
-    DeepSeek/GLM-style endpoints send the chain as a ``reasoning_content``
-    string (streamed deltas are reassembled onto the message); agent-style
-    models leak ``<think>…</think>`` into content itself. Both become
-    ``{"type": "reasoning", "thinking": text}`` items — the shape
-    :func:`lithe.memory.reasoning_summary_text` renders and the runtime
-    turns into REASONING events. GPT-6-style relays send only encrypted
-    ``reasoning_details``; nothing readable exists there, so an honest
-    marker item reports that thinking happened (the chain itself is
-    opaque by the vendor's design). Per chat protocol these items are
-    display/record state only and never go back on the wire
-    (see :func:`_chat_outbound`).
-    """
-    items: list[dict] = []
-    raw = msg.get("reasoning_content")
-    if isinstance(raw, str) and raw.strip():
-        items.append({"type": "reasoning", "thinking": raw.strip()})
-    if not items:
-        # OpenRouter's non-streamed spelling (the stream path reads it too)
-        raw = msg.get("reasoning")
-        if isinstance(raw, str) and raw.strip():
-            items.append({"type": "reasoning", "thinking": raw.strip()})
-    leaked = [t.strip() for t in _THINK_BLOCK_RE.findall(content) if t.strip()]
-    if leaked:
-        items.append({"type": "reasoning", "thinking": "\n".join(leaked)})
-    if not items:
-        details = msg.get("reasoning_details")
-        if isinstance(details, list) and details:
-            # a readable summary item is displayable; only encrypted items
-            # get the opaque marker
-            texts = [d.get("text", "").strip() for d in details
-                     if isinstance(d, dict) and isinstance(d.get("text"), str)]
-            items.append(
-                {"type": "reasoning",
-                 "thinking": "\n".join(t for t in texts if t)
-                 or f"（模型思考 {len(details)} 段；"
-                   "本端点仅返回加密推理，无可显示内容）"}
-            )
-    return items
+# The name this carried while it was defined here (see the note above).
+_chat_reasoning_items = reasoning_items
 
 
 # Fields that carry per-turn reasoning state on an assistant message; chat
@@ -421,12 +295,23 @@ def _rename_max_tokens(extra: dict) -> dict:
 
 
 class ChatCompletionsTransport:
-    """``/chat/completions`` transport — the pre-0.2 wire behavior.
+    """``/chat/completions`` transport — the generic fallback frontend.
 
-    Reasoning the response carries (DeepSeek/GLM-style ``reasoning_content``,
-    inline ``<think>`` blocks) is lifted into display-only reasoning items
-    for the runtime's REASONING events; chat protocol never sends them back
-    (``_chat_outbound`` strips them from outgoing messages).
+    For an endpoint nothing is known about (``transport="chat"``, a custom
+    ``base_url`` with no vendor named). Reasoning the response carries
+    (``reasoning_content``, inline ``<think>`` blocks) is lifted into
+    display-only reasoning items for the runtime's REASONING events; the
+    chat protocol never sends them back (``_chat_outbound`` strips them
+    from outgoing messages). A 400's own words may name one alternative
+    spelling (``max_completion_tokens``; a stream without
+    ``stream_options``) — each gets one replay, remembered only once it
+    clears. A vendor with known differences is a vendor frontend
+    (:mod:`lithe.transports.vendors`), which states them up front instead
+    of probing.
+
+    ``session_id`` is accepted and unused: this frontend knows of no
+    endpoint that wants one on the wire, and guessing a header name for an
+    unknown gateway would only cost a 400.
 
     Also streams (:meth:`complete_stream`) when the runtime asks for it:
     server-sent-event chunks are parsed incrementally so the runtime can emit
@@ -464,27 +349,7 @@ class ChatCompletionsTransport:
 
     @staticmethod
     def _to_result(data: dict) -> TransportResult:
-        choice = (data.get("choices") or [{}])[0]
-        msg = choice.get("message") or {}
-        content = msg.get("content") or ""
-        if not isinstance(content, str):
-            # block-list content (multimodal gateways) used to crash here
-            content = _flatten_text(content)
-        reasoning = _chat_reasoning_items(msg, content)
-        if reasoning and _THINK_BLOCK_RE.search(content):
-            # the leaked <think> blocks moved into the reasoning items —
-            # the answer text itself stays clean
-            content = strip_think(content)
-        return {
-            "content": content,
-            "tool_calls": msg.get("tool_calls") or [],
-            "usage": norm_usage(data.get("usage")),
-            "reasoning": reasoning,
-            # Surfaced so the runtime can tell a truncated generation
-            # (finish_reason == "length") from a complete one instead of
-            # diagnosing half-written tool_call JSON as "invalid JSON".
-            "finish_reason": norm_finish_reason(choice.get("finish_reason")),
-        }
+        return parse_completion(data)
 
     async def complete(
         self,
@@ -506,6 +371,7 @@ class ChatCompletionsTransport:
         reasoning_effort=None,
         extra_body=None,
         extra_headers=None,
+        session_id=None,
     ) -> TransportResult:
         # include_reasoning / reasoning_scope are no-ops here: chat-completions
         # reasoning (DeepSeek-style reasoning_content / <think>) is per-turn
@@ -576,6 +442,7 @@ class ChatCompletionsTransport:
         reasoning_effort=None,
         extra_body=None,
         extra_headers=None,
+        session_id=None,
     ) -> AsyncIterator[dict]:
         """Streamed variant of :meth:`complete`.
 

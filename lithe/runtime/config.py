@@ -84,6 +84,20 @@ class LLMConfig:
     format family) while a hand-written profile field or an explicit
     registration argument overrides it — what matters is what the gateway
     accepts, not what the URL looks like.
+
+    ``session_id`` is a neutral identifier for the conversation a run
+    belongs to. The kernel does not know what an endpoint does with it and
+    puts it nowhere itself: only a frontend knows whether its endpoint wants
+    one and where it goes (a request header, for an endpoint that keys its
+    prompt cache by session); a frontend whose endpoint has no such
+    requirement sends nothing. ``None`` (the default) falls back to the
+    run's id inside :meth:`AgentRuntime.run`, so every step of one run
+    shares one value with zero host setup. A host that wants one value
+    *across* runs puts it on the context instead —
+    ``AgentContext.extra["session_id"]``, the ``extra["conversation_id"]``
+    convention — and ``AgentHost.run`` applies it to that run's config. Use
+    a random id, not a business one: integer ids repeat across machines,
+    and a third-party endpoint has no need to learn a thesis id.
     """
     model: str
     base_url: str
@@ -104,6 +118,9 @@ class LLMConfig:
     default_headers: dict | None = None
     pricing: dict[str, float] | None = None
     document_format: str | None = None
+    # Last, with a default: every existing positional construction of the
+    # config keeps meaning what it meant.
+    session_id: str | None = None
 
     def __post_init__(self) -> None:
         if self.reasoning_scope not in ("loop", "conversation"):
