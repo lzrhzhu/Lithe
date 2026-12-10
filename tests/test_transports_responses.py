@@ -765,6 +765,29 @@ def test_messages_to_input_maps_text_and_image_blocks():
                           "image_url": "data:image/png;base64,AAA"}
 
 
+def test_messages_to_input_maps_a_file_block_to_an_input_file():
+    """文档块（documents bundle 的内联 file 块）译成 Responses 的 input_file：
+    内联数据原样放进 file_data，文件名放在旁边；上传得到的 file_id 原样传。"""
+    data = "data:application/pdf;base64,QUJD"
+    msgs = [{"role": "user", "content": [
+        {"type": "file", "file": {"filename": "plan.pdf", "file_data": data}},
+        {"type": "text", "text": "结论是什么"}]}]
+    _, items = _messages_to_input(msgs)
+    assert items[0]["content"] == [
+        {"type": "input_file", "file_data": data, "filename": "plan.pdf"},
+        {"type": "input_text", "text": "结论是什么"}]
+    _, items = _messages_to_input([{"role": "user", "content": [
+        {"type": "file", "file": {"file_id": "file-1"}}]}])
+    assert items[0]["content"] == [{"type": "input_file", "file_id": "file-1"}]
+
+
+def test_messages_to_input_refuses_a_file_block_it_cannot_send():
+    for block in ({"type": "file"}, {"type": "file", "file": {}},
+                  {"type": "file", "file": "plan.pdf"}):
+        with pytest.raises(ValueError, match="file"):
+            _messages_to_input([{"role": "user", "content": [block]}])
+
+
 def test_messages_to_input_unmappable_block_raises():
     msgs = [{"role": "user", "content": [{"type": "audio", "data": "..."}]}]
     with pytest.raises(ValueError, match="audio"):

@@ -99,6 +99,15 @@ class LLMConfig:
     convention — and ``AgentHost.run`` applies it to that run's config. Use
     a random id, not a business one: integer ids repeat across machines,
     and a third-party endpoint has no need to learn a thesis id.
+
+    ``protocol`` names which of a gateway's protocols a model is sent
+    through — ``"chat"``, ``"responses"`` or ``"messages"`` — where one
+    endpoint serves several behind one address and one key, and its models
+    differ in which is theirs. A provider preset states it per model
+    (``PRESETS[...]["models"]``) and a host's value wins; ``None``, the
+    default, leaves the choice to the frontend, which is all a
+    single-protocol endpoint ever needs. It does not replace ``transport``:
+    that names the frontend that sends, this names the path it takes.
     """
     model: str
     base_url: str
@@ -122,12 +131,17 @@ class LLMConfig:
     # Last, with a default: every existing positional construction of the
     # config keeps meaning what it meant.
     session_id: str | None = None
+    protocol: str | None = None
 
     def __post_init__(self) -> None:
         if self.reasoning_scope not in ("loop", "conversation"):
             raise ValueError(
                 f"LLMConfig.reasoning_scope must be 'loop' or 'conversation', "
                 f"got {self.reasoning_scope!r}")
+        if self.protocol not in (None, "chat", "responses", "messages"):
+            raise ValueError(
+                f"LLMConfig.protocol must be 'chat', 'responses' or 'messages', "
+                f"got {self.protocol!r}")
         if self.pricing is not None:
             bad = sorted(k for k, v in self.pricing.items()
                          if k not in ("prompt", "completion", "cached_prompt",

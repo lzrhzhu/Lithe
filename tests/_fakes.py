@@ -180,6 +180,25 @@ def mock_client(handler):
     return httpx.AsyncClient(transport=httpx.MockTransport(handler))
 
 
+def mock_async_clients(monkeypatch, handler):
+    """Every ``httpx.AsyncClient`` built from here on speaks through
+    ``httpx.MockTransport`` — for code that builds its own client.
+
+    The requests come back through the returned list, appended by a wrapper
+    around *handler*.
+    """
+    sent: list[httpx.Request] = []
+    real = httpx.AsyncClient
+
+    def recording(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return handler(request)
+
+    monkeypatch.setattr(httpx, "AsyncClient",
+                        lambda **kw: real(transport=httpx.MockTransport(recording)))
+    return sent
+
+
 async def drain(agen):
     """Collect (deltas, final result) from a complete_stream generator."""
     deltas, result = [], None

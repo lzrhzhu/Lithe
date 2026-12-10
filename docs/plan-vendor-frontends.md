@@ -2,9 +2,10 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 第 1–5 批（含第 4 批的两家）已完成，随 v0.3.1 提交、推送并在 GitHub 发布；第 6、7 批见 0.1。详见第 0 节（实施交接） |
+| 状态 | 第 1–5 批（含第 4 批的两家）随 v0.3.1 发布（`edb0025`）；第四家厂商前端 Moonshot 中国大陆（`moonshot_cn`）、12-10 的预设改向（模型条目、`LLMConfig.protocol`、感知调用改走平台前端）、Go 的 26 个条目、百炼的 86 个条目，以及 DeepSeek 与 Kimi 的 7 个条目（输入模态读官方文档），一并随 v0.4.0 提交、推送并在 GitHub 发布（标签 `v0.4.0`），由 GitHub Actions 发布到 PyPI；第 6、7 批的其余部分见 0.1。详见第 0 节（实施交接） |
 | 适用范围 | `lithe` 内核包（`transports`、`bundles/providers.py`、`runtime/config.py`），以及 `lithe-cli` 的少量配套改动 |
 | 基线版本 | `lithe 0.2.3`、`lithe-cli 0.4.3` |
+| 当前版本 | `lithe 0.4.0`（预设改向、Moonshot 前端与四家的条目随它发布；上一版 0.3.1）。`lithe-cli` 仍是 0.4.3，它的虚拟环境里装的内核副本还是 0.2.3，见 0.8 |
 | 一句话 | 把厂商差异从通用传输层的条件分支里搬出来，改成"每个厂商一个自成一体、直接走 httpx 的前端"，结构类比 GCC：前端按语言各写各的，中间表示和中端共用 |
 
 本计划给实施对话使用。请按第 6 节的批次顺序做，每批满足验收标准后再进入下一批。第 5 节列出的公开面必须保持不变。第 9 节是需要真实密钥才能确认的事项，没有验证过的内容不得写进厂商文件并发版。
@@ -17,12 +18,16 @@
 
 12-09 晚些时候的增补也记在本节里，凡带"DeepSeek"字样的条目都是：第二家厂商前端 DeepSeek 官方端点入库。凡带"百炼"或 `dashscope_beijing` 字样的条目来自同一天并行的另一个对话：第三家厂商前端，阿里云百炼在北京地域的 OpenAI 兼容端点。两个对话在同一个工作区里各写各的，合在一起的检查结果见 0.1。
 
+12-09 下午的第三轮也记在本节里，凡带"Moonshot"或 `moonshot_cn` 字样的条目都是：第四家厂商前端，Moonshot 的 Kimi 开放平台在中国大陆的端点（`api.moonshot.cn`）。它原属第 6 批的三个薄前端之一（计划里写作 `moonshot.py`），因为先拿到了密钥而提前做。同一时段另有一个对话在发版后修订了本文档的第 0 节（那次修订也不在 v0.3.1 的提交里）；本轮的增补建立在它之上，两份改动都在工作区里。
+
+12-10 的增补也记在本节里，凡带"预设改向"或 12-10 日期的条目都是：维护者定了预设的新方向——一个模型一条，聚合平台（OpenCode Go、OpenRouter、百炼）的模型也各写各的，custom 端点选中转平台或原生平台的预设。它与 6.6 节"预设变薄、Anthropic 的表迁走"相反，以本节为准（0.2 末尾有决定）。内核的改动在 `I:\Lithe\lithe` 的工作区里，lithe-cli 的配套改动在 `I:\Lithe\lithe-cli` 的工作区里，都未提交。上午没有做在线核对；下午维护者提供了 OpenCode 的密钥，在 Go 上逐个模型核对了一遍，条目按核对结果重写，见 0.5 末尾。中午过后又拿到百炼的密钥，百炼也逐个模型核对并写成了条目。
+
 ### 0.0 一分钟交接
 
-- **代码在哪**：第 1–3 批在提交 `1277ec4`；第 5 批、本文档和其余改动在紧随其后的提交里；第 4 批的两家（DeepSeek 官方端点、百炼北京地域，都是 12-09）随 v0.3.1 提交、推送并在 GitHub 发布，版本号 0.3.1。
-- **做完了什么**：传输层拆成"编解码器 + 前端 + 线路"三层，现有宿主线上的请求与 0.2.3 逐字节相同；前三家厂商前端入库，发版门槛都已过：OpenCode Go；DeepSeek 官方端点（文档写明"带 `tools` 必须回传推理链"，第一家规则落在请求体里的厂商）；百炼北京地域（要不要回传推理链由模型决定：Kimi K3 读，Qwen 不读）。
-- **下一步从哪开始**：0.7 节。第 4 批的两家都做完了，接下来是 0.6 节里等维护者决定的事项，以及第 6 批。
-- **入口**：在线核对、发版门槛、重录样本都在 `examples/verify_vendors.py`；离线一致性测试在 `tests/_conformance.py`；加下一家厂商照 0.9 节做。
+- **代码在哪**：都已提交并推送。第 1–3 批在 `1277ec4`，第 5 批在 `055d927`；第 4 批的两家（DeepSeek 官方端点、百炼北京地域，都是 12-09 做的）连同版本号在 `edb0025`，也就是 v0.3.1：标签 `v0.3.1`，GitHub 发布页是 2026-12-09 11:17（+0800）。第四家（Moonshot 中国大陆，`moonshot_cn`，12-09 下午）连同 12-10 的预设改向（内核和 lithe-cli 两边）、四家预设的模型条目，12-10 晚随 v0.4.0 提交、推送并发布（标签 `v0.4.0`，PyPI 由 `publish.yml` 发布）；lithe-cli 的配套改动仍在它自己的工作区里，未提交。
+- **做完了什么**：传输层拆成"编解码器 + 前端 + 线路"三层，现有宿主线上的请求与 0.2.3 逐字节相同；前三家厂商前端入库，发版门槛都已过：OpenCode Go；DeepSeek 官方端点（文档写明"带 `tools` 必须回传推理链"，第一家规则落在请求体里的厂商）；百炼北京地域（要不要回传推理链由模型决定：Kimi K3 读，Qwen 不读）。第四家 Moonshot 中国大陆（`moonshot_cn`）在 12-09 下午做完，在工作区里，发版门槛已过：回传的推理链每个模型都读、没有模型要求，所以前端只有一条端点级的规则，没有模型表。
+- **下一步从哪开始**：0.7 节。第 1–5 批已经发布，接下来是第 6 批，其中 0.6 节的两项决定（`deepseek`、`qwen` 两个预设指向谁）各只有一行；第 6 批的另外两家薄前端（`zai`、`openrouter`）要先有密钥核对，`moonshot` 的已经在工作区里做完；工作区里这一轮（Moonshot 前端和本文档的修订）还没提交，提交与否等维护者定。做第 7 批之前，先把 lithe-cli 虚拟环境里的内核副本重装成 0.3.1。12-10 另有一轮预设改向（内核和 lithe-cli 两边）也在工作区里、未提交，接手时先看 0.2 末尾的决定和 0.7 第 6 项。12-10 晚另写了一份简短交接 `docs/handoff-2026-12-10.md`，接手先读它；其中记着一件没完成的事：维护者问 DeepSeek、Kimi 要不要做"如下的修改"，清单没有贴进来，要先向维护者要。（**12-10 晚已办**：维护者说不用找清单，照 OpenCode、百炼的做法直接做，图像和文档输入查官方文档就行；条目、检查、测试都写完了，见 0.1、0.2 末尾和 0.5 末尾。）（**12-10 深夜**：预设改向、Moonshot 前端和四家的条目随 v0.4.0 发布；lithe-cli 的配套改动仍在它自己的工作区里、未提交。下一步回到第 6 批的其余部分，见 0.7。）
+- **入口**：在线核对、发版门槛、重录样本都在 `examples/verify_vendors.py`；读 Go 的目录、看目录和预设的表差在哪在 `examples/opencode_catalog.py`；离线一致性测试在 `tests/_conformance.py`；加下一家厂商照 0.9 节做。
 
 ### 0.1 状态一览
 
@@ -34,21 +39,28 @@
 | 第 5 批：`opencode_go.py` | **完成，已提交**，发版门槛已过 | 0.4 节的七项都已关闭；一致性测试 63 条、前端单元测试 39 条全过；在线核对 57 项全过，见 0.5 |
 | 第 4 批：`deepseek.py` | **完成，随 v0.3.1 发布**，发版门槛已过 | 在线核对先于代码：V1–V3 有了答案，见 0.5；一致性测试为它新增 11 条、前端单元测试 64 条全过；在线核对 80 项全过（两个模型），见 0.5 |
 | 第 4 批：`dashscope.py` | **完成，随 v0.3.1 发布**，发版门槛已过。实际的名字是 `dashscope_beijing`，见 0.2 | 在线核对先于代码：V4、V5 有了答案，见 0.5；一致性测试为它新增 20 条（两条规则各一个样本包）、前端单元测试 105 条全过；在线核对 125 项全过，另有 5 项只记录不判定，见 0.5 |
-| 第 6、7 批 | 未开始 | 第 6 批依赖第 4 批；第 7 批依赖第 6 批 |
+| 第 6 批的一部分：`moonshot_cn.py` | **完成，在工作区里，未提交**，发版门槛已过 | 这一家原在计划的第 6 批（写作 `moonshot.py`），因为先拿到密钥而提前做。在线核对先于代码：没有模型要求回传、也没有模型拒绝回传，目录里的五个模型都计入输入 token，所以规则是端点级的，没有模型表。一致性测试为它新增 10 条（第十个包）、前端单元测试 94 条；在线核对 156 项（第一遍 149 项全过、7 项失败都在检查代码和限速处理里，改完之后的完整一遍见 0.5） |
+| 预设的模型条目、`LLMConfig.protocol`、感知调用改走平台前端（12-10） | **完成，在工作区里，未提交**。下午在 Go 上逐个模型在线核对过 | 四条检查通过：`ruff check .`、`mypy`（49 个源文件）、`python examples/minimal_host.py`，`pytest` 1326 通过、0 失败、2 跳过（基线 1284，加 42 条）。线上指纹测试照过：三种内置协议的请求与录制一致。在线核对：`examples/verify_vendors.py opencode_go` 原有 57 项照过，新增 6 组检查 108 项全过，见 0.5 末尾。lithe-cli 的配套改动也过了它的检查，见 0.2 |
+| 百炼的模型条目（12-10） | **完成，在工作区里，未提交**。账号目录里能应答 chat 的模型逐个在线核对过，条目 86 个 | 四条检查通过：`ruff check .`、`mypy`、`python examples/minimal_host.py`，`pytest` 1326 通过、0 失败、2 跳过。在线核对：`verify_vendors.py dashscope_beijing --only presets` 经内核逐条问过，168 项全过（第一遍 166 过、11 败，败的都在数据里，改完重跑）；原有检查抽跑了 12 项，全过。见 0.5 末尾 |
+| DeepSeek、Kimi 的模型条目（12-10 晚） | **完成，在工作区里，未提交**。数值用 12-09 的实测，输入模态读官方文档；这一轮没有在线核对 | 四条检查通过：`ruff check .`、`mypy`（49 个源文件）、`python examples/minimal_host.py`，`pytest` 1332 通过、0 失败、2 跳过（加 6 条）。lithe-cli 对工作区内核 355 通过、1 跳过，`ruff`、`mypy` 也过。核对脚本的两组新检查（`deepseek`、`moonshot_cn` 各一组 `presets`）用替身端点离线干跑过五个场景，没有对着真端点跑过（要密钥）。见 0.2 末尾和 0.5 末尾 |
+| 第 6 批的其余部分、第 7 批 | 未开始 | 第 6 批剩两家的薄前端（`zai`、`openrouter`，还要各自的密钥）和预设收口；`moonshot` 的部分已经在工作区里做完。第 7 批依赖第 6 批。从哪开始见 0.7 |
 
-第 5 批先于第 4 批做，是因为实施中只拿到了 OpenCode 的密钥。第 4 批的 DeepSeek 部分在 12-09 做，密钥由维护者在对话里提供（当时要求先不提交，后随 v0.3.1 一起发布）。
+第 5 批先于第 4 批做，是因为实施中只拿到了 OpenCode 的密钥。第 4 批的 DeepSeek 部分在 12-09 做，密钥由维护者在对话里提供（当时要求先不提交，后随 v0.3.1 一起发布）；百炼的部分同一天由并行的另一个对话做，密钥同样由维护者提供。
 
 | 提交 | 内容 | 单独跑四条检查 |
 | --- | --- | --- |
 | `1277ec4` | 第 1–3 批：编解码器、注册表、来源标记、`session_id`、线上指纹 | 通过。`pytest` 877 通过、0 失败、2 跳过 |
-| 其后一次提交（本文档所在） | 第 5 批：OpenCode Go 前端、一致性测试、核对脚本、本文档 | 通过。`pytest` 980 通过、0 失败、2 跳过 |
-| v0.3.1 的提交（12-09） | 第 4 批：DeepSeek 官方端点、百炼北京地域两个前端，版本号 0.3.1 | 通过。`pytest` 1180 通过、0 失败、2 跳过 |
+| `055d927` | 第 5 批：OpenCode Go 前端、一致性测试、核对脚本、本文档（第 0 节从这次提交起） | 通过。`pytest` 980 通过、0 失败、2 跳过 |
+| `edb0025`（v0.3.1，12-09） | 第 4 批：DeepSeek 官方端点、百炼北京地域两个前端；版本号 0.3.1；`AgentContext` 的字段说明 | 通过。`pytest` 1180 通过、0 失败、2 跳过 |
+| v0.4.0（12-10 晚） | 预设改向（模型条目、`apply_preset` 四层合并、`effort_levels`）、`LLMConfig.protocol`、感知调用改走平台前端、文档块在三种协议上的翻译、第四家厂商前端 `moonshot_cn`、四家预设的条目（Go 26、百炼 86、DeepSeek 2、Kimi 5）、核对脚本的条目检查、README 的 Quickstart、`CHANGELOG` 与本文档；版本号 0.4.0 | 通过。`pytest` 1332 通过、0 失败、2 跳过；推上去之后由 CI（3 种系统 × 4 个 Python 版本）复核，标签 `v*` 触发 `publish.yml` 发布到 PyPI |
 
-两次提交都单独导出跑过 `ruff check .`、`mypy`、`python -m pytest -q`、`python examples/minimal_host.py`。对照基线：干净的 0.2.3 是 850 通过、2 跳过。第 1–3 批之间在同一批文件里交织，实施时没有按批留存快照，所以合为一次提交。
+前两次提交都单独导出跑过 `ruff check .`、`mypy`、`python -m pytest -q`、`python examples/minimal_host.py`。v0.3.1 的提交没有单独导出：发版之后（12-09 下午）在 `edb0025` 的干净检出上又跑了一遍，四条全过，`pytest` 是 1180 通过、0 失败、2 跳过。对照基线：干净的 0.2.3 是 850 通过、2 跳过。第 1–3 批之间在同一批文件里交织，实施时没有按批留存快照，所以合为一次提交。
 
-**DeepSeek 部分（当时未提交）的四条检查**，12-09 在工作区里跑：`ruff check .`、`mypy`、`python examples/minimal_host.py` 通过；`pytest` 是 1054 通过、1 失败、2 跳过。那 1 条失败是 `test_every_registered_frontend_has_a_pack`，原因在并行对话：它把 `dashscope_beijing` 注册进了 `FRONTENDS`，样本包还没接进 `tests/_conformance.py`。只算 DeepSeek 的改动，是 980 → 1055 通过（单元测试 64 条，一致性测试 12 条）。两个对话的改动合在一起之后，这个数要重新量。
+**DeepSeek 部分（发版前在工作区里）的四条检查**，12-09：`ruff check .`、`mypy`、`python examples/minimal_host.py` 通过；`pytest` 是 1054 通过、1 失败、2 跳过。那 1 条失败是 `test_every_registered_frontend_has_a_pack`，原因在并行对话：它把 `dashscope_beijing` 注册进了 `FRONTENDS`，样本包还没接进 `tests/_conformance.py`。只算 DeepSeek 的改动，是 980 → 1055 通过（单元测试 64 条，一致性测试 12 条）。合在一起的数见下一段。
 
 **两个对话的改动合在一起的四条检查**（12-09，百炼那边在最后量的）：`ruff check .`、`mypy`、`python examples/minimal_host.py` 通过；`pytest` 是 1180 通过、0 失败、2 跳过。980 → 1055 是 DeepSeek，1055 → 1180 是百炼（单元测试 105 条，一致性测试 20 条）。上面那 1 条失败在百炼的样本包接进 `tests/_conformance.py` 之后消失。
+
+**Moonshot 部分（未提交）的四条检查**，12-09 下午在工作区里跑：`ruff check .`、`mypy`（48 个源文件）、`python examples/minimal_host.py` 通过；`pytest` 是 1284 通过、0 失败、2 跳过。基线是 v0.3.1 的 1180：Moonshot 加了 94 条（`tests/test_frontends_moonshot_cn.py`）和 10 条一致性测试（第十个包 `moonshot_cn:chat`），合起来 1284。这一遍的工作区里还有另一个对话对本文档的修订，那个修订只动文档，不影响测试数。
 
 ### 0.2 实施中做出的决定
 
@@ -80,7 +92,7 @@
 | DeepSeek 样本：`text` 用端点的默认强度，`step1`、`step2` 用 `reasoning_effort: "low"`；每对回复最多问三次，取第一对都带链的；`step2` 不要求链 | 默认强度下模型在工具调用轮不给链（三次里三次为空），low 下几乎每次都给（二十多次里一次为空）。一致性测试只从前两个回复里读链。样本的 `_about` 里写明了 |
 | DeepSeek 的发版门槛用 `LLMConfig(reasoning_effort="low")` 跑，按摘要比对第二个请求带的链和第一个回复给的链；回复没给链的那次重问一次 | 默认强度下链条可能为空，门槛就成了空转。摘要比对不记录正文。这也顺带走通了 `reasoning_effort` 经前端原样上线路 |
 | `examples/verify_vendors.py` 加了 `--model`，按厂商分开校验 `--skip`、`--only` 的名字，并多一项兜底前端的对照检查（`fallback`） | 开发时只在 flash 上跑，省额度；默认两个模型都问。OpenCode 那一段的检查名和行为没变。对照检查把"`transport="chat"` 的工具循环在这个端点上跑得通"从推断变成实测，第一次跑就抓到了探针里的一个 `KeyError`，见 0.10 |
-| **百炼**的名字是 `dashscope_beijing`，不是计划里的 `dashscope` | 0.9 节的口径：名字说的是核对过的那个端点，不更宽。密钥按地域绑定：北京的密钥在新加坡地域的根地址上是 401；弗吉尼亚、东京没有核对，北京地域的业务空间专属域名（`{WorkspaceId}.cn-beijing.maas.aliyuncs.com`）也没有核对。模块、类名、注册表键、预设、样本文件、测试 id 都带 `beijing`。预设是新增的 `dashscope_beijing`；已有的 `qwen` 预设没动，改指向前端名是第 6 批的事 |
+| **百炼**的名字是 `dashscope_beijing`，不是计划里的 `dashscope` | 0.9 节的口径：名字说的是核对过的那个端点，不更宽。密钥按地域绑定：北京的密钥在新加坡地域的根地址上是 401；弗吉尼亚、东京没有核对，北京地域的业务空间专属域名（`{WorkspaceId}.cn-beijing.maas.aliyuncs.com`）也没有核对。模块、类名、注册表键、预设、样本文件、测试 id 都带 `beijing`。预设是新增的 `dashscope_beijing`；已有的 `qwen` 预设没动，改指向前端名是第 6 批的事。v0.3.1 就是以这个名字发布的，提交说明里写的也是 DashScope's Beijing region |
 | **百炼**前端只有一条按模型定的规则：模型 id 以 `kimi-k3` 开头（`kimi-k3`、`kimi-k3.1-pro`）时，把 `replaying_turns` 给出的助手轮的链作为 `reasoning_content` 发回去；其余模型什么都不发 | 实测没有任何模型要求回传，也没有模型拒绝回传；读不读因模型而异：Kimi K3 把发回去的链计入输入 token，`qwen-plus` 丢弃它。百炼文档对 Qwen 的多轮对话写明只保留 `content`、不要带 `reasoning_content`，对百炼部署的 Kimi K3 建议完整回传。表外模型不编规则，沿用协议的保守做法。`kimi/kimi-k3`（月之暗面经百炼部署）在这个账号上没有开通，核对不了，所以表按前缀 `kimi-k3` 匹配，`kimi/` 开头的 id 不匹配 |
 | **百炼**回传的链只取 `source` 为 `reasoning_content` 的推理项；没有链的轮不补空串，照常不带字段 | 只回传这家端点自己发出来的东西：`<think>` 块、加密明细的占位标记、没有标签的旧数据都不是。这一点与 DeepSeek 前端不同：那边端点要求字段必须在，所以补空串；这边没有要求，补了就是凭空造东西 |
 | **百炼**回传与否不看请求里有没有 `tools`，只看内核的回传策略 | 实测端点在带工具的循环、不带工具的追问、新用户消息之前的轮里都接受回传的链。范围完全由 `LLMConfig.reasoning_replay` / `reasoning_scope` 决定：默认 `loop` 只回传当前循环，百炼文档建议的"多轮对话完整回传"对应 `conversation`，写进了预设的 notes |
@@ -88,13 +100,54 @@
 | **百炼**前端自己拼请求体、自己做出站消息（从 `openai_chat._chat_outbound` 起步再往上加），不组合 `ChatCompletionsTransport`，也没有它的两次 400 试探 | 与 DeepSeek 同理：差异在出站消息里。`max_tokens` 和 `stream_options` 在这个端点上的回答都已知：前者是正确写法（`max_completion_tokens` 也是 200，却让开源模型的推理链混进了 `content`），后者只在流式请求上发。表外模型的请求与兜底前端的请求逐字节相同，有一条测试守着 |
 | **百炼**样本包按规则录：一个 Qwen 模型（`strip`）加一个 Kimi K3（`replay`），各六条回复，请求上什么都不设 | 同一套一致性测试在一个包上断言"提取但不回传"，在另一个包上断言"提取并回传"。录制时要求每一对回复都带链：剥掉链的那条规则要有东西可剥。样本里没有拼接 |
 | **百炼**的发版门槛：每条规则一个模型（`qwen3.8-flash`、`kimi-k3`），流式与非流式各一次，按摘要比对第二个请求带的链 | Kimi K3 的链与第一个回复给的一致，Qwen 的不带。样本和门槛都用模型自己的默认设置（都开着思考），不设 `reasoning_effort` |
+| **Moonshot**的名字是 `moonshot_cn`，不是计划里的 `moonshot` | 0.9 节的口径。密钥按平台发放：这把中国大陆平台的密钥（`sk-ms-` 开头）在国际平台的根地址 `api.moonshot.ai` 上是 401 `invalid_authentication_error`。模块、类名、注册表键、预设、样本文件、测试 id 都带 `cn`。预设是新增的 `moonshot_cn`；已有的 `moonshot` 预设没动（仍是 `chat`），改指向前端名是第 6 批的事 |
+| **Moonshot**前端只有一条规则，而且是端点级的，没有模型表：把 `replaying_turns` 给出的助手轮的链作为 `reasoning_content` 发回去；没有链的轮不补字段 | 实测目录里的五个模型（`kimi-k3`、`kimi-k3.1-pro`、`kimi-k2.6`、`kimi-k2.7-code`、`kimi-k2.7-code-highspeed`）完全一致：没有模型要求回传，也没有模型拒绝回传，发回去的链都计入输入 token。与百炼不同：那边模型之间不一致，所以写成表。不补空串与百炼同理：端点没有要求，补了就是凭空造东西；这一点与 DeepSeek 不同 |
+| **Moonshot**回传与否不看请求里有没有 `tools` | 实测不带 `tools` 的追问里，发回去的链同样计入输入。范围完全由 `LLMConfig.reasoning_replay` / `reasoning_scope` 决定；官方的保留式思考（Preserved Thinking）要求多轮对话也原样回传，对应 `conversation`，写进了预设 notes。思考关闭时发回去的链不进上下文（prompt token 数相同），前端不为此做特例 |
+| **Moonshot**回传的链只取 `source` 为 `reasoning_content` 的推理项 | 与 DeepSeek、百炼两个前端相同；厂商文件之间不互相 import，所以这段是各写各的 |
+| **Moonshot**的输出上限写作 `max_completion_tokens`，不是内核惯用的 `max_tokens` | 端点文档把 `max_tokens` 标成弃用、指向 `max_completion_tokens`。两种写法实测都被遵守（设成 1 都是 `finish_reason=length`、正文为空），所以前端发文档现行的那一个。要改回去只是一行加测试 |
+| **Moonshot**的 `temperature` 原样转发，不替宿主丢掉 | 实测 `temperature` 只接受 1.0（`kimi-k2.6` 关闭思考时是 0.6），`top_p` 只接受 0.95，`n` 只接受 1，两个 penalty 只接受 0，别的值是 400 `invalid temperature: only 1 is allowed for this model`。内核只在宿主设了 `temperature` 时才发它；宿主的话优先，端点的 400 原样到达（LiteLLM 的做法是悄悄丢掉，见 0.6）。写进了预设 notes：不要设置 |
+| **Moonshot**前端不翻译 `reasoning_effort`，也不加 `thinking` | 实测 `low`、`high`、`max` 被接受；目录没列的取值（`minimal`、`medium`、乱填）也是 200 且照常思考，所以拼错的强度在哪儿都不会暴露。文档说 K3 系列不支持 `thinking` 参数，实测 `{"type": "disabled"}` 关闭思考、`{"type": "enabled"}` 开启。关闭思考的两个写法都写进了预设 notes |
+| **Moonshot**前端不发 `session_id` | 提示缓存自动生效、按前缀分块（256 token 一块）；命中时有时无（见 0.5），但在命中过的那些次里，同一前缀换一个 `prompt_cache_key`、或者不带，都照样命中，所以这个字段分不开缓存，前端什么都不发。`prompt_cache_key` 和 `prompt_cache_options`（`ttl` 取 `5m`、`1h`）留给宿主经 `extra_body` 设 |
+| **Moonshot**的检查按模型限速 | 这个账号每个模型每分钟只许 3 个请求（429 `rate_limit_reached_error`，带 `Retry-After`）。核对脚本里 Moonshot 一段的每个请求按模型排队，遇到点名限速的 429（或 `engine_overloaded_error`）等 30 秒再发；`MOONSHOT_RPM` 可以调高。完整跑一遍 150 多条检查、半小时上下 |
+| **Moonshot**的检查把账号标识也划掉 | 限速的 429 正文里有组织、项目和密钥的名字。Moonshot 一段的 `red()` 把 `org-`、`proj-`、`ak-` 开头的标识都划掉；样本包里只有 200 的回复体，录完之后查过不含这些标识 |
+| **Moonshot**的 K2 模型只问规则说到的事，而且只在目录还列着它们时问 | 文档说 K2 系列在 2026 年 12 月底下线。核对脚本先看目录，列了才问：回传的链是否计入；`kimi-k2.6` 的两个关闭思考的写法和关闭思考后的 `temperature`；`kimi-k2.7-code` 两个变体不接受任何一个关闭写法（400 `invalid thinking: only type=enabled is allowed for this model`）；三个模型的 `required` 和指定工具都是 400 |
+| **Moonshot**的样本包和发版门槛都用模型的默认设置，不设 `reasoning_effort` | 与 DeepSeek 不同：默认强度（`max`）下，两个 K3 模型在工具调用轮上都带链（各问过四次以上），录制和门槛都不需要换强度 |
+| **Moonshot**的检查把"端点自己才有的"事实分给两个模型问 | 地址与认证、目录、缓存、兜底对照问 `models[0]`；请求字段、输出上限的写法、用量问 `models[-1]`。两个通道的请求数接近，谁都不成为整轮的长板；用 `--model` 只指定一个模型时全都问它 |
+| **预设改向（12-10）**：一个平台一条预设不变，但预设可以带一张 `models` 表，按模型 id 精确匹配，一个模型一条；聚合平台的模型各写各的，同一个模型在不同平台上不共用条目 | 维护者定的方向。原本"一个平台一种方言"，在聚合平台上不成立：同一条地址、一把密钥后面，模型在协议路径、上限、思考开关的写法上各不相同。实测 `apply_preset("opencode_go", model=…)` 对八个模型族返回的字段完全相同。与 6.6 节"预设变薄"相反，以本行为准：**发什么字段是数据，放在预设层；怎么编码对话是代码，留在前端**。同一个模型在不同平台上取值和 id 都不同（`qwen3.8-flash` 在 Go 上接受 low/medium/xhigh，在百炼上是 none 到 max；`claude-haiku-5-5` 对 `anthropic/claude-haiku-5.5`），所以条目不能跨平台复用 |
+| 条目能写什么：`protocol`、`context_window`、`max_tokens`、`document_format`、`reasoning_replay`、`reasoning_scope`、`extra_body`，外加 `thinking`（写法表：内核的中性档位 → 这个模型在这一平台上的字段，`None` 表示不发）和 `input`（输入模态，只供宿主判断，不上线路）。表外的键在导入时就报错 | 词表只用 `LLMConfig` 现有的字段，不加新词。2.5 节否定"带开关的方言记录"的理由是键互相依赖、合并层数会涨；这里每个档位的字段是核对时一次写全的，内核发请求时不再判断。拼错的键不能让某个模型悄悄少一个默认值 |
+| `apply_preset` 四层：平台 → 模型条目 → 宿主要的那一档的写法 → 宿主的值；字典逐层按键合并。写法行里点名了 `reasoning_effort` 时以行为准（改写，或用 `None` 去掉）；没点名时宿主的值照发；表里没有的档位原样透传。新增 `effort_levels(provider, model)`，返回写法表的键 | 宿主的话优先，端点的 400 仍然是一手诊断。结果不与预设、也不与调用方的参数共用任何字典。现有预设都没有带字典的字段，所以合并从一层改成逐层不影响已有配置。`effort_levels` 给选择器用，也给宿主判断该不该发自己起的档位名（CLI 的 `off`） |
+| Anthropic 往 `extra_body["thinking"]` 塞 adaptive 对象的变通写法删掉了，由同一套写法表取代：族名名单读成"每档一行"。三张族名表**不迁入 `anthropic.py`**，留作中转装饰过的 id（Bedrock、Vertex）的后备 | 第 9 节第 6 批里"删掉变通写法"的目标由此达成；"三张表迁走"与预设改向相反，不做。已有的族名测试一条没改 |
+| 新增 `LLMConfig.protocol`：多协议网关上这个模型走哪条路径（`chat` / `responses` / `messages`），构造时校验。运行时把它和 `session_id` 一起传给前端；每个前端都接受，只有端点服务多种协议的前端读它。OpenCode Go 取路径的顺序：地址本身以某个协议的路径结尾（宿主写下的字面路径）> 点名的协议（条目或宿主的话）> 模型表。协议在前端里用掉，不传给协议前端；网关不服务的协议按名字拒绝。`make_transport` 的兼容垫片对它与对 `session_id` 一样 | 维护者 12-10 定的（"需要加字段"）。0.6 节第 4 项由此有了答案：指定原生路径的办法就是它。这是整个改向里唯一动内核公开面的地方 |
+| 感知调用（图像、文档）改走配置所指的前端，带这次运行的会话标识（取法与运行时相同：上下文里的跨运行值、配置里的、运行的 id）和模型的协议。消息仍是内核的 chat 形状，由应答的那个协议前端翻译；翻译不了的块报错（`analyze_document` 两种文档块都是 chat-completions 的形状，走 Messages 时如实报告失败） | 维护者 12-10 定的（"改前端"）。原来写死用 chat 协议前端直接发 `{base_url}/chat/completions`：按已核对的事实推断，在 Go 上既没有协议的路径，也没有网关必需的会话头。第 12 节风险表里"感知调用直接使用 ChatCompletionsTransport、可接受"一条作废。走兜底 chat 前端的配置发出的请求与原来相同。没有在线核对过 Go 上的图像、文档输入 |
+| 首批条目只有 OpenCode Go 上核对脚本用到的五个模型（`claude-haiku-5-5`、`gpt-6-luna`、`deepseek-v4.1-flash`、`qwen3.8-flash`、`minimax-m3`）。协议路径是前端已经验证过的走法；上下文窗口和输入模态取自网关自己的目录（12-10 读取，不需要认证）；写法只写了两处核对过形状的（`deepseek-v4.1-flash` 的 `off`，`claude-haiku-5-5` 的 `low`）。`max_tokens` 一个都没写。**12-10 下午已被取代**：条目写成 26 个，`max_tokens` 都写了，见本表末尾 | 目录数值与本项目自己的在线核对记录对得上（`deepseek-flash` 的 1048576/393216、`kimi-k3` 的 low/high/max、`glm-5.3` 的 low/high/max），按"预设是默认值"的定位采用。Go 认不认目录里的输出上限没有问过，所以不往线路上发：Go 上的 Claude 模型仍在 Messages 协议的 4096 下限上 |
+| 目录本身是一张模型预设表：Go 的 `GET {根地址}/v1/models` 不需要认证，12-10 列 37 个模型（12-09 记的是 36），每个带上下文、输出上限、价格、接受的强度、是否接受采样参数、推荐协议、推理链所在的字段；models.dev 收 329 家、10056 个模型，但它的 Go 条目比线上多 18 个、少 6 个 | 所以条目不必手写，可以从各平台自己的目录生成，人工只写核对过的写法行。要过滤掉不是对话的模型（Go 上 37 个里有 3 个 embedding、3 个 decision）。百炼北京自己的目录只有 id（196 个），没有能力信息，要靠 models.dev 或文档 |
+| lithe-cli（12-10，在 `I:\Lithe\lithe-cli` 的工作区里）：`/reasoning off` 是一个档位而不是"清除"，存进档案；`build_llm` 在模型有条目时把 `off` 交给内核，否则照旧不发。档案新增 `transport` 字段、`--transport` 和 `LITHE_TRANSPORT`，盖过预设的前端；`Config.transport` 的默认值从 `"chat"` 改成 `None`（"没选"） | 只讲 chat 的中转站前面挂着多协议平台时，原来强制不了 chat。宿主注入的传输层实例照旧原样传入，切档案也不会替换它。依赖下限仍是 `lithe>=0.2.2`：对着它虚拟环境里装的 0.2.3 副本，353 通过、3 跳过（两条依赖模型条目的测试跳过）；对着工作区的内核，355 通过、1 跳过。`ruff`、`mypy` 两边都过。虚拟环境没有动，见 0.8 |
+| **Go 的条目按在线核对重写：26 个模型，两张表读在一起（12-10 下午）**。`_GO_CATALOG` 是 Go 目录里每个文本模型的一行（原生路径、上下文、输出上限、输入模态），`_GO_CHECKED` 是逐个问过端点的写法行和文档方言，`_entries()` 把两张读成条目 | 目录只管目录的事，写法行只写核对过的，所以目录那张表可以随时重新生成而不碰另一张。`examples/opencode_catalog.py` 读目录、打印一行行的字面量，`--check` 报告目录和表的差异（只报告，不改：被拒的模型没有行、端点读不出的模态不声明，都是表比目录说得少的地方）。12-10 读到 37 个条目：chat 17、responses 7、messages 6、interactions 1、systemone 3、embeddings 3 |
+| 条目的 `protocol` 取 Go 目录给这个模型的原生接口，不再一律走前端的 `claude-*` → Messages、`gpt-*` → Responses、其余 chat | 七个模型的路径因此变了：`qwen3.8-flash`、`qwen3.8-max`、`qwen3.7-plus`、`qwen4-max`、`minimax-m3` 从 chat 改走 Messages，`grok-4.7`、`subq-savant-1.4-free` 从 chat 改走 Responses。改之前每个都在新路径上过了发版门槛：经 `AgentRuntime` 的真实多轮工具循环，流式与非流式各一次，14 次都是 `done`。原生路径上思考开关是模型自己的说法（Qwen 的 `thinking.type: disabled` 和 `output_config.effort`），`max_tokens` 也被遵守（chat 路径上 `qwen3.8-max` 不理会它）。前端的模型表只管没有条目的模型；`gemini-4-argon` 在目录里的原生接口是 interactions，不在这三种里，实测能走 chat，条目写 chat |
+| 条目的 `max_tokens` 写目录的输出上限，26 个都写 | 26 个模型在各自路径上把上限当作 `max_tokens` 发过，都是 200；超出一倍时拒绝的是上游：`claude-haiku-5-5` 是 400，正文说 `max_tokens: 256007 > 128000, which is the maximum allowed number of output tokens`。Go 上的 Claude 模型由此离开 4096 的下限。上限不被遵守的模型照写（发出去无害）：`grok-4.7`、`qwen3.7-plus` 两条路径都不理会 |
+| 写法表：`off` 一档只写在"默认思考、且实测关掉了"的模型上，两种写法——多数是 `{"reasoning_effort": "none"}`（把 off 说成模型自己的 none），Messages 路径和 `deepseek-v4.1-flash`、`longcat-2.5` 是去掉 `reasoning_effort`、发 `thinking.type: disabled`；Messages 路径上的档位（low、medium、high、xhigh、max）都是 adaptive 模式，等级经 `output_config.effort` 传 | 关不了的五个不写：`glm-5.4`（上游的 400 说 `Model does not support disabling thinking`）、`minimax-m3.1-flash`、`minimax-m4`、`grok-4.7`、`subq-savant-1.4-free`（试过的写法都照常思考）。默认不思考的两个不写：`mimo-v2.6-flash`、`minimax-m3`。chat 和 Responses 路径上的档位由内核原样发，不用写。Go 的 Messages 路径上 Claude 默认就在思考（adaptive，回的是空的 thinking 块加签名），所以它的 `off` 必须显式关。核对脚本对每一行 `off` 看两样：网关自己的推理 token 计数是 0，回复里也没有思考块——计数看不见 Qwen 在 Messages 路径上的思考，所以两样都要看 |
+| 文档块在三种协议上各译成各的：`codecs/responses.py` 把内联 `file` 块译成 `input_file`（`file_data` 加文件名，或 `file_id`），`codecs/messages.py` 译成 `document`（base64 来源，标题是文件名）；`file_id` 在 Messages 协议里没有对应物，照旧报错。`document_format: "inline-file"` 只写在实测读过一页 PDF 的四个条目上：`claude-haiku-5-5`、`gpt-5.6-luna`、`gpt-6-luna`、`gemini-4-argon` | 一页 PDF 在三种路径上都被读出（回执号和金额都对）：Messages 的 `document` 块、Responses 的 `input_file`、chat 的内联 `file` 块。Go 没有 `/files` 上传（404），`file_id` 被拒（`uploaded files aren't available through OpenCode`），files-api 在 Go 上用不了；不是每个模型都收文档块（`kimi-k3` 是 400 `file content parts are not supported here`），所以平台默认仍是 `none`。`qwen3.8-flash` 在 Messages 上也读出了 PDF，但目录没说它收 PDF，条目里不写。这几种块形状都是协议自己的，编解码器里没有厂商知识 |
+| `longcat-2.5` 的条目不声明图像输入 | 目录说它收图像，实测四张纯色图（红、蓝、黑、白）全认错（blue、gray、pink、Yellow）；其余模型都读出过一张纯色图。`hy4` 读对了黑、白、蓝、绿，把红说成 Blue 一次，声明保留，只记录 |
+| 这个账号调不了的模型没有条目：`muse-spark-1.2-contributor`、`muse-spark-1.3-contributor`、`muse-ember-1.1-free`、`beam-contributor`（403 `RegionError: This model is not available in your country`）、`iceman-contributor-free`（400，要先在隐私设置里允许会拿请求数据训练的端点） | 拒绝取决于账号（地区、隐私设置），不是模型的性质；没被应答过就不写。核对脚本里这一组只报告不判定 |
+| `examples/verify_vendors.py` 的 OpenCode Go 部分新增 6 组检查：`presets`（每个条目经运行时被应答，每一行写法被应答，`off` 行不留推理）、`preset-gate`（路径与前端的表不同的条目，逐个过发版门槛）、`documents`、`images`、`output-limit`、`refused` | 12-10 下午用 `--only` 跑：108 项全过、0 失败；原有的 13 组 57 项照过。`presets` 每次问 26 个模型共 76 次运行，结尾用 info 报这一组花了多少额度（`usage.opencode.allowance` 的累计） |
+| **百炼也按模型写条目，按百炼自己的模型 id（12-10）** | 维护者提出百炼也有许多模型，千问自己的和第三方的都有。机制不用改：`dashscope_beijing` 也带一张 `models` 表，两张表读在一起，同 Go。文档说同一个模型换一个部署思考模式就不同（百炼部署的 `kimi-k3` 可开关，月之暗面部署的 `kimi/kimi-k3` 关不了）——带厂商前缀的第三方 id 这个账号都没有开通（40 个都是 400 `The product is not activated`），核对不了，所以表里只有百炼自己部署的 id；那些等开通后再补 |
+| 百炼的条目写了 86 个：输出上限取端点自己说的范围；`off` 一档按"模型自己的 `none`、然后 `thinking.type: disabled`"的顺序取第一个关得掉的；`qwen-plus` 一族、`qwen-flash`、`tongyi-xiaomi-analysis-pro` 的每个档位译成 `enable_thinking: true`；上下文长度只在 models.dev 有这个模型时写（46 个）；图像只在模型读出一张纯色图时声明（47 个） | 输出上限：端点拒绝一个超限的 `max_tokens` 时会说 `Range of max_tokens should be [1, N]`，N 就是上限，比任何目录都准。上下文长度没有便宜的问法，文档站又有反爬，取 models.dev（它抄的是平台文档，能对上的都对上了）；带日期的快照 models.dev 没有，就不写。默认思考又关不掉的不写 `off`：glm-5.3、glm-5.3-prime、glm-5.4、kimi-k2.7-code 三种写法都照常思考，qwen3.8-2.4t-a95b、qwen3.7-max-preview 及 2026-05-17 快照、MiniMax-M2.5 直接拒绝（都是只能思考的模型）。`qwen-deep-research-2025-12-15`、`qwen-deep-search-planning` 应答 chat 但回的东西内核读不了，没有条目 |
+| 百炼的数据来源：id 取账号自己的 `GET /models`（197 个，只有 id）；输出上限问端点；上下文长度取 models.dev；要发出去的字段逐个问端点 | models.dev 的 `alibaba-cn` 收了 72 个模型，数值有错的地方（`deepseek-v4.1-flash` 的最大输出写 384000，端点自己说的是 393216）都被端点的说法盖掉了。文档站有反爬：连着抓几十页就返回 JS 挑战页，隔一小时退回每 5 秒一页也在第 49 页被挡，所以没有做抓文档的脚本 |
+| `examples/verify_vendors.py` 的条目检查（`check_preset_entries`、`check_preset_rows`）改成对任何带 `models` 表的预设都能用，百炼那一段加了 `presets` 入口 | 会话头的断言只在 Go 上做（它的前端发会话头，百炼的不发）；推理 token 先读网关自己的计数，没有再读协议自己的字段；额度只有网关报了才打印。在 Go 上用两个便宜模型重跑过（4 项全过），百炼那一段先用替身端点离线干跑过（15 项），12-10 下午真的在百炼上跑了：168 项全过，而且正是它找出了 11 处要改的数据 |
+| **DeepSeek、Kimi 的条目（12-10 晚）**：`deepseek`、`moonshot_cn` 两个预设各带一张 `models` 表，两张表读在一起，同 Go。DeepSeek 两条（`deepseek-flash`、`deepseek-v4-pro`）：上下文 1048576、输出上限 393216（目录说的，端点拒绝超限值时说的也是这个数），`off` 是 `reasoning_effort: none`。Kimi 五条（12-09 目录里的五个）：上下文取目录（K3 两个 1048576、K2 三个 262144），输出上限不写，`off` 写在 K3 两个和 `kimi-k2.6` 上，`kimi-k2.7-code` 两个没有 | 维护者 12-10 晚定：不用找那份清单，照 OpenCode、百炼的做法直接做。数值和开关都是 12-09 在线核对过的。Kimi 的输出上限不写，沿用 12-09 的决定：端点自己不说上限（默认 131072、不校验，设小了会被思考用完）。文档说 K3 系列的 `max_completion_tokens` 最大可设 1048576、输入加输出超过窗口时 API 自动调低——这个值没有向端点问过，记在 notes 里没有写成条目；要写的话把 `_MOONSHOT_CN_CATALOG` 里 K3 两行的输出上限从 `None` 改成 1048576 |
+| 条目的输入模态读官方文档（2026-12-10 读），没有向端点问过，表前的注释和预设的 notes 都写明来源 | 维护者定的："查官网文档不可以吗？看看它给出的示例就行"，不为这件事花密钥。DeepSeek 的 `GET /models` 示例自己带 `input_modalities`（`deepseek-flash` 是 `["text", "image"]`，`deepseek-v4-pro` 是 `["text"]`），和图像理解指南（flash 支持、v4-pro 不支持）一致。Moonshot 的视觉指南说 `kimi-k3.1-pro` 和 `kimi-k3` 收文本、图片、视频，总览说 K3、K2.7 Code、K2.6 都收这三样，目录接口的每个模型带 `supports_image_in` / `supports_video_in`。两家的目录都陈述模态，所以 `catalog` 检查各多了一条：有条目的模型，条目的 `input` 要和目录说的一致；目录没有这些字段时只报告不判定——下次有密钥时自然会对一遍 |
+| 两个预设都不声明文档方言，`input` 里也不写 `pdf`；文档输入的办法写进 notes | 文档给的文档输入都不是内核现有方言的形状。DeepSeek：文件上传到 Files API（`purpose` 取 `text_recognition` 或 `rich_layout_recognition`，每 1,000 页 1.5 元），对话里在 user 消息用 `{"type": "file", "file_id": ...}` 引用，只有 `deepseek-flash` 支持，"不支持在请求中直接传入文件内容"；内核的 `files-api` 方言上传用 `purpose=user_data`（文档说这样传 PDF 是 400），块是嵌套的 `file.file_id`。Moonshot：上传（`purpose=file-extract`）抽取成文本放进提示词，"请将文件内容放置在 prompt 中，而不是文件的 `file_id`"，对话里没有文档块（内联 `file` 块 12-09 实测是 400）。条目只写内核真能发出去的东西 |
+| DeepSeek 的条目带上 `max_tokens: 393216`；`deepseek` 预设的 `transport` 仍是 `chat` | 前者是两家先例的做法（条目写输出上限）；文档说不设时端点默认 8K、思考模式 64K（`reasoning_effort` 为 `max` 时 128K）。交接里说这一条要先问维护者，维护者的答复是照先例做；不想要就把 `_DEEPSEEK_CATALOG` 里的输出上限改成 `None`。后者是 0.6 第 5 项，另议，和条目无关 |
+| 文档和 12-09 实测不一致的地方，条目和 notes 以实测为准，并把文档的说法记下来 | Kimi：文档说 K3 系列"不支持 `thinking`"、K3.1 Pro 的思维链"关不了"，实测 `thinking.type: disabled` 和 `reasoning_effort: none` 都关得掉；文档说 `kimi-k2.6`"不支持 `reasoning_effort`"、关闭用 `thinking.type: disabled`，实测两种写法都关得掉，条目沿用百炼那轮的顺序写模型自己的 `none`。DeepSeek：`reasoning_effort` 端点的 422 列八个原值，文档列四个加映射（minimal→low、medium 和 xhigh→high、ultra→max），两边相容，映射写进了 notes。旧名：文档说 `deepseek-v4-flash`、`deepseek-v4-flash-vision-exp` 仍路由到 `deepseek-flash`，`deepseek-chat`、`deepseek-reasoner` 2026-07-24 起停用（12-09 实测仍能调）。别名都没有条目 |
+| Moonshot 的条目仍是 12-09 目录里的五个，文档模型列表里的 `kimi-k3.1-pro-highspeed` 没有条目 | 文档有它，12-09 这个账号的目录没有，一次也没被问过。`presets` 检查先把目录和表对照（`_preset_against_catalog`，DeepSeek 那一段同样有）：目录列了而没有条目的模型、有条目而目录不再列的模型都会报出来。K2 三个文档说 2026 年 12 月底全面下线，目录不再列它们的那天这条检查会失败，届时删掉三行 |
+| 核对脚本：`check_preset_entries` / `check_preset_rows` 多两个参数——`run`（怎么问一次运行；默认是共用的 `_preset_run`，Moonshot 一段给的是按限速排队的 `_ms_preset_run`）和 `models`（只问这些条目）；根地址不带路径时（`https://api.deepseek.com`）路径的判断改对了 | 两个共用的检查原来写死了自己建 tap、自己占 `e.slots`，而 Moonshot 的内核自己建的客户端不经过 `_MsEndpoint` 的排队。`_ms_preset_run` 把模型握在飞行锁里、占一个名额、`attempts=1`，一次运行就是一个请求，遇到 429 整轮再问（最多四轮、间隔 45 秒），和发版门槛一个办法。原来 `httpx.URL(e.root).path` 在没有路径的根地址下是 `/`，拼出来是 `//chat/completions`，对不上；百炼和 Go 的根地址带路径，所以之前没暴露。Go、百炼两段的调用方式没变 |
 
 ### 0.3 改动清单
 
 | 文件 | 内容 |
 | --- | --- |
 | `lithe/transports/codecs/` | 新增。`chat_completions.py`、`responses.py`、`messages.py`，纯函数；chat 的流式组装是 `ChatStreamAssembler` |
-| `lithe/transports/vendors/__init__.py` | 新增。注册表 `FRONTENDS`，目前只有 `opencode_go` |
+| `lithe/transports/vendors/__init__.py` | 新增。注册表 `FRONTENDS`，第 5 批时只有 `opencode_go`；第 4 批加的两行见本表后面 |
 | `lithe/transports/vendors/opencode_go.py` | 新增。`OpenCodeGoTransport`；文件头写了每条规则的依据。常量只有 `BASE_URL`（Go 根地址） |
 | `lithe/transports/openai_chat.py`、`openai_responses.py`、`anthropic.py` | 纯函数移出，历史名字保留为别名或包装 |
 | `lithe/transports/base.py` | `replaying_turns`；协议的 `complete` 增加 `session_id` |
@@ -135,6 +188,53 @@
 | `tests/_conformance.py` | `PACKS` 加 `dashscope_beijing:strip`、`dashscope_beijing:replay`（12-09，百炼） |
 | `tests/test_frontends_dashscope_beijing.py` | 新增（12-09，百炼）。前端自己的规则，以及样本包与录制脚本的对应，105 条 |
 | `CHANGELOG.md`、`README.md` | 12-09（百炼）：Unreleased 加两条，测试总数改成两个对话合计的数；架构表的 `vendors`、`providers` 两行补百炼 |
+| `lithe/__init__.py`、`CHANGELOG.md` | 发版 v0.3.1（12-09）：`__version__` 从 0.2.3 改成 0.3.1（`pyproject.toml` 从它读版本号）；上面几条里说的 Unreleased 一节成了 0.3.1 一节（2026-12-09），以后再有改动另起 Unreleased |
+| `docs/plan-vendor-frontends.md` | 本文档。第 0 节是交接；发版后按 v0.3.1 的状态修订过一遍（状态、决定清单的编号与现状、lithe-cli 的内核副本），这次修订不在 v0.3.1 的提交里 |
+| `lithe/transports/vendors/moonshot_cn.py` | 新增（12-09 下午，Moonshot）。`MoonshotCnTransport`、`chain_of`、`outbound`；文件头写了每条规则的依据和没有核对的事项。常量只有 `BASE_URL`（中国大陆根地址） |
+| `lithe/transports/vendors/__init__.py` | `FRONTENDS` 加 `moonshot_cn`（12-09 下午，Moonshot）；模块说明从"三家"改成"四家" |
+| `lithe/bundles/providers.py` | 新增 `moonshot_cn` 预设，指向前端（12-09 下午，Moonshot）；`moonshot` 预设没动。模块说明里"自带前端的预设"一句补齐三个名字。工作区里这个文件原是混合换行，这一轮统一成了 LF（仓库里本来就是 LF，`git diff` 看不出换行的差别） |
+| `examples/verify_vendors.py` | Moonshot 一段（12-09 下午）：前端地址一项，加十四组检查（`auth`、`catalog`、`shape`、`thinking`、`tool-choice`、`replay`、`k2`、`token-limit`、`request`、`stream`、`usage`、`cache`、`gate`、`fallback`）；`--record` 录 `tests/samples_moonshot_cn.json`；`--model` 限定模型；按模型限速的 `_MsEndpoint`。模块说明、用法和参数帮助同步 |
+| `tests/samples_moonshot_cn.json` | 新增（12-09 下午，Moonshot）。`kimi-k3` 的六条真实回复，只有响应体 |
+| `tests/_conformance.py` | `PACKS` 加 `moonshot_cn:chat`（12-09 下午，Moonshot） |
+| `tests/test_frontends_moonshot_cn.py` | 新增（12-09 下午，Moonshot）。前端自己的规则，以及样本包与录制脚本的对应，94 条 |
+| `tests/test_frontends_conformance.py` | 只改模块说明（12-09 下午，Moonshot）：补上百炼和 Moonshot 两个包 |
+| `CHANGELOG.md`、`README.md` | 12-09 下午（Moonshot）：另起 Unreleased 一节；架构表的 `vendors`、`providers` 两行补 Moonshot |
+| `docs/plan-vendor-frontends.md` | 本文档（12-09 下午，Moonshot）：第 0 节补第四家的记录 |
+| `lithe/bundles/providers.py` | 预设改向（12-10）：模块说明重写；每条预设可以带 `models` 表；`apply_preset` 改成四层合并，写法表取代 adaptive 的变通写法；`_merge` / `_entry` / `_effort_table`；`_table_problems` / `_check_tables` 在导入时核对键；新增 `effort_levels`；`opencode_go` 预设首批五个条目 |
+| `lithe/runtime/config.py` | `LLMConfig.protocol`（12-10）：字段、说明、构造时的校验 |
+| `lithe/runtime/loop.py` | 两处调用把 `protocol=cfg.protocol` 传给前端（12-10） |
+| `lithe/transports/base.py` | `LLMTransport.complete` 增加 `protocol`（12-10） |
+| `lithe/transports/__init__.py` | `_GROWN_KEYWORDS` 加 `protocol`：兼容垫片对它和对 `session_id` 一样（12-10）；模块说明跟上 |
+| `lithe/transports/openai_chat.py`、`openai_responses.py`、`anthropic.py` | `complete` / `complete_stream` 接受 `protocol`，不使用（12-10） |
+| `lithe/transports/vendors/deepseek.py`、`dashscope_beijing.py`、`moonshot_cn.py` | 同上（12-10） |
+| `lithe/transports/vendors/opencode_go.py` | `route(base_url, model, protocol)`：地址钉住 > 点名的协议 > 模型表（12-10） |
+| `lithe/bundles/_perception.py` | 新增（12-10）。感知调用的一次模型调用：走配置所指的前端，带会话标识和协议 |
+| `lithe/bundles/images.py`、`documents.py` | 改用 `_perception`（12-10），不再各带一个 `ChatCompletionsTransport` |
+| `lithe/bundles/__init__.py` | 重新导出 `effort_levels`（12-10） |
+| `tests/test_providers_bundle.py` | 模型条目、写法表、四层合并、结果的纯度、键的核对、`effort_levels`（12-10） |
+| `tests/test_frontends_opencode_go.py` | `protocol` 的取舍顺序、协议在前端里用掉、经运行时和预设到达线路、条目与前端模型表一致（12-10） |
+| `tests/test_session_id.py` | 写在两个关键字之间的传输层、当前传输层收到 `protocol`（12-10） |
+| `tests/test_images_bundle.py`、`tests/test_documents_bundle.py` | 感知调用走平台前端的路径和会话头、协议路径与块的翻译、宿主自己的传输层、翻译不了的块（12-10） |
+| `tests/_fakes.py` | `mock_async_clients`：给自建 `httpx.AsyncClient` 的代码用的离线 HTTP（12-10） |
+| `README.md`、`CHANGELOG.md` | 12-10：`providers`、`transports`、`vendors`、`images`、`documents` 五行跟上；Unreleased 另起一段 |
+| `docs/plan-vendor-frontends.md` | 本文档（12-10）：第 0 节补预设改向的记录 |
+| `lithe-cli`（另一个仓库） | 12-10：`config.py`、`profiles.py`、`agent.py`、`workbench/core.py`、`workbench/endpoints.py`、`workbench/settings.py`、`cli_parser.py`、`main.py`、`ttui_render.py`、`ttui/pickers.py`，加测试、README、CHANGELOG |
+| `lithe/bundles/providers.py` | 12-10 下午：`_GO_CATALOG`、`_GO_CHECKED`、`_entries()`、`_ADAPTIVE_ROWS`、`_THINKING_OFF`、`_EFFORT_NONE`；Go 的条目由 5 个变成 26 个；模块说明和 Go 预设的 notes 跟上 |
+| `lithe/transports/codecs/responses.py` | 12-10 下午：`input_file()`，内联 `file` 块译成 `input_file` |
+| `lithe/transports/codecs/messages.py` | 12-10 下午：`document_block()`、`_data_url()`，内联 `file` 块译成 `document` |
+| `lithe/bundles/documents.py` | 12-10 下午：模块说明（三种协议各自的文档块） |
+| `lithe/transports/vendors/opencode_go.py` | 12-10 下午：文件说明补 12-10 的核对（逐个模型），路径一节指向预设的条目；代码没有改 |
+| `examples/verify_vendors.py` | 12-10 下午：6 组新检查；`_runtime_loop` / `_gate_on` 可以按预设的配置、对指定模型跑门槛；顶部的说明跟上 |
+| `examples/opencode_catalog.py` | 新增（12-10 下午）：读 Go 目录，打印表的行，`--check` 报告差异 |
+| `tests/test_providers_bundle.py`、`tests/test_frontends_opencode_go.py`、`tests/test_documents_bundle.py`、`tests/test_transports_responses.py`、`tests/test_transports_anthropic.py` | 12-10 下午：条目与行、文档块的翻译、目录读取。新增 14 条，取代了 3 条旧测试（按旧数据写死的断言），净增 13 条；另改写了 2 条 |
+| `CHANGELOG.md`、`README.md`、本文档 | 12-10 下午 |
+| `lithe/bundles/providers.py`、`lithe/transports/vendors/dashscope_beijing.py`、`examples/verify_vendors.py`、`tests/test_providers_bundle.py`、`README.md`、`CHANGELOG.md`、本文档 | 12-10 下午（百炼）：两张表 `_DASHSCOPE_BEIJING_CATALOG` / `_DASHSCOPE_BEIJING_CHECKED`，86 个条目；`_entries()` 兼容不写协议的三元组；条目检查通用到任何预设，百炼一段加 `presets`；前端的文件说明补一句 |
+| `README.md` | 12-10 晚：Quickstart 重写成"怎么用，加一个用 Preset 跑 Agent 的完整程序"；例子对 OpenCode Go 和百炼各实际跑过一遍 |
+| `docs/handoff-2026-12-10.md` | 新增（12-10 晚）：给下一次对话的简短交接 |
+| `lithe/bundles/providers.py` | 12-10 晚：`_DEEPSEEK_CATALOG` / `_DEEPSEEK_CHECKED`、`_MOONSHOT_CN_CATALOG` / `_MOONSHOT_CN_CHECKED`，7 个条目；两个预设的 notes 补上条目、输入模态、文档输入、别名和文档给的映射；模块说明补一段（这两家的第一张表是什么、模态读自哪里） |
+| `examples/verify_vendors.py` | 12-10 晚：DeepSeek、Moonshot 两段各加一组 `presets` 检查（`ds_check_presets`、`ms_check_presets`、`_ms_preset_run`、`_ds_listed`）；共用的两个条目检查多两个参数（`run`、`models`），根地址不带路径时的路径判断改对；新增 `_preset_against_catalog`（表和目录对照）；两段的 `catalog` 检查各多两条（条目的上限或上下文长度、输入模态，对照目录）；模块说明和 `main` 的提示跟上 |
+| `tests/test_providers_bundle.py`、`tests/test_frontends_deepseek.py`、`tests/test_frontends_moonshot_cn.py` | 12-10 晚：两张表读成的条目、写法行、条目经预设到达线路（上限、`off` 说成 `none`、Kimi 不发上限）。新增 6 条，1326 → 1332 |
+| `README.md`、`CHANGELOG.md`、本文档、`docs/handoff-2026-12-10.md` | 12-10 晚 |
 
 ### 0.4 第 5 批的收尾记录（2026-12-09）
 
@@ -146,7 +246,7 @@
 4. 发版门槛已跑，见 0.5。
 5. `OpenCodeGoTransport` 的单元测试已写。
 6. `README.md`、`CHANGELOG.md` 已同步。
-7. 等 0.6 节的决定，现在是四项。
+7. 等 0.6 节的决定：当时是四项，现在是 0.6 节末尾那张清单（十五项：Moonshot 那一轮在下午加了四项）。
 
 另外做了两件 12-08 没有列的事：从 v0.2.3 的标签重新导出，对比线上指纹；用 `--record` 重录了一份样本，拿它跑一致性测试，全过。仓库里的样本没有替换。
 
@@ -234,6 +334,96 @@
 
 没验证的：新加坡、弗吉尼亚、东京地域；北京地域的业务空间专属域名；百炼另外提供的 Responses 兼容接口和 DashScope 原生接口；图像和文档输入；表里没有的模型；月之暗面部署的 Kimi。
 
+**Moonshot（Kimi 开放平台），中国大陆**，2026-12-09 下午，根地址 `https://api.moonshot.cn/v1`，路径 `/chat/completions`，模型 `kimi-k3`、`kimi-k3.1-pro`（目录里另有 `kimi-k2.6`、`kimi-k2.7-code`、`kimi-k2.7-code-highspeed`，只在回传规则和 K2 自己的开关上问过）。先用临时脚本探测九轮（`recon0` 到 `recon7`，外加一轮 `recon2b`），把结论写成 `examples/verify_vendors.py moonshot_cn` 的检查之后再跑：第一遍 149 项过、7 项失败，失败都在检查代码和限速处理里（见本表之后）；改完之后的完整一遍（12-09 晚，31 分钟）是 **151 项全过、0 失败，另有 7 项只记录不判定**；那一遍里也遇到了 `engine_overloaded_error`，门槛的重试把它等过去了（见 0.10）。一个完整运行 150 多条检查，实测 23–31 分钟（按每分钟 3 个请求、每个模型并发 1 的步调；遇到引擎过载会更久）。
+
+| 事项 | 结果 |
+| --- | --- |
+| 平台 | 密钥属于中国大陆平台：同一个 key 在国际平台根地址 `https://api.moonshot.ai/v1` 上是 401 `invalid_authentication_error`；`api.kimi.com`、`api.kimi.ai` 上没有这个 API（404 nginx）。`/chat/completions` 不带 `/v1` 是 404 `url.not_found` |
+| 认证 | Bearer；`x-api-key` 也收；不带是 401 `incorrect_api_key_error`（`Incorrect API key provided`）；错的 key 是 401 `invalid_authentication_error`（`Invalid Authentication`） |
+| 模型目录 | `GET /v1/models` 要带密钥（不带 401）；这个账号列五个：`kimi-k3`、`kimi-k3.1-pro`、`kimi-k2.6`、`kimi-k2.7-code`、`kimi-k2.7-code-highspeed`。K3 系列每条 `context_length` 1048576、`reasoning_efforts.valid_efforts` 是 low/high/max、`default_effort` 是 max；K2 系列 262144，没有 effort 字段 |
+| 思考 | 五个模型默认都思考（回复带 `reasoning_content`）。K3 系列：`reasoning_effort` 取 low/high/max（默认 max）；目录没列的取值（minimal、medium、乱填、空串）也是 200 且照常思考；关闭思考用 `reasoning_effort: "none"` 或 `thinking: {"type": "disabled"}`（文档说 K3 不支持 `thinking`，实测就是开关）；`low` 配 `disabled` 六次都是关；`enabled` 配 `none` 六次里五次开、一次关（只记录）。`kimi-k2.6`：两种关闭写法都行（200，无链）；`kimi-k2.7-code` 两个变体：两种都 400 `invalid thinking: only type=enabled is allowed for this model` |
+| 回传边界 | **没有模型要求回传，也没有模型拒绝回传**。工具调用之后那一轮：不带链、带原链、带空串、带 `null`、带伪造的链、带端点没生成过的轮，都是 200；`reasoning_content` 是列表（不是字符串）是 400。读不读看 `prompt_tokens`：发回去的链计入输入——`kimi-k3` 285 → 324、`kimi-k3.1-pro` 272 → 304、`kimi-k2.6` 111 → 158、`kimi-k2.7-code` 112 → 153、`kimi-k2.7-code-highspeed` 112 → 144；空串和 `null` 不计入（272 / 272）。不带 `tools` 的追问里同样计入；一轮两次调用同样；`thinking.keep`（k2.6）设不设 token 数一样；关闭思考时发回去的链不进上下文（198 / 198） |
+| `tool_choice` | 内核发 auto / none，都是 200；K3 上 required 也是 200 并调用；K2 三个模型 required 是 400 `tool_choice 'required' is incompatible with thinking enabled`；指定工具在五个模型上都是 400 `tool_choice 'specified' is incompatible with thinking enabled` |
+| 固定采样参数 | `temperature` 只接受 1.0（`kimi-k2.6` 关闭思考时 0.6）、`top_p` 只接受 0.95、`n` 只接受 1、`presence_penalty` / `frequency_penalty` 只接受 0；别的值是 400，如 `invalid temperature: only 1 is allowed for this model` |
+| 输出上限 | `max_tokens`（文档标为弃用）和 `max_completion_tokens` 都被遵守：设成 1 都是 200、`finish_reason=length`、正文为空；`max_tokens: 0` 当作不设；2,000,000 不被拒。上限包含推理 token：默认强度下设 8 / 24 / 48，两个 K3 模型都是 `length`、正文为空、没有工具调用 |
+| 流式 | 标准 chunk：`reasoning_content` 的 delta 在 `content` 之前（内容之后还有一个空字符串的 reasoning delta）；finish chunk 的 `usage` 在 choice 里；带 `stream_options.include_usage` 时末尾另有一个 `choices: []`、顶层 `usage` 的 chunk，不带时没有；`[DONE]` 结束。工具调用是标准碎片（index、id、function.name/arguments）。`stream_options` 配 `stream: false` 是 200（被忽略） |
+| 用量 | `prompt_tokens`、`completion_tokens`、`total_tokens`、`completion_tokens_details.reasoning_tokens`、`prompt_tokens_details.cached_tokens` / `cache_write_tokens`（命中时另有顶层 `cached_tokens`） |
+| 提示缓存 | 隐式、按前缀、256 token 一块：一个 919–938 token 的提示读到过 768。命中时有时无，和百炼一样：写后 20 秒、40 秒各见过一次读到 0，更晚的读又命中，所以命中只记录、不判定。换一个 `prompt_cache_key`、或者不带，在命中过的那些次里都照样命中，所以这个字段分不开缓存。`prompt_cache_options.ttl` 取 5m / 1h，别的值是 400 `must be 5m or 1h`（这一条判定） |
+| 请求字段 | 未知顶层字段、消息里的未知字段被忽略；空 `messages` 是 400 `must not be empty`；不存在的模型是 404 `resource_not_found_error`；内联 `file` 块是 400 `invalid part type: file` |
+| 限速 | 这个账号每个模型每分钟 3 个请求（429 `rate_limit_reached_error`，带 `Retry-After: 26`–`29`）、并发 1（429 `… Concurrency rate limit, limit: 1`，带 `Retry-After: 3`）；另有 `engine_overloaded_error` 429。限速的正文里有组织、项目、密钥的名字 |
+| 发版门槛 | `transport="moonshot_cn"` 经 `AgentRuntime` 跑真实的多轮工具循环，`kimi-k3` 与 `kimi-k3.1-pro`、流式与非流式各一次，都是 `done`：一次工具调用，两个请求（遇到 429 重试时是最后一个请求），Bearer，工具结果之后那一个请求带的链与第一个回复给的链摘要一致。兜底前端的对照：同一个循环换 `transport="chat"` 也是 `done`，第二个请求的助手轮不带链——端点不要求 |
+| 重录样本 | `--record` 录了一份六个回复的样本，拿它跑离线一致性测试，全过 |
+
+第一遍里那 7 项失败：4 项在检查代码里——指定工具的 `tool_choice` 和 `none` 的检查忘了把 `tool_choice` 放进请求体（探测时问过、得到过 400，写成检查时漏了）；3 项在限速处理上——发版门槛的 runtime 循环发请求时，同一模型的另一个检查还在飞行中，撞上并发限制（`Concurrency rate limit, limit: 1`），内核自己重试时又撞上 RPM。改法是给 Moonshot 一段加按模型的飞行锁（每个请求整段持有；门槛循环也持有，并按两个请求加一次 429 重试预留三个名额），门槛遇到 429（含 `engine_overloaded_error`）整轮再问，最多四轮、每轮间隔 45 秒；缓存检查里跳过一格（写入要时间才可读）。
+
+没验证的：国际平台；这个平台另外提供的 Responses 兼容接口和 Anthropic Messages 兼容接口（前端只讲 chat-completions）；图像、视频、文件输入；JSON 模式和结构化输出；上下文超限的报错；目录里那天的五个模型以外的模型。
+
+**OpenCode Go**，2026-12-10 下午，同一根地址。上午只用密钥读了目录，没有调用；下午维护者提供了 Go 的密钥。做法照先例：先用临时脚本探了两轮，把结论写进预设的条目和 `examples/verify_vendors.py` 的新检查，再跑：新检查 **108 项全过、0 失败**，原有的 13 组 **57 项照过**。两轮探测约 600 个请求：第一轮把 30 个文本模型各放在它原生的路径上（原生路径不是 chat 的另在 chat 上问一遍），逐项问默认行为、输出上限、取值、各档、关闭思考和图像，540 个请求、289 秒，没有遇到 429；第二轮补 Claude 的图像（第一轮探测脚本的 `media_type` 拼错，400 是脚本的问题，不是网关的）、`hy4` 和 `longcat-2.5` 的颜色、三种路径上的文档。
+
+| 事项 | 结果 |
+| --- | --- |
+| 模型 | Go 目录 37 个：chat 17、responses 7、messages 6、interactions 1、systemone 3、embeddings 3；按量根地址 116 个（12-09 是 115）。这个账号调不了 5 个：`muse-spark-1.2-contributor`、`muse-spark-1.3-contributor`、`muse-ember-1.1-free`、`beam-contributor` 都是 403 `RegionError: This model is not available in your country`，`iceman-contributor-free` 是 400（每个服务方都会拿请求数据训练，要先在隐私设置里允许）。`gemini-4-argon` 的原生接口是 interactions，chat 路径上能调 |
+| 默认思考 | 不带任何参数时，26 个里多数带推理。默认不思考的只有 `mimo-v2.6-flash` 和 Messages 路径上的 `minimax-m3`（同一个 `minimax-m3` 在 chat 路径上默认思考，链以 `<think>` 内联在 `content` 里）。`claude-haiku-5-5` 默认是 adaptive：简单问题 0 个思考 token，要算的题 138–157 个，回复里是一个空的 thinking 块加签名 |
+| 输出上限 | 26 个模型在各自路径上把目录的输出上限当作 `max_tokens` 发过，都是 200。超出一倍：`claude-haiku-5-5` 400 `max_tokens: 256007 > 128000, which is the maximum allowed number of output tokens for claude-haiku-5-5`；`minimax-m3.1-flash` 400（`does not support max tokens > 524288`）、`minimax-m4` 400（`> 262144`）、`mimo-v2.6-pro` 400（`at most 131072`）、`glm-5.4` 400（`Allowed values: [1,131072]`）、`qwen3.7-plus` 400（`Range of max_tokens should be [1, 131072]`，目录写的是 65536）、`longcat-2.5` 400（`not less or equal to 262144`）、`glm-5.3` 400（正文只说 `the request is invalid`）；其余 200，网关自己不校验 |
+| 上限是否被执行 | 把 `max_tokens` 设成 5 或 16。**不理会**的：`grok-4.7`（两条路径）、`qwen3.8-max`（chat）、`qwen3.7-plus`（两条路径），照常答完。**只截正文、不截思考**的：`qwen3.8-flash`（chat）以 `length` 结束，275 个输出 token 里 269 个是思考；`deepseek-v4-pro` 没被截断（162 个 token 里 158 个是思考，正文在 5 个以内），多半也是这一类。其余都以 `length` / `max_tokens` / `incomplete` 截断：chat 上 deepseek-v4.1-flash、glm-5.3、glm-5.3-flash、glm-5.4、kimi 两个、minimax-m3、minimax-m3.1-flash、minimax-m4、mimo 两个、hy4 两个、step-5、longcat-2.5、qwen4-max、gemini-4-argon、subq-savant；Responses 上 gpt 两个、subq-savant；Messages 上 claude、qwen3.8-flash、qwen3.8-max、qwen4-max。Messages 上的 `minimax-m3` 答案只有 4 个 token，判断不了 |
+| 取值（乱填一个值时端点自己的话） | 原生不是 chat 的模型走 chat 时由网关校验：`reasoning_effort: expected none, minimal, low, medium, high, xhigh or max`（grok、subq-savant、gemini）；这些模型上 `reasoning` 对象、`thinking`、`enable_thinking` 是 400 `cannot be represented by openai-responses; use scoped provider_options when the destination has an equivalent option`（gemini 是 `…by google`）。其余由上游说：Qwen（chat）`'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'`（qwen3.7-plus 到 xhigh，qwen4-max 多一个 `'off'`）；Qwen、minimax 在 Messages 上 `output_config.effort` 是 `low, medium, high, xhigh, max`（目录只给 Qwen 列了 low/medium/xhigh，给 qwen4-max 列了 low/high/xhigh）；claude 是 `'low', 'medium', 'high', 'xhigh' or 'max'`；gpt 两个是 `'none', 'minimal', … 'max'`，但 `minimal` 在它们自己是 400 `unsupported_value`；mimo-v2.6-pro 是 `'none', 'low', 'medium' or 'high'`；glm-5.4 的 400 直接说 `Model does not support disabling thinking. Please use low, high, or max.`。乱填也 200（不校验、照常思考）：chat 上的 `reasoning_effort` 对 deepseek-v4.1-flash、kimi-k3、kimi-k3.1-pro、step-5、longcat-2.5 |
+| 关闭思考 | `reasoning_effort: "none"` 关掉的：deepseek 两个、glm-5.3、glm-5.3-flash、kimi 两个、mimo-v2.6-pro、hy4 两个、step-5、qwen 四个（chat）、gpt 两个、gemini-4-argon。`none` 关不掉的：`minimax-m3`（chat）、`minimax-m3.1-flash`、`minimax-m4`、`longcat-2.5`、`glm-5.4`、`grok-4.7`（none、minimal 都照常思考）、`subq-savant-1.4-free`（400 `Thinking cannot be disabled for this model.`）。`thinking: {"type": "disabled"}` 关掉的：deepseek 两个、glm-5.3、glm-5.3-flash、kimi 两个、mimo 两个、hy4 两个、step-5、longcat-2.5、qwen 四个（两条路径都是）、minimax-m3（chat）和 claude（Messages）；对 minimax-m3.1-flash、minimax-m4、glm-5.4 无效；对 `minimax-m3` 在 Messages 上是多余的（默认就关）。`enable_thinking: false` 只对 Qwen、glm-5.3-flash、mimo-v2.6-flash 有效。`hy4`、`hy4-flash` 还接受字面的 `off` |
+| Messages 路径的细节 | claude：手动预算 400（要求 `thinking.type.adaptive` 加 `output_config.effort`，12-08 已知）；adaptive 加 `output_config.effort` 的五档都 200；`thinking.type: disabled` 200 且不思考。Qwen：默认思考，链以 thinking 块回来；手动预算、adaptive 加档位都 200；`thinking.type: disabled` 和 `output_config.effort: none` 都关掉。`minimax-m3`：默认不思考，`output_config.effort` 单发无效，adaptive 加档位和手动预算都开 |
+| 各档的差别 | 同一道题上推理 token 的数量随档位有涨有落，噪声大，只记录不判定。涨势看得出的大致有：gpt-5.6-luna（low 63、medium 59、high 83、xhigh 125、max 110）、deepseek-v4.1-flash（low 94、high 127、max 282）、gemini-4-argon（low 114、medium 140、high 826、xhigh 701、max 1323） |
+| 图像 | 一张 64×64 的纯色 PNG，按内核自己的块形状发（chat 的 `image_url`、Responses 的 `input_image`、Messages 的 base64 `source`）。目录说收图像的模型都答出 Red：claude（Messages）、gpt 两个、grok（两条路径）、kimi 两个、qwen 四个、minimax 三个、deepseek-v4.1-flash、glm-5.3-flash、glm-5.4、mimo 两个、hy4-flash、step-5、subq-savant、gemini。`longcat-2.5` 四张全错（红→blue、蓝→gray、黑→pink、白→Yellow）；`hy4` 七张对五张（红说成 Blue 一次，红蓝上下图没答出来）。经内核的图像工具（`analyze_image`）在三条路径上各试一次，都是 Red |
+| 文档 | 一页手写的 PDF（618 字节，一行 Helvetica：`Receipt 7315: workshop fee. Total 420 yuan.`）。Messages 的 `document` 块：claude、gpt-6-luna、qwen3.8-flash 都读出；Responses 的 `input_file` 加 `file_data`：gpt-6-luna、gpt-5.6-luna、claude 都读出；chat 的内联 `file` 块：claude、gpt-6-luna、qwen3.8-flash、gemini-4-argon 读出，`kimi-k3` 是 400 `file content parts are not supported here; send the image as an image_url part`；chat 的 `image_url` 里放 PDF 的 data URL，claude 也读出。`file_id` 引用：Responses 是 400 `uploaded files aren't available through OpenCode; send the file's data or URL instead`，chat 是 400 `expected an object`。`POST /openai/v1/files` 是 404。经内核的文档工具（`analyze_document`）在 Messages、Responses、chat 上各读过一次，答案都对 |
+| 用量 | 三条路径的 `usage.opencode.tokens.reasoning` 都在；它在 Messages 路径上看不见 Qwen 的思考（思考块回来了，计数是 0），所以判断"关没关"要同时看回复体。Messages 上 claude 的 `output_tokens_details.thinking_tokens` 有值，Qwen 的没有。额度：探测两轮合计约 1.3（`usage.opencode.allowance` 的累计），粗探一轮里 gemini-4-argon 和 grok-4.7 两个模型占一半以上；之后新检查那一遍和重跑原有检查没有单独记账，估计 0.6 左右；全天合计约 1.9。读不到余额，这个数占套餐的多大一部分没有核对 |
+| 网关对非原生字段的话 | 一个原生是 Responses 的模型走 chat 时，`reasoning: {"effort": …}`、`thinking`、`enable_thinking` 都被拒，正文教人用 scoped provider_options；原生是 chat 的模型走 chat 时，这三个字段被转给上游 |
+
+没验证的：这个账号被拒的 5 个模型；音频、视频输入；条目里没写文档方言的模型读不读文档；按量根地址除 402 之外的行为；Anthropic 官方端点。
+
+**百炼（DashScope），北京地域**，2026-12-10。上午只读了公开的文档和 models.dev；下午维护者提供了北京地域的密钥，做法照 Go：先列目录、分出对话模型，再用临时脚本逐个问（88 个模型、1558 个请求、1040 秒，并发 4，没有遇到 429），把结论写进条目和 `presets` 检查之后经内核跑：**168 项全过、0 失败**（第一遍 166 过、11 败，见下表）。文档的说法记在前面的表里，端点的答案记在后面。
+
+| 事项 | 文档怎么说 |
+| --- | --- |
+| 模型分类 | "选择模型"一页分：文本生成、视觉理解、决策模型、图像与视频生成、3D 模型生成、世界模型、语音（识别、合成、理解、打标、生成、语音转语音）、向量与重排序、全模态。文本生成里推荐的除千问外还有 DeepSeek（`deepseek-v4-pro-0813`、`deepseek-v4.1-flash-1017`）、Kimi（`kimi-k3.1-pro`、`kimi/kimi-k3.1-pro`）、GLM（`glm-5.4`、`ZHIPU/GLM-5.4`）、MiniMax（`MiniMax/MiniMax-M4`、`MiniMax-M3.1-Flash`）、`mimo-v2.6-pro-ultraspeed`、`stepfun/step-5`、`antdigital/Ling-3.1-flash`、`Xing/Xing4.1-Preview` |
+| 每个模型一页 | 有"推理服务供应商"（`deepseek-v4.1-flash` 是阿里云百炼）、分地域的"模型能力"表（北京地域：输入 Text、Image，输出 Text，Function Calling 支持）、"上下文限制"表（最大输入 1000000、最大输出 393216、上下文长度 1000000、思考模式下的两个相同、最大思维链长度 393216）、限流（北京是动态限流，按月消费分档），快照版本各有一份 |
+| 思考模式 | "深度思考"一页按模型列了三种：混合思考（`enable_thinking` 按请求开关）、仅思考（关不了）、以及默认开还是关。千问 3.5–3.8 的商业版和开源版、qwen4 两个都是混合思考、默认开启；`qwen3.8-2.4t-a95b`、`qwen3.7-max-preview`、`qwen3.7-max-2026-05-17` 仅思考；`qwen-plus`、`qwen-flash` 及快照默认关闭。Kimi：百炼部署的 `kimi-k3`、`kimi-k3.1-pro` 混合、默认开启，`kimi-k2.6`、`kimi-k2.5` 默认关闭，`kimi-k2.7-code` 仅思考；月之暗面部署的 `kimi/kimi-k3`、`kimi/kimi-k3.1-pro`（含 highspeed）、`kimi/kimi-k2.7-code`（含 highspeed）**都是仅思考**。DeepSeek：百炼部署的 `deepseek-v4.1-flash`、`deepseek-v4-pro` 混合、默认开启，蒸馏的 r1 仅思考；硅基流动和快手万擎（`vanchin/`）部署的默认关闭，r1 仅思考。GLM：`glm-5.3` 仅思考，`glm-5.2`、`glm-5.1`、`glm-5` 混合、默认开启。MiniMax：`MiniMax/MiniMax-M4`、`MiniMax-M3.1-Flash` 仅思考，可用 `reasoning_effort` 调 low / medium / high / xhigh / max；`MiniMax/MiniMax-M3` 用 `thinking` 参数（adaptive 或 disabled）。Stepfun 三个仅思考；Ling、Xing 混合、默认开启 |
+| 和 12-09 实测对得上的 | `qwen3.8-flash`、`qwen3.5-27b`、`kimi-k3`、`deepseek-v4.1-flash` 默认开启、可关；`qwen-plus` 默认关闭。对不上或文档没说的：`glm-5.3` 文档说仅思考，实测的取值表是 low / high / max，关没关没有问过（下午问了：关不掉） |
+
+端点在 2026-12-10 下午是怎么答的：
+
+| 事项 | 结果 |
+| --- | --- |
+| 目录 | `GET /compatible-mode/v1/models` 要带密钥，197 个条目，只有 `id`、`object`、`created`、`owned_by`（都是 `system`）。逐个发一句"Reply with exactly: hi"：**88 个应答 chat**；40 个第三方 id（`MiniMax/`、`ZHIPU/`、`kimi/`、`stepfun/`、`vanchin/`、`Xing/`、`antdigital/`、`xiaomi/`、`unisound/`）是 400 `The product is not activated`；实时语音、生图、向量、重排、翻译和早已下线的 qwen1.5 系列各有各的拒绝（400、403、404、500）；`qwen-max-1201` 是 429 |
+| 输出上限 | 拒绝超限值时端点自己说范围：`Range of max_tokens should be [1, 131072]`（qwen3.8-flash）、`[1, 32768]`（qwen-plus）、`[1, 1048576]`（kimi-k3）。八个模型什么都不校验，一千万和零都收：kimi-k3.1-pro、deepseek-v4-pro、deepseek-v4-flash-0731、qwen4-max、qwen4-35b-a3b、glm-5、glm-5.1。`deepseek-v4.1-flash`（含 `-1017`）和 `deepseek-v4-pro-0813` 只在零上被拒，说的是 `[1, 393216]`，与文档一致。`kimi-k3.1-pro` 在零上说的是 `[1, 2000]`，不是上限，取 models.dev 的 1048576。三个角色模型一千万时说 `[1, 131072]`，真发这个值却被拒：`qwen-flash-character` 是 `[1, 4096]`，另两个是 `[1, 32768]`——经内核跑第一遍时才发现 |
+| 取值（乱填时端点的话） | Qwen 3.5–3.8、Kimi K2.5、K2.6、K3、qwen3-vl-plus：`none` 到 `max`；`deepseek-v4.1-flash` 多一个 `ultra`；`deepseek-v4-pro`、`deepseek-v4-flash-0731`、`glm-5.3`、`glm-5.3-prime`、`glm-5.4` 没有 `none`；qwen4 两个多一个 `off`，而且 `off` 关得掉。qwen-plus 一族、qwen-flash 一族、qwen-mt、qwen-long、qwen-max、qwen3-coder-flash、gui-plus、qwen3.5 的 omni 不读这个字段 |
+| 关闭思考 | `reasoning_effort: none` 关得掉的是取值表里有 `none`、又默认思考的那 38 个。`thinking: {"type": "disabled"}` 和 `enable_thinking: false` 在 Qwen、DeepSeek、Kimi 上都关得掉，包括没有 `none` 的 `deepseek-v4-pro`、`deepseek-v4-flash-0731`；读 `thinking` 对象的模型乱填 type 得到 `'type' must be in ["enabled", "disabled", "auto"]`。只能思考的模型：glm-5.3、glm-5.3-prime、glm-5.4、kimi-k2.7-code 三种写法都照常思考；qwen3.8-2.4t-a95b、qwen3.7-max-preview、qwen3.7-max-2026-05-17、MiniMax-M2.5 是 400 `The value of the enable_thinking parameter is restricted to True.` |
+| 默认不思考的 | qwen-plus 一族（`qwen-plus-2025-01-25`、`-2025-04-28`、`-2025-11-05` 连 `enable_thinking: true` 也不思考）、qwen-flash 一族、kimi-k2.5、kimi-k2.6、gui-plus、qwen-mt、qwen-long、qwen-max、qwen3-coder-flash、qwen3.5 的 omni、角色和 OCR 模型、tongyi 三个。其中读 `reasoning_effort` 的只有 kimi-k2.5、kimi-k2.6、qwen3-vl-plus 和几个 OCR、GUI 模型，档位原样发就思考 |
+| `thinking_budget: 50` | 多数思考模型正好不超过 50 个推理 token（Qwen、Kimi K2、GLM、deepseek-v4-pro）；kimi-k3、kimi-k3.1-pro 是 400 `Parameter thinking_budget is not supported.`；`gui-plus-2026-02-26` 乱填档位得到 `The thinking_budget parameter must be a positive integer and not greater than 0` |
+| 图像 | 一张 64×64 的纯色 PNG，47 个答出 Red（Qwen 3.5–3.8 的多数、qwen4 两个、Kimi、DeepSeek V4.1 Flash 两个、qwen-vl-ocr、gui-plus、omni）。文本模型（deepseek-v4-pro 一族、MiniMax-M2.5、qwen3.8-2.4t-a95b、qwen-plus、qwen-flash、qwen3-coder-flash）是 200 但没有答出颜色；GLM 5.1–5.4、qwen3.7-max 一族、qwen-mt、qwen-long、角色模型是 400。没有答出颜色的都不声明图像 |
+| 经内核 | `presets` 检查：86 个条目各经 `AgentRuntime` 问一次，82 行写法各问一次。第一遍 166 过、11 败：三个角色模型的 `max_tokens` 被拒（见上），`qwen-deep-research-2025-12-15` 回复里没有 `choices`，`qwen-deep-search-planning` 回空，`tongyi-xiaomi-analysis-flash` 开思考后回空。改完重跑 168 项全过 |
+| 花费 | 百炼按量计费。这一轮约 1900 个请求，每个提示和输出都很小；没有查余额，实际花了多少没有量 |
+
+**DeepSeek 官方、Moonshot（Kimi）的条目**，2026-12-10 晚。这一轮**没有在线核对**：维护者说图像、文档输入这类问题查官网文档就行，不为它花密钥。条目里的数值和开关都是 12-09 的实测（见上面两张表）；输入模态读的是文档，读到的页面记在下表里，端点没有被问到。经内核的 `presets` 检查已经写好，用替身端点离线干跑了五个场景，对着真端点还没有跑过。
+
+| 事项 | 文档怎么说（2026-12-10 读） |
+| --- | --- |
+| DeepSeek 的页面 | `api-docs.deepseek.com` 的模型与价格（`/zh-cn/quick_start/pricing`）、Chat Completions API（`/zh-cn/api/create-chat-completion`）、获取模型列表（`/zh-cn/api/list-models`）、图像理解、文件解析、Files API、思考模式（`/zh-cn/guides/` 下的 `vision`、`document_parsing`、`files_api`、`thinking_mode`）、更新日志（`/zh-cn/updates`）。每个页面地址后加 `.md` 可以直接取 Markdown |
+| DeepSeek 的模型 | `deepseek-flash` 是 DeepSeek-V4.1-Flash-1017，`deepseek-v4-pro` 是 DeepSeek-V4-Pro-0813；上下文 1M，最大输出 384K；图像理解一栏：flash 支持，v4-pro 不支持。`GET /models` 的示例每个模型带 `input_modalities`（flash `["text", "image"]`，v4-pro `["text"]`） |
+| DeepSeek 的 `max_tokens` | 取值 1 到 384K（393216）；不设时非思考模式默认 8K，思考模式默认 64K（`reasoning_effort` 为 `max` 时 128K）；输入加输出的总长受上下文长度限制 |
+| DeepSeek 的 `reasoning_effort` | `none` / `low` / `high` / `max`；为兼容旧软件，minimal 映射为 low，medium、xhigh 映射为 high，ultra 映射为 max；默认 high。端点 12-09 的 422 列的是八个原值，两边相容 |
+| DeepSeek 的图像 | `image_url` 块，`url` 是 http(s) 网址（最多 8192 字符）或 base64 data URL；JPEG、PNG、GIF、WebP，按文件内容判断格式；可选 `detail`（low 把图缩到 512×512，high、original、auto 保留原图）；每张图最多 1024 个 token。图片可以出现在 user、system、tool 消息里，assistant 消息里是 400 |
+| DeepSeek 的文档 | 两步：上传到 Files API（`POST /files`，`purpose` 取 `text_recognition` 只取文字，或 `rich_layout_recognition` 连图一起给模型；每 1,000 页 1.5 元；纯文本、表格、电子书用 `user_data`，不计费），再在对话的 user 消息里用 `{"type": "file", "file_id": "file-api-..."}` 引用。只有 `deepseek-flash`。"需要解析的文档只能通过 `file_id` 引用，不支持在请求中直接传入文件内容或文件的 URL"；以 `user_data` 上传 PDF、Word、PowerPoint 是 400 |
+| DeepSeek 的旧名 | 更新日志：`deepseek-v4-flash`、`deepseek-v4-flash-vision-exp` 仍可调用，请求路由到 V4.1 Flash；`deepseek-chat`、`deepseek-reasoner` 说好 2026-07-24 停用（12-09 实测仍能调，由 `deepseek-flash` 应答） |
+| Moonshot 的页面 | `platform.kimi.com/docs`（`platform.moonshot.cn/docs` 是同一套）：模型列表、模型参数参考、Chat Completions API、列出模型、配置 Kimi 视觉模型、思考模型、Kimi K3 与 K3.1 Pro 的快速开始、文件问答、上传文件。`llms.txt` 是全部页面的索引，地址后加 `.md` 取 Markdown |
+| Moonshot 的模型 | 多模态模型：`kimi-k3.1-pro`、`kimi-k3.1-pro-highspeed`、`kimi-k3`。`kimi-k2.7-code`、`kimi-k2.7-code-highspeed`、`kimi-k2.6`：已停止向新注册用户提供，11 月 1 日前注册的用户仍可继续使用，预计 2026 年 12 月底全面下线 |
+| Moonshot 的输入模态 | 视觉指南：`kimi-k3.1-pro` 和 `kimi-k3` 支持文本、图片与视频输入。总览：K3、K2.7 Code 和 K2.6 均支持文本、图片与视频输入。`GET /v1/models` 的每个模型带 `context_length`、`supports_image_in`、`supports_video_in`、`supports_reasoning` |
+| Moonshot 的图像 | `image_url` 块，`url` 是 base64 data URL 或 `ms://<file-id>`（上传时 `purpose="image"`），"不支持公网图片 URL"；jpeg、png、gif、webp、bmp、heic、heif，SVG 不支持；`content` 必须是对象数组，不能是序列化成字符串的数组 |
+| Moonshot 的视频 | `video_url` 块，`ms://<file-id>`（上传时 `purpose="video"`）或 base64 data URL；mp4、mpeg、mov、avi、flv、mpg、webm、wmv、3gpp |
+| Moonshot 的输出上限 | K3 系列（含 `kimi-k3.1-pro-highspeed`）`max_completion_tokens` 默认 131072、最大可设 1048576；输入 token 与它之和超过上下文窗口时，API 按剩余空间自动调低本次的生成上限并继续处理。多步工具调用建议 `max_tokens >= 16000`。K2 两个模型的默认值和上限没有写 |
+| Moonshot 的参数（模型参数参考） | K3 系列：上下文 1M，`thinking` 不支持，`reasoning_effort` 取 low、high、max（默认 max）。`kimi-k2.7-code`（含高速版）：256K，`thinking.type` 只接受 `enabled`，`reasoning_effort` 不支持。`kimi-k2.6`：256K，默认开启思考，`thinking.type: disabled` 关闭，`reasoning_effort` 不支持。`kimi-k2.7-code` 和 `kimi-k2.6` 传 `required` 会报错。三类的 `temperature`、`top_p`、`n` 和两个 penalty 都是固定值 |
+| Moonshot 的文档问答 | 上传（`purpose="file-extract"`，支持 pdf、doc、txt 等）→ 取抽取成的 Markdown 文本 → 以 system 消息放进请求。"请将文件内容放置在 prompt 中，而不是文件的 `file_id`"；图片不再支持内容抽取 |
+
+和 12-09 实测对不上的地方，条目和 notes 都以实测为准，文档的说法记在条目前的注释里：Kimi 的 K3 系列文档说"不支持 `thinking`"、K3.1 Pro 的思维链"关不了"，实测 `thinking.type: disabled` 与 `reasoning_effort: none` 都关得掉；`kimi-k2.6` 文档说"不支持 `reasoning_effort`"，实测 `reasoning_effort: none` 关得掉。K3 系列 `tool_choice: required` 文档列为可用，与实测一致。
+
+没验证的：两个端点上的图像输入（条目的模态来自文档和目录的示例）；DeepSeek 的 `max_tokens: 393216` 这个值本身没有被发过（端点只在拒绝超限值时说过范围，文档给的是同一个范围）；Moonshot 的 `supports_image_in` / `supports_video_in` 在 12-09 那个账号目录里的取值（接口文档列了这两个字段，当时的记录没有抄它们）；经内核的 `presets` 检查在两家端点上的实际运行——有密钥时跑 `python examples/verify_vendors.py deepseek --only presets --only catalog`，`moonshot_cn` 同一条命令。
+
 **第 11 节的状态**：V1–V3（DeepSeek）、V4、V5（百炼）和 V6–V8（OpenCode）已核对。V9、V10 没有密钥、未核对；0.6 节有它们在 LiteLLM 里的做法，可以当作待核对的假设。
 
 ### 0.6 关于 LiteLLM
@@ -256,47 +446,57 @@
 | DeepSeek 官方 | `reasoning_effort` 同时发顶层字段和 `thinking: {"type":"enabled"}`；历史缺推理时自动补一个 | V2、V3 |
 | 百炼 | 只透传顶层 `reasoning_effort`，不映射 `enable_thinking`，传 `thinking` 报不支持 | V4、V5 |
 | 智谱 | `reasoning_content` 与 `thinking` 原样透传，不补 | V9 |
-| Moonshot | 缺推理时补；悄悄丢掉 `temperature` | — |
+| Moonshot | 缺推理时补；悄悄丢掉 `temperature` | 没有编号；12-09 已核对，见 0.5 |
 | OpenRouter | `reasoning` 与 `reasoning_details` 原样回传；加 `http-referer`、`x-title` 头 | V10 |
 
 其中 DeepSeek 一行已于 12-09 核对，结果见 0.5：这家端点对"历史缺推理"分两种情形，它自己生成过的轮自己补回，补不回才 400；前端在没有链的轮上补空串就够。LiteLLM 补的是什么，没有核对。
 
 百炼一行也于 12-09 核对（百炼），结果见 0.5：`reasoning_effort` 确实是原样透传，前端也这么做，不映射 `enable_thinking`；但"传 `thinking` 报不支持"不成立，`qwen-plus` 收下 `thinking: {"type": "enabled"}` 之后照样不思考，是忽略，不是报错。V4 的答案是：没有模型要求回传，Kimi K3 读得到发回去的链，`qwen-plus` 丢弃它。LiteLLM 那个没关的 #53133 是不是因此就不成立，没有核对。
 
-**等维护者决定**：
+Moonshot 一行（前端 `moonshot_cn`）也于 12-09 核对，结果见 0.5。"悄悄丢掉 `temperature`"背后的事实成立：端点只接受 1.0（`kimi-k2.6` 关闭思考时 0.6），别的值是 400；前端没有照 LiteLLM 的做法丢掉它，而是原样转发，让端点的 400 到达宿主（见 0.2 和下面第 14 项）。"缺推理时补"在这里用不上：没有任何模型要求回传，前端只发内核自己的链，不编造。LiteLLM 补的是什么，没有核对。
 
-1. 是否采纳上面的参考方式，并据此缩减第 4、6 批的范围，只为实际会配置的厂商做。
-2. Go 订阅下的费用口径。网关的 `usage.cost` 是 0，所以内核现在对 Go 调用记账为 0，`max_cost` 不起作用。候选是网关的 `opencode.allowance`（实际从套餐扣的数），或 `list_cost`（价目表估算，LiteLLM 用的）。
+**等维护者决定**（v0.3.1 发版后核对过一遍：下面每一项都还没有定，除了第 8 项已经按现状发出去；第 12–15 项是 Moonshot 那一轮加的。12-10：第 4 项已定并实施，第 6、11、15 项有了地方放但数值未核对，见各条末尾）：
+
+1. 是否采纳上面的参考方式，并据此缩减第 6 批的范围（第 4 批已经做完），只为实际会配置的厂商做。
+2. Go 订阅下的费用口径。网关的 `usage.cost` 是 0，所以内核现在对 Go 调用记账为 0，`max_cost` 不起作用。候选是网关的 `opencode.allowance`（实际从套餐扣的数），或 `list_cost`（价目表估算，LiteLLM 用的）。v0.3.1 是带着现状发布的；下一次动 `opencode_go.py` 之前定。
 3. 是否修 `anthropic.py` 的 `_finalize`，让自适应思考下也丢掉 `temperature`。在线核对到了 400，现有降级阶梯能恢复，但会多付一次 400。现有测试没有相反的断言。
-4. OpenCode 上原生是 Messages 的模型（qwen、minimax）默认走 chat 由网关转换，还是另外提供指定原生路径的办法。现在可以用 `base_url` 钉住协议。
-5. `deepseek` 预设的 `transport` 要不要现在就指向前端 `deepseek`。按 0.9 节第 4 步，已有预设改指向前端名是第 6 批的事，所以预设默认仍走 `chat` 兜底前端，`notes` 里写了工具循环要显式设 `transport="deepseek"`。提前改只是一行，代价是已有配置的线上请求会变：带 `tools` 时多出 `reasoning_content`。
-6. DeepSeek 的模型目录（两个模型都是 1M 上下文、384K 最大输出）要不要进预设的 `context_window_by_model`。没有它，内核的中途裁剪仍按字符估计。本批没有加。
+4. OpenCode 上原生是 Messages 的模型（qwen、minimax）默认走 chat 由网关转换，还是另外提供指定原生路径的办法。现在可以用 `base_url` 钉住协议。（**12-10 已定并实施**：加了 `LLMConfig.protocol`，预设条目或宿主都可以按模型点名，见 0.2"预设改向"。五个条目写的仍是前端原来验证过的走法；qwen、minimax 要不要改走原生路径，没有核对。12-10 下午核对过并改走了原生路径，见 0.2 末尾。）
+5. `deepseek` 预设的 `transport` 要不要现在就指向前端 `deepseek`。按 0.9 节第 4 步，已有预设改指向前端名是第 6 批的事，所以预设默认仍走 `chat` 兜底前端，`notes` 里写了工具循环要显式设 `transport="deepseek"`。提前改只是一行，代价是已有配置的线上请求会变：带 `tools` 时多出 `reasoning_content`。v0.3.1 里它仍指向 `chat`。
+6. DeepSeek 的模型目录（两个模型都是 1M 上下文、384K 最大输出）要不要进预设的 `context_window_by_model`。没有它，内核的中途裁剪仍按字符估计。本批没有加。（12-10：模型条目现在能放 `context_window`，但这两个模型的条目没有写，数值也没有核对。12-10 晚：写进条目了——上下文 1048576、输出上限 393216，都是 12-09 实测的目录值，端点拒绝超限值时说的也是这个数；`deepseek` 预设下这两个模型由此按 token 裁剪，每个请求带 `max_tokens: 393216`，见 0.2 末尾。）
 7. 内核字段要不要按 OpenCode 的说法改名。OpenCode Go 对客户端只要求两样：用**自己的 user agent** 标识自己（如 `my-coding-agent/1.0`），每个会话带一个稳定的 **session ID**（`x-opencode-session`）。内核里 `session_id`（`LLMConfig.session_id`；一次运行没给时用 `run_id` 兜底）已经是会话标识，也已经进了 OpenCode 的请求头；客户端身份由 OpenCode 前端自动发 `User-Agent: lithe/<版本>`（宿主可用 `default_headers` 覆盖）；`user_id` 只做存储的租户隔离，从不上线路。`run_id` 与 `session_id` 是两个层次（一次运行 / 一段会话），`user_id` 和"agent"无关。改名要动存储键、CLI 和宿主，建议保留现在的名字；这层对应 12-09 已写进 `AgentContext` 的说明。
-7. 百炼的名字 `dashscope_beijing` 是否合适（百炼）。计划里写的是 `dashscope`；按 0.9 节的口径和 OpenCode Go 的先例，名字只说核对过的端点，所以带了 `beijing`。要是维护者要 `dashscope`，改名涉及模块、类名、注册表键、预设、样本文件名、测试 id 和核对脚本的厂商参数，都是机械替换，改完要用新名字把在线核对再跑一遍。
-8. `qwen` 预设要不要现在就指向 `dashscope_beijing`，或者干脆删掉、只留 `dashscope_beijing`（百炼）。两个预设的默认地址相同，`qwen` 仍走 `chat` 兜底前端。对 Qwen 模型，两个前端发出的请求逐字节相同（有测试守着），所以改指向只影响在百炼上用 Kimi K3 的配置：工具循环里会多出 `reasoning_content`。
-9. 宿主要不要能经 `extra_body` 的 `preserve_thinking` 让 Qwen 也回传推理链（百炼）。实测发回去的链在 `qwen3.8-flash`、`qwen4-max`、`qwen3.5-27b` 上本来就读得到，`preserve_thinking` 设不设 token 数都一样；百炼文档对 Qwen 的建议是不要带。前端现在对 Qwen 一律不回传，宿主没有办法越过它。本批没有做。
-10. 百炼的模型要不要进预设的 `context_window_by_model`，同第 6 项（百炼）。没有核对各模型的窗口，本批没有加。
+8. 百炼的名字 `dashscope_beijing`（百炼）。计划里写的是 `dashscope`；按 0.9 节的口径和 OpenCode Go 的先例，名字只说核对过的端点，所以带了 `beijing`。**v0.3.1 已经以这个名字发布**，提交说明里写的也是 DashScope's Beijing region，所以现在的问题是"保留，还是改名"。保留就什么都不用做。要改回 `dashscope` 的话：改名涉及模块、类名、注册表键、预设、样本文件名、测试 id 和核对脚本的厂商参数，都是机械替换；但 `transport="dashscope_beijing"` 已经随 0.3.1 发出去了，已经写了它的配置会失效，旧名字得在注册表里留一个别名；改完要用新名字把在线核对再跑一遍。
+9. `qwen` 预设要不要现在就指向 `dashscope_beijing`，或者干脆删掉、只留 `dashscope_beijing`（百炼）。两个预设的默认地址相同，`qwen` 仍走 `chat` 兜底前端，v0.3.1 里也是这样。对 Qwen 模型，两个前端发出的请求逐字节相同（有测试守着），所以改指向只影响在百炼上用 Kimi K3 的配置：工具循环里会多出 `reasoning_content`。
+10. 宿主要不要能经 `extra_body` 的 `preserve_thinking` 让 Qwen 也回传推理链（百炼）。实测发回去的链在 `qwen3.8-flash`、`qwen4-max`、`qwen3.5-27b` 上本来就读得到，`preserve_thinking` 设不设 token 数都一样；百炼文档对 Qwen 的建议是不要带。前端现在对 Qwen 一律不回传，宿主没有办法越过它。本批没有做。
+11. 百炼的模型要不要进预设的 `context_window_by_model`，同第 6 项（百炼）。（12-10 下午做完了：条目按模型写，46 个有上下文长度，来源是 models.dev，见 0.2 和 0.5。剩下的是带日期的快照——models.dev 没有它们，文档的每个模型页里有，文档站有反爬，要补只能人工对着文档抄。）
+12. `moonshot` 预设要不要现在就指向 `moonshot_cn`，或者删掉、只留 `moonshot_cn`（Moonshot）。两个预设的默认地址相同，`moonshot` 仍走 `chat` 兜底前端。改指向只影响线上请求里多出的 `reasoning_content`（计入输入 token）；端点不要求也不拒绝。
+13. Moonshot 的回传规则要不要从端点级改成模型表（Moonshot）。现在是端点级：目录里五个模型实测一致，所以没有表，以后新增的模型也会被回传。要按百炼的先例只写核对过的模型，就是加一张前缀表（`kimi-k3`、`kimi-k2.7-code`、`kimi-k2.6`），表外模型不回传。
+14. `temperature` 这类被端点写死的采样参数，前端要不要替宿主丢掉（Moonshot）。现在是原样转发：宿主设了 `temperature` 就会收到端点的 400。LiteLLM 是悄悄丢掉。要丢的话是一行加一条测试，代价是宿主不知道自己的设置没有生效。
+15. Moonshot 的模型要不要进预设的 `context_window_by_model`，同第 6 项（Moonshot）。目录里有：K3 系列 1048576，K2 系列 262144。本批没有加。（12-10：同第 6 项，条目能放，没有写。12-10 晚：上下文长度写进了五个条目；输出上限没有写，原因和改法见 0.2 末尾。）
+16. 预设改向之后的事（12-10）。（a）Go 上目录里的输出上限认不认——**12-10 下午已核对**：26 个模型都接受，条目都写了，Go 上的 Claude 模型离开了 4096 的下限。（b）逐模型的写法表——**Go 上能调用的模型都已核对并写进条目**。（c）条目从各平台的目录生成——表已分成目录那张和核对过的那张，`examples/opencode_catalog.py` 能读目录、打印行、报告差异；**快照多久刷新一次仍没有定**。另外两件也要维护者定：（d）其它平台（DeepSeek、百炼、Moonshot，即第 6、11、15 项）的条目要不要照 Go 的做法逐个核对后写入（百炼已于 12-10 下午做完；DeepSeek、Moonshot 于 12-10 晚写完，数值用 12-09 的实测、输入模态读官方文档，没有再向端点问。都见 0.2 末尾和 0.5 末尾）；（e）lithe-cli 的推理档位选择器现在固定是 off / minimal / low / medium / high，要不要改成读内核的 `effort_levels`（Go 上 qwen3.8-flash 的档位是 low / medium / high / xhigh / max，claude 多一档 off）。
 
 （原第 5 项"名字是否也带 Go、预设默认根地址是否改为 Go"已于 12-09 定下并实施，见 0.2 节。）
 
 ### 0.7 接手顺序
 
-1. **可以马上做的**：0.6 节的决定，现在是十项，第 7–10 项是百炼那边加的。其中第 2 项（Go 的费用口径）会改到 `opencode_go.py` 的用量取法，最好在第 5 批发版前定；第 5 项（`deepseek` 预设指向谁）和第 8 项（`qwen` 预设指向谁）各只有一行。
-2. **有密钥才能做的**：第 4 批的两家都做完了。还要密钥才能做的只剩百炼的其余部分（百炼）：别的地域、北京地域的业务空间专属域名、月之暗面部署的 Kimi（要先在控制台开通）。做法照 0.9 节。
+1. **可以马上做的**：0.6 节的决定，现在是十六项（第 16 项是 12-10 加的，第 4 项已于 12-10 定下），第 12–15 项是 Moonshot 那一轮加的。第 7 项是 v0.3.1 的提交里新加的（内核字段要不要改名），第 8–11 项是百炼的，其中第 8 项已经按现状发布。第 2 项（Go 的费用口径）会改到 `opencode_go.py` 的用量取法，v0.3.1 已带着现状发布，下一次动那个文件之前定；第 5 项（`deepseek` 预设指向谁）和第 9 项（`qwen` 预设指向谁）各只有一行，定了就可以并进第 6 批。
+2. **有密钥才能做的**：第 6 批的另外两家薄前端，`zai.py`、`openrouter.py`（V9、V10），要先有各家的密钥核对才能入库；`moonshot` 的已经以 `moonshot_cn` 的名字做完（只核对了中国大陆平台，国际平台 `api.moonshot.ai` 没有核对）；百炼的其余部分（百炼）也一样：别的地域、北京地域的业务空间专属域名、月之暗面部署的 Kimi（要先在控制台开通）。做法照 0.9 节。
 3. **不必做的**：不必为每一家厂商都取密钥。只为实际会配置的厂商做；缺密钥的那家先不做，它的端点继续走 `transport="chat"` 的兜底前端。一家的密钥不能代替别家的密钥：OpenCode 的密钥核对的是网关的行为，不是各家官方端点的。
-4. **第 6、7 批**按原计划，分别依赖第 4 批和第 6 批。第 6 批的"预设改指向前端名"多了一个对象：`deepseek` 预设现在仍指向 `chat`。
-5. **发版**：维护者定了 0.3.1（0.3.0 这个号以前可能有过、已被删掉）。第 4 批的两家随它提交、推送并在 GitHub 发布；发版前记得重装 lithe-cli 虚拟环境里的内核副本。
+4. **第 6、7 批**按原计划，第 6 批依赖的第 4 批已经做完。第 6 批里"预设改指向前端名"现在有三个现成的对象：`deepseek`、`qwen` 和 `moonshot` 三个预设仍指向 `chat`，而它们的前端已经在注册表里（等 0.6 节第 5、9、12 项）；`zai`、`openrouter` 的薄前端要先核对才能入库，`moonshot` 的已经做完。其余内容照第 9 节：删掉 `apply_preset` 里往 `extra_body["thinking"]` 塞对象的变通写法，Anthropic 的三张表迁入 `anthropic.py`。第 7 批依赖第 6 批。（12-10：变通写法已删，由写法表取代；三张表不迁，6.6 节"预设变薄"作废，见 0.2"预设改向"。）
+5. **发版**：v0.3.1 已经发了（提交 `edb0025`，标签 `v0.3.1`，GitHub 发布页是 2026-12-09 11:17 +0800）。维护者定的是 0.3.1，不是 7.5 节建议的 0.3.0：0.3.0 这个号以前可能有过、已被删掉。**还没做的一件事**：lithe-cli 虚拟环境里装的内核副本仍是 0.2.3（12-09 下午查的），系统 site-packages 里的也是 0.2.3。做第 7 批之前要重装成 0.3.1，否则 CLI 的测试跑的还是旧内核；第 6 批发版之后同样要再重装一次。（12-10：没有重装，虚拟环境里仍是 0.2.3 副本；那一轮 CLI 的测试是用 `PYTHONPATH` 指向工作区内核跑的，见 0.8。）（12-10 晚：v0.4.0 已发，标签 `v0.4.0` 触发 `publish.yml` 发布到 PyPI，发布前 `scripts/check_release.py` 在两个 job 里各校验一次 wheel 和 sdist 的元数据。lithe-cli 的虚拟环境和系统 site-packages 仍是 0.2.3，做第 7 批之前重装成 0.4.0。）
+6. **预设改向之后（12-10）**，按先后：(a) 有密钥时在 Go 上问三件事——**已做（12-10 下午）**：输出上限、各模型的思考开关和档位、图像和文档都核对过了，条目写成 26 个，见 0.5 末尾；再动 Go 的条目之前，先用 `examples/verify_vendors.py opencode_go` 跑一遍 `presets` 那一组。(b) 生成脚本有了雏形：`examples/opencode_catalog.py` 读目录、打印表的行、报告差异；快照多久刷新一次要维护者定。(c) 百炼已经照 Go 的做法做完（12-10 下午，见第 7 项）；DeepSeek、Moonshot（Kimi）的条目**没做**。建议做，而且不需要新的密钥：要写的内容 12-09 都核对过——DeepSeek 两个条目：上下文 1048576、输出上限 393216、`off` 是 `reasoning_effort: none`；Kimi 五个条目：K3 两个上下文 1048576、K2 三个 262144，K3 两个和 `kimi-k2.6` 的 `off` 是 `reasoning_effort: none`，`kimi-k2.7-code` 两个关不掉，输出上限不写。动手之前先看维护者 12-10 晚的那条消息：问的是"对于 DeepSeek、kimi 我们是否需要进行如下的修改"，清单没有贴进来，要先要来逐条对照。另外 DeepSeek 的条目会让每个请求带上 `max_tokens: 393216`，先问维护者要不要。简短交接在 `docs/handoff-2026-12-10.md`（0.6 第 16 项 d）。**12-10 晚已做**：维护者说不用找清单、照先例做，图像和文档输入查官方文档；条目、检查、测试都写完了（见 0.2 末尾和 0.5 末尾）。再动这两张表之前，有密钥时先跑 `python examples/verify_vendors.py deepseek --only presets --only catalog`，`moonshot_cn` 是同一条命令（Moonshot 的 `--model` 只认 K3 两个，给了就只问它们的条目；K2 的条目只在目录还列着时才问）。 (d) lithe-cli：推理档位选择器要不要改成读 `effort_levels`（0.6 第 16 项 e）；F7 表单里还没有 transport 这一项，现在只能手写档案或用 `--transport`。(e) 第 7 批的其余内容照旧（会话标识存进会话的 meta、`models_request` 按前端的认证方式取模型列表）。
+7. **百炼的条目已做完（12-10 下午）**。再动百炼的条目之前先跑 `python examples/verify_vendors.py dashscope_beijing --only presets`（168 项，几分钟，按量计费）。还剩三件：(a) 带厂商前缀的第三方 id（`kimi/`、`vanchin/`、`MiniMax/`、`ZHIPU/`、`stepfun/` 等 40 个）这个账号没有开通，开通之后照 0.9 的办法逐个问，再写条目；(b) 带日期的快照没有上下文长度，要补就对着我读不了的文档页人工抄；(c) 一批模型的输出上限端点不校验，条目取的是 models.dev，文档改了要跟着改。
 
 ### 0.8 环境与注意事项
 
 - 仓库里的 `.venv` 是 Linux 布局，在这台 Windows 机器上不可用，用的是系统 Python 3.10.8。
-- site-packages 里装着 lithe 的非可编辑副本（0.2.3）。测试必须在仓库根目录用 `python -m pytest` 跑，才能测到工作区的代码。
+- site-packages 里装着 lithe 的非可编辑副本（0.2.3；v0.3.1、v0.4.0 发版后都没有重装）。测试必须在仓库根目录用 `python -m pytest` 跑，才能测到工作区的代码。
 - 密钥只经进程环境变量注入，没有写进任何文件；`tests/samples_opencode_go.json` 只含响应体。12-08 和 12-09 提供密钥的对话记录里都留着 key，建议更换。
 - 核对期间 Go 的三项额度始终显示 0%。
 - 临时目录 `%TEMP%\kilo` 下有：12-08 的探测脚本和日志（`opencode-recon\`，已固化进 `examples/verify_vendors.py`，可以删）；装了 litellm 的虚拟环境（`litellm-venv\`，354 MB）；12-09 改动前的工作区备份（`lithe-backup-20261209\`）和 v0.2.3 的导出（`lithe-023-export\`）。它们都不持久，也不在仓库里；事实已记录在 0.5 和 0.6。
 - PowerShell 5.1 的 `>` 重定向写出的是 UTF-16，重录指纹或样本时让 Python 自己写文件。
 - 在线核对脚本的用法：`python examples/verify_vendors.py opencode_go` 跑全部；`--only gate` 只跑发版门槛；`--skip cache` 跳过 33.8k token 的缓存探测；`--record tests/samples_opencode_go.json` 重录样本。密钥取自 `OPENCODE_API_KEY`，根地址取自 `OPENCODE_ROOT`（默认 Go）。
-- 做第 7 批之前记得：lithe-cli 的虚拟环境里装的是内核的副本，改完内核要重装。
+- 做第 7 批之前记得：lithe-cli 的虚拟环境里装的是内核的副本，改完内核要重装。12-09 下午查过：那里仍是 0.2.3（`lithe-cli` 自己是 0.4.3），要重装成 0.4.0（v0.4.0 发版后仍未重装）。
+- 发版之后（12-09 下午）在 `edb0025` 的干净检出上把四条检查又跑了一遍：`ruff check .`、`mypy`、`python examples/minimal_host.py` 通过，`pytest` 是 1180 通过、0 失败、2 跳过。在线核对没有重跑：百炼的前端在最后一次在线核对之后没有再改过；各家最后一次在线核对的结果在 0.5。
 - DeepSeek 的密钥（12-09）同样只经进程环境变量注入，没有写进任何文件；`tests/samples_deepseek.json` 只有响应体，录完之后查过不含密钥。提供密钥的那条消息里留着 key，建议更换。
 - DeepSeek 这个账号的余额开始是 CNY 1.90，全部做完是 CNY 1.55，一共花了 CNY 0.35。探测五轮约 230 个请求，CNY 0.07；完整跑一遍核对（80 项，约 82 个请求）大约 CNY 0.05，pro 占大头。余额接口有延迟，单次的花费只能估。开发时用 `--model deepseek-flash` 只在 flash 上跑。计价分时段：工作日北京时间 9–12 点、14–18 点是高峰，价格加倍；12-09 的核对都在高峰里。
 - 核对脚本的 DeepSeek 用法：`python examples/verify_vendors.py deepseek` 全跑；`--only gate` 只跑发版门槛；`--only replay --model deepseek-flash` 只在一个模型上核对回传规则；`--record tests/samples_deepseek.json` 重录样本；`--skip cache` 跳过 1150 token 的缓存探测。密钥取自 `DEEPSEEK_API_KEY`，根地址取自 `DEEPSEEK_ROOT`（默认官方根地址）。
@@ -307,6 +507,22 @@
 - 核对脚本的百炼用法：`python examples/verify_vendors.py dashscope_beijing` 全跑；`--only gate` 只跑发版门槛；`--skip cache` 跳过隐式缓存的探测（同一个请求发三次，每次隔 8 秒）；`--record tests/samples_dashscope_beijing.json` 重录样本。密钥取自 `DASHSCOPE_API_KEY`，根地址取自 `DASHSCOPE_ROOT`（默认北京地域的共享域名）。
 - 并行这件事，百炼那边的记录（12-09）：两边合在一起之后四条检查跑过，结果在 0.1。两边都改到的文件是 `vendors/__init__.py`、`examples/verify_vendors.py`、`bundles/providers.py`、`tests/_conformance.py`、`README.md`、`CHANGELOG.md` 和本文档，各自都用定点替换，没有互相覆盖。核对脚本里百炼一段的常量和函数用 `DASH_`、`dash_` 前缀，DeepSeek 一段用 `DS_`、`ds_`；百炼一段不调用 DeepSeek 一段的任何名字。
 - 临时目录 `%TEMP%\kilo\dashscope-recon\` 下有：九轮探测的脚本（`dsprobe.py`、`probe0.py`–`probe7.py`，另有读文档用的 `docgrep.py`）和三遍核对的输出（`run1.log`、`run3.log`）。它们都不持久，也不在仓库里；事实已记录在 0.5。
+- Moonshot 的密钥（12-09 下午）同样只经进程环境变量注入，没有写进任何文件；`tests/samples_moonshot_cn.json` 只有响应体，录完之后查过不含密钥，也不含组织、项目、密钥的名字。提供密钥的那条消息里留着 key，建议更换。
+- Moonshot 账号的余额开始是 CNY 12.68606（全是代金券，现金 0），本轮做完时是 CNY 6.38424，一共花了 CNY 6.30。探测九轮约 300 个请求；核对和门槛一共跑了六遍（三遍完整、两遍只跑门槛、一遍只跑缓存）。余额接口有延迟，单轮的花费只能估；按默认强度跑 `kimi-k3.1-pro` 的流式工具循环是最大的一笔。
+
+- 核对脚本的 Moonshot 用法：`python examples/verify_vendors.py moonshot_cn` 全跑（按每分钟 3 个请求的步调，约半小时）；`--model kimi-k3` 只问一个模型；`--only gate` 只跑发版门槛；`--record tests/samples_moonshot_cn.json` 重录样本；环境变量 `MOONSHOT_RPM` 调高步调（账号档位高的时候）。密钥取自 `MOONSHOT_API_KEY`，根地址取自 `MOONSHOT_ROOT`（默认中国大陆的根地址）。
+- 这一轮也是并行的（Moonshot）：本轮开始后，另一个对话在 14:56 修订了本文档的第 0 节，此后没有再动别的文件。本轮对本文档的增补建立在那次修订之上，都用定点替换；`providers.py`、`vendors/__init__.py`、`examples/verify_vendors.py`、`tests/_conformance.py`、`README.md`、`CHANGELOG.md` 本轮都改了，另一个对话没有碰。
+- 临时目录 `%TEMP%\kilo\kimi-recon\` 下有：九轮探测的脚本和日志（`recon0.py`–`recon7.py`、`recon2b.py`、`recon*.log`）、核对脚本的运行器 `run_verify.py`（让 Python 自己写 UTF-8 的日志）和各遍核对的输出（`verify-run*.log`）。它们都不持久，也不在仓库里；事实已记录在 0.5。
+- 12-10 读目录用的脚本在 `%TEMP%\kilo\probe_presets\`（`probe.py`、`catalogs.py`、`catalogs2.py`、`catalogs3.py`）：只读 OpenCode 的公开模型目录（`https://opencode.ai/inference/go/v1/models` 和按量根地址的同一个接口）和 models.dev（`https://models.dev/api.json`），不需要密钥，没有发起推理。它们不持久，也不在仓库里；数字记在 0.2。
+- 12-10 跑 lithe-cli 的测试没有重装内核：在 PowerShell 里先设 `$env:PYTHONPATH = "I:\Lithe\lithe"`，再调用它虚拟环境里的 python，内核就解析到工作区的那一份（`mypy` 同理设 `MYPYPATH`）；去掉这两个变量，用的就是它自己装的 0.2.3 副本。两遍都跑了，结果见 0.2 末尾。内核发版之后仍要按 0.7 第 5 项重装。
+- 12-10 下午的探测脚本仍在 `%TEMP%\kilo\probe_presets\`：`go.py` 是公共函数，`go0*.py` 读目录，`go1.py` 试探，`go2.py` 是 540 个请求的粗探（结果在 `stage2.json` 和 `stage2.txt`），`go3*.py` 补问图像和文档，`go6.py` 是新检查的干跑。密钥只经环境变量 `OPENCODE_API_KEY` 传入，输出里用正则打了码，没有写进任何文件。这些脚本不持久、不在仓库里；结论都写进了 0.5 和预设的条目。
+- OpenCode Go 的在线核对可以只跑一组：`python examples/verify_vendors.py opencode_go --only presets`（名字见 `--help`）。`presets` 那一组每次问 26 个模型共 76 次运行，`preset-gate` 另有 14 次工具循环，花额度比原有 13 组多得多，按需跑。
+- OpenCode 的密钥是维护者在对话里给的，因此也出现在这次对话的命令行里。要不要换一把，由维护者定。
+- 12-10 中午读百炼文档用的脚本在同一个目录：`modelsdev_dashscope.py` 读 models.dev（快照在 `models_dev.json`），`dashdocs*.py` 读文档页，`dash0.py` 是百炼条目检查的离线干跑（替身端点）。文档站有反爬：连续抓了几十页之后，先前一页正常的地址也返回 JS 挑战页，这次就这样被挡住过，之后没有再抓。
+- 百炼在线核对读的环境变量是 `DASHSCOPE_API_KEY`，根地址默认北京地域（`DASHSCOPE_ROOT` 可改）。密钥按地域绑定：核对 `dashscope_beijing` 要北京地域的。
+- 百炼的探测脚本在同一个目录：`dash.py` 是公共函数，`dash1.py` 列目录并分出对话模型，`dash2.py` 试探，`dash3.py` 是 88 个模型的粗探（结果在 `dash_matrix.json`），`emit_dashscope.py` 把结果读成两张表，`splice_dashscope.py`、`fix_tuple.py`、`fix_rows.py`、`correct_dashscope.py` 把表写进 `providers.py`。models.dev 的快照在 `models_dev_alibaba-cn.json`。密钥只经环境变量传入，输出里打了码，没有写进任何文件。
+- 12-10 晚的 DeepSeek、Kimi 条目没有用密钥。两家的官方文档都能直接取 Markdown：DeepSeek 每个页面地址后加 `.md`（如 `https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md`），Moonshot 的 `https://platform.kimi.com/docs/llms.txt` 列出全部页面、同样加 `.md`（`platform.moonshot.cn/docs/...` 是同一套）。读到的页面和事实记在 0.5 末尾。
+- DeepSeek、Kimi 条目检查的离线干跑在同一个目录：`ds_ms0.py`，用替身端点把核对脚本的 `presets`、`catalog` 两组过了五个场景（目录照旧、目录多出模型且上限和模态变了、K2 下线加 `--model kimi-k3`、引擎过载回一次 429、目录里没有模态字段）。它不改任何仓库里的文件，不持久。
 
 ### 0.9 加下一家厂商的步骤
 
@@ -343,6 +559,18 @@
 - 文档会落后于端点（百炼）。文档说 `qwen3.5-27b` 非流式思考会报错，实测不会；文档说 `preserve_thinking` 控制模型读不读历史推理，实测设不设 token 数都一样。写进前端的每一条都要有实测的依据，文档只用来知道该问什么。
 - 密钥的形状本身就是线索（百炼）。这把密钥以 `sk-ws-` 开头、只在北京的根地址上有效，所以前端叫 `dashscope_beijing`。到另一个地域的根地址上试一次（一个 401）就把地域钉死了，比读文档便宜。
 - "回传被读到"要看 `prompt_tokens` 的差，不看回答像不像记得（百炼）。同一段历史，带链和不带链各发一次，输入 token 多出来的那部分就是链；四个 Qwen、两个 Kimi、两个 DeepSeek 模型都是这样比的，伪造的链也照数不误。
+- 限速本身就是第一个发现（Moonshot）。第二轮探测才发了几组请求就全是 429：这个账号每个模型每分钟只许 3 个请求，429 带 `Retry-After`。探测脚本和核对脚本都得按模型排队；换一个档位更高的账号只是快，排队的代码不会错。
+- 检查代码也会漏发字段（Moonshot）。第一遍核对里"指定工具的 `tool_choice`"在两个 K3 模型上都是 200，原因在检查：请求体里根本没有放 `tool_choice`。探测时问过、得到过 400，写成检查时却漏了；重跑那一组才对上。写检查时对照探测脚本的请求体逐字段看一遍。
+- 200 不等于没问题，这一回是 `reasoning_effort`（Moonshot）。目录写的是 `low`、`high`、`max`，别的取值不报错，照常思考。拼错的强度不会在任何地方暴露；能关掉思考的 `none` 反而是目录没列的。
+- 文档说不支持的参数，可能只是不打算让你用（Moonshot）。K3 系列的文档写"不支持 `thinking`"，实测它就是开关：`disabled` 关、`enabled` 开。
+- 两个开关给得互相矛盾时，不要急着写规则（Moonshot）。`thinking: disabled` 配 `reasoning_effort: low`，六次都是关；`thinking: enabled` 配 `reasoning_effort: none`，六次里五次是开、一次是关。前者写成了判定，后者只记录。
+- 输出上限包含推理 token（Moonshot）。默认强度下把上限设成 8、24、48，两个 K3 模型的回复全是 `finish_reason=length`、正文为空、没有工具调用。写进了预设 notes：设 `max_tokens` 之前先给思考留地方。
+- 一条规则落在哪一层，看模型之间是否一致（Moonshot）。百炼的模型之间不一致，所以是模型表；Moonshot 目录里的五个模型完全一致，所以是端点级的规则。先问"分模型吗"，再决定表的形状。
+- 429 的正文可能带着账号（Moonshot）。限速的报错里有组织、项目、密钥的名字。核对脚本的 `red()` 要把这些也划掉，正则要照顾 JSON 转义（密钥名字外面是 `\u003c`、`\u003e`，不是尖括号）。
+- 余额接口有延迟（Moonshot）。两轮之间没有任何请求，余额却少了 0.24；一轮跑完前后余额可以一样。单轮的花费只能估。
+- 文档能回答的先问文档（DeepSeek、Kimi 的条目）。要发到线路上的字段，仍然只写端点应答过的形状；"模型收不收图像"这种不上线路的事实，目录接口自己的字段（DeepSeek 的 `input_modalities`、Moonshot 的 `supports_image_in` / `supports_video_in`）和平台指南就是平台自己的说法，读到了就可以写，来源写明，再让 `catalog` 检查在有密钥时对着端点核一遍。先例里为这件事给每个模型发一张纯色图，花的是密钥和几十个请求。
+- 文档给的输入形状要和内核的方言对得上才能声明（DeepSeek、Kimi 的条目）。两家都能"上传文件再问答"，但都不是内核现有的方言：DeepSeek 的 `file` 块是平的 `file_id`，PDF 要用 `text_recognition` 上传（`user_data` 是 400），内核的 `files-api` 发的是嵌套的 `file.file_id`、`purpose=user_data`；Moonshot 是把抽取出的文本放进提示词，对话里没有文档块。条目只写内核真能发出去的东西，其余写进 notes。
+- 文档和端点各说各的，要分开记（DeepSeek、Kimi 的条目）。这一轮里两边不一致的地方有四处：K3 系列的 `thinking`（文档说不支持，实测是开关）、`kimi-k2.6` 的 `reasoning_effort`（文档说不支持，实测 `none` 关得掉）、`deepseek-chat` 和 `deepseek-reasoner`（文档说已停用，实测仍能调）、DeepSeek 的 `reasoning_effort` 取值（端点列八个原值，文档列四个加映射）。写进条目的是实测，文档的说法记在旁边——哪天端点照文档收紧了，查得到是哪一条。
 
 ---
 

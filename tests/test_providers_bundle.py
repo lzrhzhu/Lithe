@@ -2,10 +2,13 @@
 Pure data + pure logic; no I/O anywhere."""
 from __future__ import annotations
 
+import copy
+
 import pytest
 
 from lithe.bundles.providers import (
-    PRESETS, apply_preset, get_preset, known_providers,
+    PRESETS, _table_problems, apply_preset, effort_levels, get_preset,
+    known_providers,
 )
 
 
@@ -161,3 +164,442 @@ def test_apply_preset_feeds_llmconfig():
     assert cfg.model == "glm-4.6"
     assert cfg.base_url == "https://open.bigmodel.cn/api/paas/v4"
     assert cfg.transport == "chat"
+
+
+# --- the platform's table of its models -----------------------------------------
+
+
+@pytest.fixture
+def demo():
+    """One preset with one model entry: a platform whose one model differs
+    from it in protocol, limits, dialect and the shape of its thinking
+    switch. Gone again whatever the test does."""
+    PRESETS["demo"] = {
+        "base_url": "https://demo.example/v1",
+        "transport": "chat",
+        "document_format": "none",
+        "extra_body": {"session": "platform",
+                       "thinking": {"type": "enabled", "budget_tokens": 1024}},
+        "models": {
+            "m-fixed": {
+                "protocol": "messages",
+                "context_window": 200000,
+                "max_tokens": 8000,
+                "document_format": "inline-file",
+                "reasoning_replay": False,
+                "extra_body": {"session": "model", "top_p": 0.9},
+                "input": ("text", "image"),
+                "thinking": {
+                    "off": {"reasoning_effort": "none",
+                            "extra_body": {"enable_thinking": False}},
+                    "medium": {"reasoning_effort": None,
+                               "extra_body": {"thinking": {"type": "adaptive",
+                                                           "budget_tokens": None}}},
+                },
+            },
+        },
+    }
+    try:
+        yield "demo"
+    finally:
+        del PRESETS["demo"]
+
+
+def test_the_model_entry_lays_its_fields_over_the_platform_for_its_model_alone(demo):
+    """条目按模型 id 整体匹配，它的字段盖在平台字段之上；表外模型只拿到平台字段。"""
+    mine = apply_preset(demo, model="m-fixed", api_key="k")
+    assert mine["protocol"] == "messages" and mine["context_window"] == 200000
+    assert mine["max_tokens"] == 8000 and mine["document_format"] == "inline-file"
+    assert mine["reasoning_replay"] is False
+    # a dict over a dict, key by key: the model's ``session`` wins and the
+    # platform's ``thinking`` object stays
+    assert mine["extra_body"] == {"session": "model", "top_p": 0.9,
+                                  "thinking": {"type": "enabled", "budget_tokens": 1024}}
+    # the platform's own fields stand underneath
+    assert mine["transport"] == "chat" and mine["base_url"] == "https://demo.example/v1"
+    for model in ("m-other", "m-fixed-pro", "M-FIXED"):
+        other = apply_preset(demo, model=model, api_key="k")
+        assert not {"protocol", "context_window", "max_tokens",
+                    "reasoning_replay"} & set(other), model
+        assert other["document_format"] == "none"
+        assert other["extra_body"] == {"session": "platform",
+                                       "thinking": {"type": "enabled", "budget_tokens": 1024}}
+
+
+def test_an_effort_row_asks_for_the_level_in_the_model_s_own_spelling(demo):
+    """宿主给的是内核的中性档位；写法表把它换成这个模型在这一平台上的写法。
+    写法表里点名了 reasoning_effort 时以它为准：改写（off 说成 none），或去掉
+    （None：这个模型用别的字段表达）。表里没有的档位原样透传。"""
+    off = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="off")
+    assert off["reasoning_effort"] == "none"
+    assert off["extra_body"]["enable_thinking"] is False
+
+    medium = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="medium")
+    assert "reasoning_effort" not in medium
+    # the row's None took the platform's budget off; its type replaced the platform's
+    assert medium["extra_body"]["thinking"] == {"type": "adaptive"}
+
+    unknown = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="xhigh")
+    assert unknown["reasoning_effort"] == "xhigh"
+    assert unknown["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert "enable_thinking" not in unknown["extra_body"]
+
+
+def test_the_host_wins_over_the_model_entry_and_its_effort_row(demo):
+    kwargs = apply_preset(demo, model="m-fixed", api_key="k", protocol="chat",
+                          context_window=1000, max_tokens=None,
+                          reasoning_effort="medium",
+                          extra_body={"thinking": {"type": "enabled"}})
+    assert kwargs["protocol"] == "chat" and kwargs["context_window"] == 1000
+    assert kwargs["max_tokens"] == 8000          # None is "not set"
+    assert kwargs["extra_body"]["thinking"] == {"type": "enabled"}
+    host = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="off",
+                        extra_body={"enable_thinking": True})
+    assert host["extra_body"]["enable_thinking"] is True
+
+
+def test_applying_a_preset_writes_into_no_table_and_into_no_argument(demo):
+    """结果里的字典不与预设共用任何一个：宿主改了自己那份，预设和下次的结果
+    都不变；宿主传进来的字典也不会被结果引用。"""
+    before = copy.deepcopy(PRESETS[demo])
+    given = {"a": {"b": 1}}
+    kwargs = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="off",
+                          extra_body=given)
+    kwargs["extra_body"]["thinking"]["type"] = "disabled"
+    kwargs["extra_body"]["session"] = "mutated"
+    kwargs["extra_body"]["a"]["b"] = 2
+    kwargs.pop("protocol")
+    assert PRESETS[demo] == before and given == {"a": {"b": 1}}
+    again = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="off")
+    assert again["protocol"] == "messages"
+    assert again["extra_body"]["session"] == "model"
+    assert again["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+
+
+def test_nothing_that_is_not_a_config_field_reaches_the_result():
+    for provider in known_providers():
+        assert "models" not in get_preset(provider), provider
+    kwargs = apply_preset("opencode_go", model="deepseek-v4.1-flash", api_key="k",
+                          reasoning_effort="off")
+    assert not {"models", "input", "thinking", "notes"} & set(kwargs)
+
+
+def test_a_misspelt_key_in_the_table_is_named():
+    """表里的键只能是这个模块读的那些：拼错的键在导入时就被点名，而不是让
+    某个模型悄悄少了一个默认值。"""
+    assert _table_problems(PRESETS) == []
+    assert _table_problems({"good": {"base_url": "u", "models": {
+        "m": {"protocol": "chat", "input": ["text", "pdf"],
+              "thinking": {"low": {"reasoning_effort": "low"}}}}}}) == []
+    bad = {"p": {"base_url": "u", "transportt": "chat", "models": {
+        "m": {"protcol": "chat", "protocol": "grpc", "input": ["telepathy"],
+              "thinkng": {}, "thinking": {"low": ["low"], "high": {"efort": "high"}}}}}}
+    joined = " ".join(_table_problems(bad))
+    for named in ("transportt", "protcol", "protocol='grpc'", "input=['telepathy']",
+                  "thinkng", "thinking['low']", "thinking['high']", "efort"):
+        assert named in joined, named
+
+
+def test_the_protocol_reaches_llmconfig_and_a_wrong_one_is_refused():
+    """条目的 protocol 成为 LLMConfig.protocol：多协议网关上这个模型走的那条
+    路径。拼错的值在构造时就报错。"""
+    from lithe import LLMConfig
+
+    cfg = LLMConfig(**apply_preset("opencode_go", model="gpt-6-luna", api_key="k"))
+    assert cfg.protocol == "responses" and cfg.context_window == 1050000
+    assert LLMConfig(model="m", base_url="u", api_key="k").protocol is None
+    with pytest.raises(ValueError, match="protocol"):
+        LLMConfig(model="m", base_url="u", api_key="k", protocol="grpc")
+
+
+def test_the_opencode_go_rows_are_the_shapes_the_gateway_answered():
+    """Go 的写法行只写 2026-12-10 实测被应答的形状：chat 路径上多数模型关闭思考
+    就是 reasoning_effort: none（off 说成 none）；deepseek-v4.1-flash 和 longcat-2.5
+    不认这个值，关的是 thinking.type；Messages 路径上关也是 thinking.type，要档位
+    是 adaptive 模式，等级照常经 output_config.effort 传。"""
+    off = apply_preset("opencode_go", model="deepseek-v4.1-flash", api_key="k",
+                       reasoning_effort="off")
+    assert off["extra_body"] == {"thinking": {"type": "disabled"}}
+    assert "reasoning_effort" not in off
+    said = apply_preset("opencode_go", model="kimi-k3", api_key="k",
+                        reasoning_effort="off")
+    assert said["reasoning_effort"] == "none" and "extra_body" not in said
+    low = apply_preset("opencode_go", model="claude-haiku-5-5", api_key="k",
+                       reasoning_effort="low")
+    assert low["extra_body"] == {"thinking": {"type": "adaptive"}}
+    assert low["reasoning_effort"] == "low"
+    # a level no row names is the host's word, passed as given
+    assert "extra_body" not in apply_preset(
+        "opencode_go", model="claude-haiku-5-5", api_key="k", reasoning_effort="minimal")
+
+
+def test_every_opencode_go_entry_is_the_catalog_s_line_plus_what_was_asked():
+    """Go 的条目是两张表读在一起：目录的一行（原生路径、上下文、输出上限、输入
+    模态）就是条目的这四个字段，逐个模型对得上；核对过的行只多出写法表和文档
+    方言，不多出别的。"""
+    from lithe import LLMConfig
+    from lithe.bundles.providers import _GO_CATALOG, _GO_CHECKED
+
+    models = PRESETS["opencode_go"]["models"]
+    assert sorted(models) == sorted(_GO_CATALOG)
+    assert set(_GO_CHECKED) <= set(_GO_CATALOG)
+    for model, (protocol, window, output, modalities) in _GO_CATALOG.items():
+        entry = models[model]
+        assert {k: entry[k] for k in ("protocol", "context_window", "max_tokens", "input")} == {
+            "protocol": protocol, "context_window": window, "max_tokens": output,
+            "input": modalities}, model
+        assert not set(entry) - {"protocol", "context_window", "max_tokens", "input",
+                                 "thinking", "document_format"}, model
+        assert not (set(entry) & {"thinking", "document_format"}) - set(
+            _GO_CHECKED.get(model) or {}), model
+        # every entry is a runnable configuration
+        cfg = LLMConfig(**apply_preset("opencode_go", model=model, api_key="k"))
+        assert (cfg.protocol, cfg.context_window, cfg.max_tokens) == (protocol, window, output)
+    assert len(models) >= 20
+
+
+def test_the_output_limit_is_the_default_and_the_host_s_still_wins():
+    """条目的 max_tokens 是目录的输出上限：宿主没设时发它，设了以宿主为准。"""
+    for model in PRESETS["opencode_go"]["models"]:
+        assert apply_preset("opencode_go", model=model, api_key="k")["max_tokens"], model
+        assert apply_preset("opencode_go", model=model, api_key="k",
+                            max_tokens=512)["max_tokens"] == 512, model
+
+
+def test_an_off_row_is_written_where_thinking_was_switched_off():
+    """off 一档只写在实测关掉了思考的模型上，按路径是两种写法；关不了的、默认就
+    不思考的没有这一档，宿主的 off 原样交给端点自己去说。"""
+    models = PRESETS["opencode_go"]["models"]
+    switched_off = {
+        "claude-haiku-5-5", "qwen3.8-flash", "qwen3.8-max", "qwen3.7-plus", "qwen4-max",
+        "gpt-5.6-luna", "gpt-6-luna", "deepseek-v4.1-flash", "deepseek-v4-pro",
+        "glm-5.3", "glm-5.3-flash", "kimi-k3", "kimi-k3.1-pro", "mimo-v2.6-pro",
+        "hy4", "hy4-flash", "step-5", "longcat-2.5", "gemini-4-argon",
+    }
+    assert {m for m in models if "off" in (models[m].get("thinking") or {})} == switched_off
+    for model in switched_off:
+        row = apply_preset("opencode_go", model=model, api_key="k", reasoning_effort="off")
+        if models[model]["protocol"] == "messages" or model in (
+                "deepseek-v4.1-flash", "longcat-2.5"):
+            assert row["extra_body"]["thinking"] == {"type": "disabled"}, model
+            assert "reasoning_effort" not in row, model
+        else:
+            assert row["reasoning_effort"] == "none", model
+            assert "thinking" not in row.get("extra_body", {}), model
+    for model in set(models) - switched_off:
+        asked = apply_preset("opencode_go", model=model, api_key="k",
+                             reasoning_effort="off")
+        assert asked["reasoning_effort"] == "off", model
+
+
+def test_a_pdf_is_named_only_where_one_was_read():
+    """文档方言只写在实测读过一页 PDF 的条目上；平台默认仍是 none——不是每个
+    模型都收文档块（kimi-k3 是 400），Go 也没有 /files 上传。"""
+    models = PRESETS["opencode_go"]["models"]
+    assert {m for m in models if models[m].get("document_format")} == {
+        "claude-haiku-5-5", "gpt-5.6-luna", "gpt-6-luna", "gemini-4-argon"}
+    for model in models:
+        assert apply_preset("opencode_go", model=model, api_key="k")[
+            "document_format"] == models[model].get("document_format", "none"), model
+    assert get_preset("opencode_go")["document_format"] == "none"
+
+
+def test_an_input_the_endpoint_did_not_read_is_not_declared():
+    """longcat-2.5：目录说收图像，四张纯色图都认错，条目里不替它声明图像。其余
+    条目的模态照目录。"""
+    models = PRESETS["opencode_go"]["models"]
+    assert "image" not in models["longcat-2.5"]["input"]
+    assert all("text" in entry["input"] for entry in models.values())
+
+
+def test_the_catalog_reader_makes_the_table_s_lines():
+    """`examples/opencode_catalog.py` 把目录条目读成表里的一行：原生路径、上下文、
+    输出上限、输入模态（同类的 MIME 类型合成一个）；不是对话的、原生接口不在这三种
+    协议上的不读。"""
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "examples" / "opencode_catalog.py"
+    spec = importlib.util.spec_from_file_location("opencode_catalog", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    item = {"id": "m", "type": "chat", "recommended_api": "chat-completions",
+            "limit": {"context": 1000, "output": 50},
+            "modalities": {"input": ["text", "image/png", "image/jpeg", "application/pdf",
+                                     "audio/wav", "video/mp4"]}}
+    line = ("chat", 1000, 50, ("text", "image", "pdf", "audio", "video"))
+    assert module.catalog_line(item) == ("m", line)
+    assert module.spelled(line) == '("chat", 1000, 50, ("text", "image", "pdf", "audio", "video"))'
+    assert module.catalog_line({**item, "type": "embedding"}) is None
+    assert module.catalog_line({**item, "recommended_api": "interactions"}) is None
+
+
+def test_the_dashscope_entries_are_what_the_endpoint_was_asked():
+    """百炼的条目是两张表读在一起：能应答 chat 的 88 个模型各一行（输出上限是端点自己
+    说的，上下文有来源才写，图像只在读出来过时声明），核对过的行是思考的写法。端点只有
+    chat 一条路径，条目不写协议；只能思考的模型没有 off。"""
+    from lithe.bundles.providers import _DASHSCOPE_BEIJING_CATALOG, _DASHSCOPE_BEIJING_CHECKED
+
+    models = PRESETS["dashscope_beijing"]["models"]
+    assert sorted(models) == sorted(_DASHSCOPE_BEIJING_CATALOG)
+    assert set(_DASHSCOPE_BEIJING_CHECKED) <= set(models)
+    assert len(models) >= 80
+    for model, (window, output, modalities) in _DASHSCOPE_BEIJING_CATALOG.items():
+        entry = models[model]
+        assert "protocol" not in entry, model
+        assert entry["input"] == modalities and "text" in modalities, model
+        assert entry.get("context_window") == window, model
+        assert entry.get("max_tokens") == output, model
+    # off in the model's own word where it has it
+    for model in ("qwen3.8-flash", "kimi-k3", "deepseek-v4.1-flash", "qwen4-max", "glm-5.2"):
+        off = apply_preset("dashscope_beijing", model=model, api_key="k",
+                           reasoning_effort="off")
+        assert off["reasoning_effort"] == "none", model
+        assert off["transport"] == "dashscope_beijing"
+        assert off["max_tokens"] == _DASHSCOPE_BEIJING_CATALOG[model][1], model
+    # off as the thinking object where the model has no ``none``
+    off = apply_preset("dashscope_beijing", model="deepseek-v4-pro", api_key="k",
+                       reasoning_effort="off")
+    assert "reasoning_effort" not in off
+    assert off["extra_body"] == {"thinking": {"type": "disabled"}}
+    # thinking-only models: no row, and the host's word passes as given
+    for model in ("glm-5.3", "glm-5.4", "kimi-k2.7-code", "qwen3.8-2.4t-a95b",
+                  "qwen3.7-max-preview", "qwen3.7-max-2026-05-17"):
+        assert "thinking" not in models[model], model
+    # qwen-plus thinks only when asked and reads no effort field
+    for level in ("minimal", "low", "medium", "high", "xhigh", "max"):
+        asked_for = apply_preset("dashscope_beijing", model="qwen-plus", api_key="k",
+                                 reasoning_effort=level)
+        assert "reasoning_effort" not in asked_for, level
+        assert asked_for["extra_body"] == {"enable_thinking": True}, level
+    plain = apply_preset("dashscope_beijing", model="qwen-plus", api_key="k")
+    assert "extra_body" not in plain and plain["document_format"] == "none"
+    assert effort_levels("dashscope_beijing", "qwen3.8-flash") == ("off",)
+    assert effort_levels("dashscope_beijing", "qwen-plus") == (
+        "high", "low", "max", "medium", "minimal", "xhigh")
+
+
+def test_the_deepseek_entries_are_the_catalog_s_line_plus_what_was_asked():
+    """DeepSeek 官方的条目是两张表读在一起：目录的两个模型各一行，上下文和输出上限都是
+    目录说的（端点拒绝超限的 max_tokens 时说的也是这个数），输入模态取目录的
+    input_modalities——文档里印着的样子（deepseek-flash 收图像，deepseek-v4-pro 不收），
+    没有向端点问过；核对过的只有 off 一档，是模型自己的 reasoning_effort: none。
+    端点只有 chat 一条路径，条目不写协议，也不声明文档方言（文档走 Files API 加
+    file_id，内核没有对应的方言）。"""
+    from lithe import LLMConfig
+    from lithe.bundles.providers import _DEEPSEEK_CATALOG, _DEEPSEEK_CHECKED
+
+    models = PRESETS["deepseek"]["models"]
+    assert sorted(models) == sorted(_DEEPSEEK_CATALOG) == ["deepseek-flash", "deepseek-v4-pro"]
+    assert set(_DEEPSEEK_CHECKED) == set(models)
+    assert {model: modalities for model, (_, _, modalities) in _DEEPSEEK_CATALOG.items()} == {
+        "deepseek-flash": ("text", "image"), "deepseek-v4-pro": ("text",)}
+    for model, (window, output, modalities) in _DEEPSEEK_CATALOG.items():
+        entry = models[model]
+        assert not set(entry) - {"context_window", "max_tokens", "input", "thinking"}, model
+        assert entry["input"] == modalities and "text" in modalities, model
+        assert "protocol" not in entry and "document_format" not in entry, model
+        cfg = LLMConfig(**apply_preset("deepseek", model=model, api_key="k"))
+        assert (cfg.context_window, cfg.max_tokens) == (window, output), model
+        assert cfg.document_format == "none", model
+        # the output limit is inside the range the endpoint takes: [1, 393216]
+        assert 0 < output <= 393216, model
+        # the entry's limit is a default: the host's own still wins
+        assert apply_preset("deepseek", model=model, api_key="k",
+                            max_tokens=512)["max_tokens"] == 512, model
+    for model in models:
+        off = apply_preset("deepseek", model=model, api_key="k", reasoning_effort="off")
+        assert off["reasoning_effort"] == "none" and "extra_body" not in off, model
+        assert off["max_tokens"] == 393216, model
+        assert effort_levels("deepseek", model) == ("off",), model
+    # a level no row names is the host's word, passed as given
+    assert apply_preset("deepseek", model="deepseek-flash", api_key="k",
+                        reasoning_effort="xhigh")["reasoning_effort"] == "xhigh"
+    # the preset still names the fallback frontend: pointing it at its own
+    # frontend is another decision
+    assert get_preset("deepseek")["transport"] == "chat"
+    # an id the endpoint answers with deepseek-flash has no entry: the host's
+    # word goes as given, and the endpoint's own 422 names what it takes
+    alias = apply_preset("deepseek", model="deepseek-chat", api_key="k", reasoning_effort="off")
+    assert not {"context_window", "max_tokens"} & set(alias)
+    assert alias["reasoning_effort"] == "off"
+    notes = PRESETS["deepseek"]["notes"]
+    assert "393216" in notes and "input_modalities" in notes and "没有向端点问过" in notes
+
+
+def test_the_moonshot_cn_entries_are_the_catalog_s_line_plus_what_was_asked():
+    """Kimi 开放平台（中国大陆）的条目是两张表读在一起：目录的五个模型各一行，上下文长度
+    取目录；输出上限不写（端点自己不说上限：默认 131072、不校验，设小了会被思考用完）；
+    输入模态取文档——五个模型都收文本、图像、视频，没有向端点问过。
+    off 一档只写在关得掉的三个模型上，是模型自己的 reasoning_effort: none；
+    kimi-k2.7-code 两个关不掉，宿主的 off 原样交给端点。"""
+    from lithe import LLMConfig
+    from lithe.bundles.providers import _MOONSHOT_CN_CATALOG, _MOONSHOT_CN_CHECKED
+
+    models = PRESETS["moonshot_cn"]["models"]
+    assert sorted(models) == sorted(_MOONSHOT_CN_CATALOG)
+    assert set(_MOONSHOT_CN_CHECKED) <= set(models)
+    assert {model: (window, output) for model, (window, output, _) in _MOONSHOT_CN_CATALOG.items()} == {
+        "kimi-k3": (1048576, None), "kimi-k3.1-pro": (1048576, None),
+        "kimi-k2.6": (262144, None), "kimi-k2.7-code": (262144, None),
+        "kimi-k2.7-code-highspeed": (262144, None)}
+    for model, (window, output, modalities) in _MOONSHOT_CN_CATALOG.items():
+        entry = models[model]
+        assert not set(entry) - {"context_window", "input", "thinking"}, model
+        assert entry["input"] == modalities == ("text", "image", "video"), model
+        assert "protocol" not in entry and "document_format" not in entry, model
+        cfg = LLMConfig(**apply_preset("moonshot_cn", model=model, api_key="k"))
+        assert (cfg.context_window, cfg.max_tokens) == (window, output), model
+        assert cfg.max_tokens is None and cfg.transport == "moonshot_cn", model
+        assert cfg.document_format == "none", model
+    switched_off = {"kimi-k3", "kimi-k3.1-pro", "kimi-k2.6"}
+    assert {m for m in models if "off" in (models[m].get("thinking") or {})} == switched_off
+    for model in switched_off:
+        off = apply_preset("moonshot_cn", model=model, api_key="k", reasoning_effort="off")
+        assert off["reasoning_effort"] == "none" and "extra_body" not in off, model
+        assert "max_tokens" not in off, model
+        assert effort_levels("moonshot_cn", model) == ("off",), model
+    for model in ("kimi-k2.7-code", "kimi-k2.7-code-highspeed"):
+        assert "thinking" not in models[model], model
+        assert apply_preset("moonshot_cn", model=model, api_key="k",
+                            reasoning_effort="off")["reasoning_effort"] == "off", model
+    # the older preset is not this platform's table: an entry is never shared
+    assert "models" not in PRESETS["moonshot"]
+    assert "262144" in PRESETS["moonshot_cn"]["notes"]
+    # the modalities say where they come from, since no endpoint was asked
+    assert "没有向端点问过" in PRESETS["moonshot_cn"]["notes"]
+
+
+def test_the_shared_rows_are_never_written_through():
+    """写法表的行是几张表共用的对象：宿主的覆盖改不到它，预设表读前读后一个样。"""
+    before = copy.deepcopy(PRESETS)
+    kwargs = apply_preset("opencode_go", model="qwen3.8-flash", api_key="k",
+                          reasoning_effort="low",
+                          extra_body={"thinking": {"type": "enabled"}})
+    assert kwargs["extra_body"]["thinking"] == {"type": "enabled"}
+    kwargs["extra_body"]["thinking"]["budget_tokens"] = 1
+    again = apply_preset("opencode_go", model="qwen3.8-flash", api_key="k",
+                         reasoning_effort="low")
+    assert again["extra_body"] == {"thinking": {"type": "adaptive"}}
+    assert PRESETS == before
+
+
+def test_effort_levels_names_what_a_host_may_ask_for(demo):
+    """宿主问"这个模型能要哪几档"：写法表的键。没有条目也没有族规则的模型是空的，
+    它接受什么由端点自己说。"""
+    assert effort_levels(demo, "m-fixed") == ("medium", "off")
+    assert effort_levels("opencode_go", "deepseek-v4.1-flash") == ("off",)
+    assert effort_levels("opencode_go", "claude-haiku-5-5") == (
+        "high", "low", "max", "medium", "off", "xhigh")
+    # thinks only when asked: every level, no off to write
+    assert effort_levels("opencode_go", "minimax-m3") == (
+        "high", "low", "max", "medium", "xhigh")
+    # levels taken as the kernel spells them, and no way found to switch off
+    assert effort_levels("opencode_go", "glm-5.4") == ()
+    assert effort_levels("opencode_go", "a-model-no-entry-names") == ()
+    assert effort_levels("zai", "glm-4.6") == ()
+    # a family the preset lists as taking the adaptive mode only: that mode's levels
+    assert effort_levels("anthropic", "claude-sonnet-5-20260115") == (
+        "high", "low", "max", "medium", "xhigh")
+    with pytest.raises(ValueError, match="openai"):
+        effort_levels("nonexistent", "m")

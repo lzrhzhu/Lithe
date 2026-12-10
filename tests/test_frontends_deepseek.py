@@ -13,9 +13,11 @@ frontend's alone, which no protocol states:
   probed: a 400 is raised as it came;
 - a stream asks for its usage up front and is read by the codec;
 - address and auth, and no session on the wire;
-- through the runtime: ``transport="deepseek"`` resolves, and a tool loop
+- through the runtime: ``transport="deepseek"`` resolves, a tool loop
   completes on an endpoint that holds the rule — where the generic fallback,
-  which never sends a chain back, is refused.
+  which never sends a chain back, is refused — and the preset's entry
+  reaches the wire (the catalog's output limit as ``max_tokens``, ``off``
+  said as the model's own ``reasoning_effort: "none"``).
 
 Nothing here touches the network: ``httpx.MockTransport`` answers each
 request, and an endpoint that holds the endpoint's rule answers strictly.
@@ -546,6 +548,43 @@ def test_the_preset_s_address_is_the_frontend_s():
     cfg = LLMConfig(**kwargs)
     assert cfg.base_url == BASE_URL and cfg.model == "deepseek-flash"
     assert isinstance(make_transport(cfg.transport), DeepSeekTransport)
+
+
+@BOTH
+async def test_through_the_runtime_the_preset_s_entry_reaches_the_wire(stream):
+    """条目经预设到达线路：目录的输出上限作为 max_tokens，off 一档说成模型自己的
+    reasoning_effort: none。预设默认的兜底前端和厂商前端发的都是协议自己的请求字段，
+    两个走法一样；宿主自己设的 max_tokens 仍然优先。"""
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append(body)
+        # as the endpoint answers: no chain once thinking is off
+        message = {"role": "assistant", "content": "ok"}
+        if body.get("reasoning_effort") != "none":
+            message["reasoning_content"] = "a chain"
+        return _streamed(message) if body.get("stream") else _plain(message)
+
+    for transport in ("deepseek", "chat"):
+        # (the effort asked for, the host's own limit or none, what goes out)
+        for effort, own, expected in ((None, None, None), ("off", None, "none"), ("off", 512, "none")):
+            kwargs = apply_preset("deepseek", model="deepseek-flash", api_key="k",
+                                  transport=transport, stream=stream,
+                                  reasoning_effort=effort, max_tokens=own)
+            before = len(seen)
+            registry, stats = _registry(), RunStats()
+            async with mock_client(handler) as client:
+                rt = AgentRuntime(registry, LLMConfig(**kwargs), http_client=client)
+                async for _ in rt.run(AgentContext(run_id="run-1", user_id="u"),
+                                      [{"role": "user", "content": "hi"}], [], stats=stats):
+                    pass
+            assert stats.status == "done", stats.error
+            assert len(seen) == before + 1, (transport, effort, own)
+            request = seen[-1]
+            assert request["model"] == "deepseek-flash", (transport, effort, own)
+            assert request["max_tokens"] == (393216 if own is None else own), (transport, effort, own)
+            assert request.get("reasoning_effort") == expected, (transport, effort, own)
 
 
 async def test_the_client_function_is_looked_up_where_a_test_can_stand_in(monkeypatch):

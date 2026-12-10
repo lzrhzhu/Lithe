@@ -7,14 +7,18 @@ data-URL block + text), (c) the (hash, question, detail) answer cache, and
 All VLM calls are faked; no network."""
 from __future__ import annotations
 
+import json
 import struct
 from pathlib import Path
 
+import httpx
 import pytest
 
 from lithe import AgentContext, LLMConfig, ToolRegistry
 from lithe.bundles.images import probe_image, register_image_tools
 from lithe.bundles.workspace import Workspace
+
+from _fakes import mock_async_clients
 
 
 # --- hand-built minimal images (headers only; probe never decodes pixels) ---
@@ -205,6 +209,98 @@ async def test_no_llm_config_registers_info_only(tmp_path):
     assert "analyze_image" not in reg.names()
     res = await reg.dispatch("analyze_image", {"path": "x"}, _ctx())
     assert not res.ok  # unknown tool
+
+
+# --- the frontend the configuration names ----------------------------------------
+
+_GO = "https://opencode.ai/inference/go"
+
+
+def _reply(request: httpx.Request) -> httpx.Response:
+    """Each protocol's own minimal answer, by the path the request took."""
+    if request.url.path.endswith("/messages"):
+        return httpx.Response(200, json={
+            "content": [{"type": "text", "text": "图中是一个方块。"}],
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 1, "output_tokens": 1}})
+    return httpx.Response(200, json={
+        "choices": [{"message": {"role": "assistant", "content": "图中是一个方块。"},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}})
+
+
+async def test_the_call_takes_the_platform_frontend_s_path_and_session(
+    tmp_path, monkeypatch,
+):
+    """感知调用走配置所指的前端：OpenCode Go 上是它自己的路径、Bearer 和会话头。
+    会话标识的取法与运行时相同：上下文里的跨运行值、配置里的、运行的 id。"""
+    ws = Workspace(tmp_path)
+    ws.write_bytes("fig.png", _png())
+    sent = mock_async_clients(monkeypatch, _reply)
+    for configured, on_context, expected in ((None, None, "r"), ("cfg-s", None, "cfg-s"),
+                                             (None, "ctx-s", "ctx-s"),
+                                             ("cfg-s", "ctx-s", "ctx-s")):
+        reg = ToolRegistry()
+        register_image_tools(reg, lambda ctx: ws, llm_config=LLMConfig(
+            model="qwen3.8-flash", base_url=_GO, api_key="k",
+            transport="opencode_go", session_id=configured))
+        ctx = AgentContext(run_id="r", user_id="u",
+                           extra={"session_id": on_context} if on_context else {})
+        res = await reg.dispatch(
+            "analyze_image", {"path": "fig.png", "question": "?"}, ctx)
+        assert res.ok, res.content
+        assert res.content == "图中是一个方块。"
+        request = sent[-1]
+        assert str(request.url) == _GO + "/openai/v1/chat/completions"
+        assert request.headers["x-opencode-session"] == expected
+        assert request.headers["authorization"] == "Bearer k"
+        body = json.loads(request.content)
+        assert body["model"] == "qwen3.8-flash"
+        assert body["messages"][0]["content"][0]["type"] == "image_url"
+
+
+async def test_the_model_s_protocol_is_followed_and_the_block_translated(
+    tmp_path, monkeypatch,
+):
+    ws = Workspace(tmp_path)
+    ws.write_bytes("fig.png", _png())
+    sent = mock_async_clients(monkeypatch, _reply)
+    reg = ToolRegistry()
+    register_image_tools(reg, lambda ctx: ws, llm_config=LLMConfig(
+        model="claude-haiku-5-5", base_url=_GO, api_key="k",
+        transport="opencode_go", protocol="messages"))
+    res = await reg.dispatch(
+        "analyze_image", {"path": "fig.png", "question": "?"}, _ctx())
+    assert res.ok and res.content == "图中是一个方块。"
+    (request,) = sent
+    assert str(request.url) == _GO + "/anthropic/v1/messages"
+    image = json.loads(request.content)["messages"][0]["content"][0]
+    assert image["type"] == "image"
+    assert image["source"]["type"] == "base64"
+    assert image["source"]["media_type"] == "image/png" and image["source"]["data"]
+
+
+async def test_a_host_transport_is_the_one_asked(tmp_path):
+    """宿主自己的传输层实例同样被问到；写在 protocol 之前的实现收不到新参数。"""
+    ws = Workspace(tmp_path)
+    ws.write_bytes("fig.png", _png())
+    asked: list[dict] = []
+
+    class _Host:
+        async def complete(self, client, *, base_url, api_key, model, messages,
+                           attempts=1, sleep_429=0.0, sleep_err=0.0,
+                           extra_body=None, extra_headers=None, session_id=None):
+            asked.append(dict(model=model, base_url=base_url, session_id=session_id))
+            return {"content": "来自宿主的传输层", "tool_calls": [], "usage": {}}
+
+    reg = ToolRegistry()
+    register_image_tools(reg, lambda ctx: ws, llm_config=LLMConfig(
+        model="m", base_url="http://x", api_key="k", transport=_Host(),
+        protocol="messages"))
+    res = await reg.dispatch(
+        "analyze_image", {"path": "fig.png", "question": "?"}, _ctx())
+    assert res.ok and res.content == "来自宿主的传输层"
+    assert asked == [dict(model="m", base_url="http://x", session_id="r")]
 
 
 # --------------------------------------------------------------------------- #

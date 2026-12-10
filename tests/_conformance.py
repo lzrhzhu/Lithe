@@ -10,9 +10,11 @@ same two requests through it over a scripted gateway. ``PACKS`` holds one
 per built-in protocol (synthetic, protocol-shaped replies), one per
 route of the OpenCode Go frontend (real replies recorded from the live Go
 root, ``samples_opencode_go.json``), one for DeepSeek's official endpoint
-(real replies recorded from it, ``samples_deepseek.json``) and two for
+(real replies recorded from it, ``samples_deepseek.json``), two for
 DashScope's Beijing region (real replies recorded from it, one per rule of
-its model table, ``samples_dashscope_beijing.json``);
+its model table, ``samples_dashscope_beijing.json``) and one for Moonshot's
+mainland-China endpoint (real replies recorded from it,
+``samples_moonshot_cn.json``);
 ``tests/test_frontends_conformance.py`` asserts
 the six behaviors on every run. A new vendor is a new frontend and one pack,
 and a test fails while a registered frontend has none.
@@ -42,11 +44,13 @@ from lithe.transports.vendors.dashscope_beijing import (
     BASE_URL as DASHSCOPE_URL, DashScopeBeijingTransport,
 )
 from lithe.transports.vendors.deepseek import BASE_URL as DEEPSEEK_URL, DeepSeekTransport
+from lithe.transports.vendors.moonshot_cn import BASE_URL as MOONSHOT_CN_URL, MoonshotCnTransport
 from lithe.transports.vendors.opencode_go import BASE_URL, OpenCodeGoTransport
 
 SAMPLES = Path(__file__).with_name("samples_opencode_go.json")
 DEEPSEEK_SAMPLES = Path(__file__).with_name("samples_deepseek.json")
 DASHSCOPE_SAMPLES = Path(__file__).with_name("samples_dashscope_beijing.json")
+MOONSHOT_CN_SAMPLES = Path(__file__).with_name("samples_moonshot_cn.json")
 
 ASK = "What's the weather in Paris right now? Use the tool."
 TEXT_ASK = "What is 17*23? Answer with the number only."
@@ -200,6 +204,11 @@ def recorded_dashscope() -> dict:
     """DashScope's Beijing-region endpoint's real replies, as recorded from
     it: one route per rule of the frontend's model table."""
     return json.loads(DASHSCOPE_SAMPLES.read_text(encoding="utf-8"))
+
+
+def recorded_moonshot_cn() -> dict:
+    """Moonshot's mainland-China endpoint's real replies, as recorded from it."""
+    return json.loads(MOONSHOT_CN_SAMPLES.read_text(encoding="utf-8"))
 
 
 # -- what a sample says, read with the protocol's own eyes -----------------------
@@ -388,6 +397,17 @@ def _dashscope_beijing(recorded_routes: dict) -> list[Pack]:
     ]
 
 
+def _moonshot_cn(recorded_pack: dict) -> Pack:
+    """The Moonshot CN frontend on the mainland-China endpoint's
+    chat-completions path: what was recorded from it. The chain of the
+    tool-call turn goes back on the request that follows it."""
+    return Pack(
+        "moonshot_cn:chat", "chat", MoonshotCnTransport, MOONSHOT_CN_URL,
+        MOONSHOT_CN_URL + "/chat/completions", recorded_pack["chat"],
+        replays_reasoning=True, model=recorded_pack["models"]["chat"],
+        auth={"authorization": "Bearer k"}, frontend=MoonshotCnTransport)
+
+
 PACKS: list[Pack] = [
     _builtin("chat", "chat", ChatCompletionsTransport, "http://gw/v1",
              "http://gw/v1/chat/completions", {"authorization": "Bearer k"}, False),
@@ -398,6 +418,7 @@ PACKS: list[Pack] = [
     *_opencode_go(recorded()),
     _deepseek(recorded_deepseek()),
     *_dashscope_beijing(recorded_dashscope()),
+    _moonshot_cn(recorded_moonshot_cn()),
 ]
 
 

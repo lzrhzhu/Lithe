@@ -688,7 +688,7 @@ class AgentRuntime:
                         reasoning_effort=cfg.reasoning_effort,
                         extra_body=cfg.extra_body,
                         extra_headers=cfg.default_headers,
-                        session_id=session_id)
+                        session_id=session_id, protocol=cfg.protocol)
                     # aclosing: a cancellation (or a mid-stream failure) must
                     # close the transport stream — and drop the underlying
                     # HTTP response — instead of leaving it to the GC.
@@ -734,6 +734,7 @@ class AgentRuntime:
                         extra_body=cfg.extra_body,
                         extra_headers=cfg.default_headers,
                         session_id=session_id,
+                        protocol=cfg.protocol,
                     )
             except httpx.HTTPStatusError as exc:
                 overflow = None if overflow_retried else _context_overflow(exc)

@@ -174,7 +174,8 @@ class ResponsesTransport:
     identically on the final attempt.
 
     ``session_id`` is accepted and unused: this endpoint takes no session
-    identifier, so none is put on the wire.
+    identifier, so none is put on the wire. ``protocol`` is accepted and
+    unused as well: this frontend is the one protocol its endpoint serves.
     """
 
     def __init__(self) -> None:
@@ -347,6 +348,7 @@ class ResponsesTransport:
         extra_body=None,
         extra_headers=None,
         session_id=None,
+        protocol=None,
     ) -> TransportResult:
         data = await self._complete_with_fallback(
             client,
@@ -503,6 +505,7 @@ class ResponsesTransport:
         extra_body=None,
         extra_headers=None,
         session_id=None,
+        protocol=None,
     ) -> AsyncIterator[dict]:
         """Streamed variant of :meth:`complete` over the Responses API.
 

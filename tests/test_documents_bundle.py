@@ -9,6 +9,7 @@ hint, unconfigured registration. All model calls are faked; no network."""
 from __future__ import annotations
 
 import io
+import json
 import zipfile
 
 import httpx
@@ -18,6 +19,8 @@ import lithe.bundles.documents as documents_mod
 from lithe import AgentContext, LLMConfig, ToolRegistry
 from lithe.bundles.documents import probe_document, register_document_tools
 from lithe.bundles.workspace import Workspace
+
+from _fakes import mock_async_clients
 
 
 # --- hand-built minimal documents (probe never parses page content) ---
@@ -240,6 +243,111 @@ async def test_analyze_document_guards(tmp_path, monkeypatch):
     noq = await reg.dispatch("analyze_document", {"path": "big.pdf"}, _ctx())
     assert not noq.ok
     assert calls == []  # every guard fired before any HTTP request
+
+
+# --- the frontend the configuration names ----------------------------------------
+
+_GO = "https://opencode.ai/inference/go"
+
+
+def _reply(request: httpx.Request) -> httpx.Response:
+    """Each protocol's own answer, by the path the request took."""
+    answer = "文档核心结论在第二节。"
+    path = request.url.path
+    if path.endswith("/messages"):
+        body = {"content": [{"type": "text", "text": answer}], "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}}
+    elif path.endswith("/responses"):
+        body = {"status": "completed", "output": [
+            {"type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": answer}]}],
+            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}
+    else:
+        body = {"choices": [{"message": {"role": "assistant", "content": answer},
+                             "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}}
+    return httpx.Response(200, json=body)
+
+
+async def test_the_call_takes_the_platform_frontend_s_path_and_session(
+    tmp_path, monkeypatch,
+):
+    """感知调用走配置所指的前端：OpenCode Go 上是它自己的路径、Bearer 和会话头，
+    会话标识是这次运行的 id。"""
+    ws = Workspace(tmp_path)
+    ws.write_bytes("plan.pdf", _pdf(pages=1))
+    sent = mock_async_clients(monkeypatch, _reply)
+    reg = ToolRegistry()
+    register_document_tools(reg, lambda ctx: ws, llm_config=LLMConfig(
+        model="qwen3.8-flash", base_url=_GO, api_key="k",
+        transport="opencode_go"), document_format="inline-file")
+    res = await reg.dispatch(
+        "analyze_document", {"path": "plan.pdf", "question": "?"}, _ctx())
+    assert res.ok and res.content == "文档核心结论在第二节。"
+    (request,) = sent
+    assert str(request.url) == _GO + "/openai/v1/chat/completions"
+    assert request.headers["x-opencode-session"] == "r"
+    assert request.headers["authorization"] == "Bearer k"
+    block = json.loads(request.content)["messages"][0]["content"][0]
+    assert block["type"] == "file" and block["file"]["filename"] == "plan.pdf"
+
+
+async def test_a_document_is_sent_in_its_protocol_s_own_block(tmp_path, monkeypatch):
+    """内联 file 块在三种协议上各译成自己的文档块：Messages 是 document（base64
+    来源，标题是文件名），Responses 是 input_file（数据在 file_data 里）。走的
+    是配置所指前端的路径，带会话头。"""
+    import base64
+
+    ws = Workspace(tmp_path)
+    ws.write_bytes("plan.pdf", _pdf(pages=1))
+    data = base64.b64encode(_pdf(pages=1)).decode()
+    sent = mock_async_clients(monkeypatch, _reply)
+    for model, path in (("claude-haiku-5-5", "/anthropic/v1/messages"),
+                        ("gpt-6-luna", "/openai/v1/responses")):
+        reg = ToolRegistry()
+        register_document_tools(reg, lambda ctx: ws, llm_config=LLMConfig(
+            model=model, base_url=_GO, api_key="k",
+            transport="opencode_go"), document_format="inline-file")
+        res = await reg.dispatch(
+            "analyze_document", {"path": "plan.pdf", "question": "?"}, _ctx())
+        assert res.ok and res.content == "文档核心结论在第二节。", model
+        request = sent[-1]
+        assert str(request.url) == _GO + path, model
+        assert request.headers["x-opencode-session"] == "r"
+        body = json.loads(request.content)
+        turn = (body["messages"] if path.endswith("/messages") else body["input"])[0]
+        if path.endswith("/messages"):
+            assert turn["content"][0] == {
+                "type": "document", "title": "plan.pdf",
+                "source": {"type": "base64", "media_type": "application/pdf", "data": data}}
+        else:
+            assert turn["content"][0] == {
+                "type": "input_file", "filename": "plan.pdf",
+                "file_data": "data:application/pdf;base64," + data}
+    assert len(sent) == 2
+
+
+async def test_an_uploaded_file_s_id_is_refused_where_no_block_can_carry_it(
+        tmp_path, monkeypatch):
+    """files-api 的 file_id 块在 Messages 协议里没有对应物：工具如实报告失败，
+    而不是把文档悄悄丢掉；什么都没上线路。"""
+    ws = Workspace(tmp_path)
+    ws.write_bytes("plan.pdf", _pdf(pages=1))
+
+    async def fake_upload(client, cfg, filename, data, mime):
+        return "file-abc123"
+
+    monkeypatch.setattr(documents_mod, "_upload_file", fake_upload)
+    sent = mock_async_clients(monkeypatch, _reply)
+    reg = ToolRegistry()
+    register_document_tools(reg, lambda ctx: ws, llm_config=LLMConfig(
+        model="claude-haiku-5-5", base_url=_GO, api_key="k",
+        transport="opencode_go"), document_format="files-api")
+    res = await reg.dispatch(
+        "analyze_document", {"path": "plan.pdf", "question": "?"}, _ctx())
+    assert not res.ok and res.summary == "模型请求失败"
+    assert "file_data" in res.content and "uploaded file" in res.content
+    assert sent == []
 
 
 # --- registration gates ---

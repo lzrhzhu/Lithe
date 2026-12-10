@@ -5,8 +5,9 @@ What the protocol's own specification fixes, and nothing else:
 
 - :func:`messages_to_turns` — chat ``messages`` → ``(system, turns)`` with
   ``tool_use`` / ``tool_result`` content blocks;
-- :func:`user_blocks` / :func:`image_source` — chat user content → Messages
-  content blocks (text, image sources);
+- :func:`user_blocks` / :func:`image_source` / :func:`document_block` —
+  chat user content → Messages content blocks (text, image sources,
+  documents);
 - :func:`tools_to_messages` / :func:`tool_choice_to_messages` — the chat
   tool spellings → the Messages ones;
 - :func:`blocks_to_result` / :func:`parse_messages` — ``content[]`` blocks →
@@ -27,6 +28,12 @@ from lithe.transports.base import (
 )
 
 
+def _data_url(url: str) -> tuple[str, str]:
+    """``(media type, data)`` out of a ``data:<mediatype>;base64,<data>`` URL."""
+    head, _, data = url.partition(",")
+    return head[len("data:"):].split(";", 1)[0], data
+
+
 def image_source(url: str) -> dict:
     """Map a chat ``image_url`` URL onto a Messages image ``source``.
 
@@ -37,9 +44,8 @@ def image_source(url: str) -> dict:
     image it never saw.
     """
     if url.startswith("data:"):
-        head, _, data = url.partition(",")
-        media_type = head[len("data:") :].split(";", 1)[0] or "image/png"
-        return {"type": "base64", "media_type": media_type, "data": data}
+        media_type, data = _data_url(url)
+        return {"type": "base64", "media_type": media_type or "image/png", "data": data}
     if url.startswith("http://") or url.startswith("https://"):
         return {"type": "url", "url": url}
     raise ValueError(
@@ -48,8 +54,41 @@ def image_source(url: str) -> dict:
     )
 
 
+def document_block(part: dict) -> dict:
+    """Map a chat ``file`` block onto a Messages ``document`` block.
+
+    The block is the documents bundle's (``lithe.bundles.documents``) in
+    the inline-file dialect: ``{"file": {"filename": ..., "file_data":
+    "data:<mediatype>;base64,..."}}`` becomes a base64 source carrying the
+    data URL's media type, titled with the file's name. The protocol takes
+    a document as its data or its URL, never as an uploaded file's id, so
+    the files-api dialect (``file_id``) raises here instead of having the
+    model answer about a document it never saw.
+    """
+    file = part.get("file")
+    if not isinstance(file, dict):
+        raise ValueError("file block without a file object")
+    data_url = file.get("file_data")
+    if not (isinstance(data_url, str) and data_url.startswith("data:")
+            and "," in data_url):
+        raise ValueError(
+            "cannot map a file block without inline file_data onto the "
+            "messages input format (a document is sent as its data or its "
+            "URL, not as an uploaded file's id)")
+    media_type, data = _data_url(data_url)
+    block: dict[str, Any] = {
+        "type": "document",
+        "source": {"type": "base64",
+                   "media_type": media_type or "application/pdf", "data": data},
+    }
+    name = file.get("filename")
+    if isinstance(name, str) and name:
+        block["title"] = name
+    return block
+
+
 def user_blocks(content: Any) -> list[dict]:
-    """Chat user content → Messages content blocks (text / image).
+    """Chat user content → Messages content blocks (text / image / document).
 
     Empty text parts are dropped (the protocol rejects empty text blocks);
     a wholly empty message yields no blocks, skipping the turn.
@@ -66,7 +105,7 @@ def user_blocks(content: Any) -> list[dict]:
         if not isinstance(part, dict):
             raise ValueError(
                 f"cannot map content block {part!r} onto the messages "
-                f"input format (supported: text, image_url)"
+                f"input format (supported: text, image_url, file)"
             )
         ptype = part.get("type")
         if ptype in ("text", "input_text", "output_text"):
@@ -79,10 +118,12 @@ def user_blocks(content: Any) -> list[dict]:
             if not isinstance(url, str) or not url:
                 raise ValueError("image_url block without a usable url")
             out.append({"type": "image", "source": image_source(url)})
+        elif ptype == "file":
+            out.append(document_block(part))
         else:
             raise ValueError(
                 f"cannot map content block type {ptype!r} onto the messages "
-                f"input format (supported: text, image_url)"
+                f"input format (supported: text, image_url, file)"
             )
     return out
 

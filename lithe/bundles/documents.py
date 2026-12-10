@@ -35,6 +35,19 @@ from the endpoint surfaces with a hint pointing at a dialect mismatch,
 mirroring ``extra_body_hint`` in ``lithe.wire``: the model self-corrects by
 switching format or falling back to ``run_code`` text extraction.
 
+The call goes through the frontend the host's ``LLMConfig`` names, the one
+a loop call of that configuration takes (:mod:`lithe.bundles._perception`).
+The inline-file block is one shape on every protocol: the chat frontend
+sends it as it is, the Responses frontend as an ``input_file`` carrying
+the data, the Messages frontend as a ``document`` with a base64 source.
+The files-api block (an uploaded file's id) has a Messages equivalent in
+nothing: asked there, the tool reports the failure as it was told it,
+rather than drop the document. Whether a model reads documents at all is
+the endpoint's to say (the provider preset's model entries name the
+dialect where a PDF was read), and a 400 says so in the gateway's words.
+Not every gateway has a ``/files`` upload: OpenCode Go answers 404 there
+and refuses an uploaded file's id.
+
 Optional bundle — stdlib + httpx only (like the rest of lithe).
 """
 from __future__ import annotations
@@ -54,13 +67,9 @@ import httpx
 from lithe.context import AgentContext
 from lithe.runtime import LLMConfig
 from lithe.tools import ToolCategory, ToolRegistry, ToolResult, ToolSpec
-from lithe.transports import ChatCompletionsTransport
 from lithe.transports.openai_chat import strip_think
+from lithe.bundles._perception import perceive, perception_frontend
 from lithe.bundles.workspace import Workspace
-
-# One shared instance for the bundle's one-shot perception calls; stateless
-# for non-streaming complete(), and the bundle never streams.
-_TRANSPORT = ChatCompletionsTransport()
 
 DEFAULT_MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
 DEFAULT_CACHE_SIZE = 16
@@ -293,6 +302,7 @@ def register_document_tools(
     if llm_config is None or fmt in ("", "none"):
         return
     cfg = llm_config
+    frontend = perception_frontend(cfg)
 
     async def analyze_document(ctx: AgentContext, args: dict) -> ToolResult:
         rel = (args.get("path") or "").strip()
@@ -352,14 +362,7 @@ def register_document_tools(
                 messages = [{"role": "user", "content": [
                     block, {"type": "text", "text": question}]}]
                 try:
-                    result = await _TRANSPORT.complete(
-                        client, base_url=cfg.base_url, api_key=cfg.api_key,
-                        model=cfg.model, messages=messages,
-                        attempts=cfg.attempts, sleep_429=cfg.sleep_429,
-                        sleep_err=cfg.sleep_err,
-                        # the host's vendor fields and gateway headers, as on
-                        # every loop call
-                        extra_body=cfg.extra_body, extra_headers=cfg.default_headers)
+                    result = await perceive(frontend, cfg, ctx, client, messages)
                 except Exception as exc:  # noqa: BLE001
                     hint = ""
                     if (isinstance(exc, httpx.HTTPStatusError)

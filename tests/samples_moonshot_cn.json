@@ -1,0 +1,108 @@
+{
+ "_about": "Real replies of Moonshot's Kimi open platform on its mainland-China root, recorded on 2026-12-09 from https://api.moonshot.cn/v1 (chat-completions) with examples/verify_vendors.py's probe set, from kimi-k3 with nothing set on the requests: the model answered at its default effort, thinking on. Response bodies only: no request header, no credential and no account identifier is in this file. Non-streamed replies are stored as parsed JSON; streamed replies as the raw SSE text the endpoint sent. The route has three replies -- a plain answer (text), a turn that calls the tool (step1) and the answer after the tool's result (step2) -- each plain and as SSE (*_sse); the text and step1 pairs were the first of at most three asked in which both replies carried a reasoning chain (and step1 made the probe's tool call), and step2 was the first that answered without a call. The step2 requests carried step1's reasoning_content back, the way the frontend sends it. A streamed reply is another generation than the plain one beside it.",
+ "chat": {
+  "step1": {
+   "choices": [
+    {
+     "finish_reason": "tool_calls",
+     "index": 0,
+     "message": {
+      "content": "Let me check the current weather in Paris for you.",
+      "reasoning_content": "The user is asking for the weather in Paris right now and explicitly asked me to use the tool. Let me call the get_weather tool with the city parameter set to \"Paris\".",
+      "role": "assistant",
+      "tool_calls": [
+       {
+        "function": {
+         "arguments": "{\"city\": \"Paris\"}",
+         "name": "get_weather"
+        },
+        "id": "get_weather_0_39ab0959",
+        "index": 0,
+        "type": "function"
+       }
+      ]
+     }
+    }
+   ],
+   "created": 1796806541,
+   "id": "chatcmpl-0e7a9f6f78e0ba9f9babcb475",
+   "model": "kimi-k3",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 98,
+    "completion_tokens_details": {
+     "reasoning_tokens": 40
+    },
+    "prompt_tokens": 176,
+    "prompt_tokens_details": {
+     "cache_write_tokens": 0
+    },
+    "total_tokens": 274
+   }
+  },
+  "step1_sse": "data: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"The user is asking about the wea\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"ther in Paris and explicitly ask\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"s me to use the tool. I should u\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"se the get_weather tool with \\\"Pa\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"ris\\\" as the city parameter.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"I'll check the weather in Paris \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"for you.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"get_weather_0_6ff9e1bd\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\\\"city\\\": \\\"Paris\\\"}\"}}]},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\",\"usage\":{\"prompt_tokens\":176,\"completion_tokens\":94,\"total_tokens\":270,\"completion_tokens_details\":{\"reasoning_tokens\":38},\"prompt_tokens_details\":{\"cache_write_tokens\":0}}}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bac155342acf6cf4e17e\",\"object\":\"chat.completion.chunk\",\"created\":1796806562,\"model\":\"kimi-k3\",\"choices\":[],\"usage\":{\"prompt_tokens\":176,\"completion_tokens\":94,\"total_tokens\":270,\"completion_tokens_details\":{\"reasoning_tokens\":38},\"prompt_tokens_details\":{\"cache_write_tokens\":0}}}\n\ndata: [DONE]\n\n",
+  "step2": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "Here's the current weather in Paris:\n\n- **Temperature:** 11°C\n- **Conditions:** Cloudy\n\nIt's a fairly cool, overcast day in Paris right now. You might want a light jacket if you're heading out! 🌥️",
+      "reasoning_content": "The tool returned the weather for Paris: temperature is 11°C and the sky is cloudy. Let me present this to the user in a friendly way.",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1796806582,
+   "id": "chatcmpl-0e7a9a9cbe65e21d0517f4f57",
+   "model": "kimi-k3",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 94,
+    "completion_tokens_details": {
+     "reasoning_tokens": 34
+    },
+    "prompt_tokens": 319,
+    "prompt_tokens_details": {
+     "cache_write_tokens": 256
+    },
+    "total_tokens": 413
+   }
+  },
+  "step2_sse": "data: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"The tool returned the weather da\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"ta for Paris:\\n- Temperature: 11°\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"C\\n- Sky condition: cloudy\\n\\nLet m\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"e present this to the user in a \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"friendly way.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Here's the current weather in **\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Paris**:\\n\\n- 🌡️ **Temperature:** \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"11°C\\n- ☁️ **Conditions:** Cloudy\\n\\nIt's a cool, \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"overcast day in Paris — you migh\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"t want a light jacket if you're \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"heading out!\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"usage\":{\"prompt_tokens\":319,\"completion_tokens\":98,\"total_tokens\":417,\"cached_tokens\":256,\"completion_tokens_details\":{\"reasoning_tokens\":37},\"prompt_tokens_details\":{\"cached_tokens\":256,\"cache_write_tokens\":0}}}]}\n\ndata: {\"id\":\"chatcmpl-0e7a9bcf3ffddf4ee56f881ef\",\"object\":\"chat.completion.chunk\",\"created\":1796806603,\"model\":\"kimi-k3\",\"choices\":[],\"usage\":{\"prompt_tokens\":319,\"completion_tokens\":98,\"total_tokens\":417,\"cached_tokens\":256,\"completion_tokens_details\":{\"reasoning_tokens\":37},\"prompt_tokens_details\":{\"cached_tokens\":256,\"cache_write_tokens\":0}}}\n\ndata: [DONE]\n\n",
+  "text": {
+   "choices": [
+    {
+     "finish_reason": "stop",
+     "index": 0,
+     "message": {
+      "content": "391",
+      "reasoning_content": "17 * 23 = 17 * 20 + 17 * 3 = 340 + 51 = 391",
+      "role": "assistant"
+     }
+    }
+   ],
+   "created": 1796806500,
+   "id": "chatcmpl-6b191764c6a185997829f6fd",
+   "model": "kimi-k3",
+   "object": "chat.completion",
+   "usage": {
+    "completion_tokens": 39,
+    "completion_tokens_details": {
+     "reasoning_tokens": 28
+    },
+    "prompt_tokens": 98,
+    "prompt_tokens_details": {
+     "cache_write_tokens": 0
+    },
+    "total_tokens": 137
+   }
+  },
+  "text_sse": "data: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"The\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" user is\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" asking a\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" simple arithmetic\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" question: 17 ×\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" 23.\\n\\n17 ×\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" 23 = 17 × 20\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" + 17 × 3 = \"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"340 + 51\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" = 391.\\n\\nThey want the\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" number only.\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"391\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\",\"usage\":{\"prompt_tokens\":98,\"completion_tokens\":61,\"total_tokens\":159,\"completion_tokens_details\":{\"reasoning_tokens\":50},\"prompt_tokens_details\":{\"cache_write_tokens\":0}}}]}\n\ndata: {\"id\":\"chatcmpl-6b191779727c414a0e8baf50\",\"object\":\"chat.completion.chunk\",\"created\":1796806521,\"model\":\"kimi-k3\",\"choices\":[],\"usage\":{\"prompt_tokens\":98,\"completion_tokens\":61,\"total_tokens\":159,\"completion_tokens_details\":{\"reasoning_tokens\":50},\"prompt_tokens_details\":{\"cache_write_tokens\":0}}}\n\ndata: [DONE]\n\n"
+ },
+ "models": {
+  "chat": "kimi-k3"
+ },
+ "recorded": "2026-12-09",
+ "root": "https://api.moonshot.cn/v1"
+}

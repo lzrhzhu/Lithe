@@ -15,9 +15,11 @@ Two tools, per the "perception stays in tools" design:
 
 This is deliberately NOT a subagent: a full ReAct runtime (tools, system
 prompt, step loop) is overkill for one look-at-image-answer-question call —
-a single :meth:`ChatCompletionsTransport.complete
-<lithe.transports.openai_chat.ChatCompletionsTransport.complete>` round-trip
-is the whole story. The model used is whatever ``llm_config`` the host
+a single round-trip is the whole story, sent through the frontend the
+host's ``LLMConfig`` names, the one a loop call of that configuration takes
+(:mod:`lithe.bundles._perception`): a platform with a frontend of its own is
+asked the way it takes, and the block is translated for whatever protocol
+that frontend speaks. The model used is whatever ``llm_config`` the host
 passes at registration: the same ``LLMConfig`` as the main loop reuses the
 main model; a dedicated one routes vision to a different endpoint; omitting
 it registers only the deterministic ``image_info``.
@@ -42,13 +44,9 @@ import httpx
 from lithe.context import AgentContext
 from lithe.runtime import LLMConfig
 from lithe.tools import ToolCategory, ToolRegistry, ToolResult, ToolSpec
-from lithe.transports import ChatCompletionsTransport
 from lithe.transports.openai_chat import strip_think
+from lithe.bundles._perception import perceive, perception_frontend
 from lithe.bundles.workspace import Workspace
-
-# One shared instance for the bundle's one-shot perception calls; stateless
-# for non-streaming complete(), and the bundles never stream.
-_TRANSPORT = ChatCompletionsTransport()
 
 DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024
 DEFAULT_CACHE_SIZE = 64
@@ -288,6 +286,7 @@ def register_image_tools(
     if llm_config is None:
         return
     cfg = llm_config
+    frontend = perception_frontend(cfg)
 
     async def analyze_image(ctx: AgentContext, args: dict) -> ToolResult:
         rel = (args.get("path") or "").strip()
@@ -340,14 +339,7 @@ def register_image_tools(
         ]}]
         try:
             async with httpx.AsyncClient(timeout=cfg.timeout) as client:
-                result = await _TRANSPORT.complete(
-                    client, base_url=cfg.base_url, api_key=cfg.api_key,
-                    model=cfg.model, messages=messages,
-                    attempts=cfg.attempts, sleep_429=cfg.sleep_429,
-                    sleep_err=cfg.sleep_err,
-                    # the host's vendor fields and gateway headers, as on
-                    # every loop call
-                    extra_body=cfg.extra_body, extra_headers=cfg.default_headers)
+                result = await perceive(frontend, cfg, ctx, client, messages)
         except Exception as exc:  # noqa: BLE001
             return ToolResult(
                 False, "模型请求失败",

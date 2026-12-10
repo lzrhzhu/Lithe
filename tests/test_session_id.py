@@ -17,7 +17,10 @@ to their recording with a session id set.
 
 A host transport written before the keyword existed must keep working
 unchanged: ``make_transport`` wraps one whose methods take neither
-``session_id`` nor ``**kwargs`` and drops the keyword on its way in.
+``session_id`` nor ``**kwargs`` and drops the keyword on its way in. The
+protocol has grown one keyword since, ``protocol`` (which of a
+multi-protocol gateway's paths a model takes); a transport written between
+the two is owed the same.
 """
 from __future__ import annotations
 
@@ -240,6 +243,44 @@ async def test_a_transport_predating_session_id_keeps_working():
     assert len(old.calls) == 1 and "session_id" not in old.calls[0]
     # everything else arrived as it always did
     assert old.calls[0]["model"] == "m"
+
+
+class _SessionEraTransport:
+    """A host transport written when ``session_id`` existed and ``protocol``
+    did not: the one spelled out, the other neither spelled nor absorbed."""
+
+    def __init__(self):
+        self.calls: list[dict] = []
+
+    async def complete(
+        self, client, *, base_url, api_key, model, messages, tools=None,
+        tool_choice=None, max_tokens=None, temperature=None, attempts=1,
+        sleep_429=0.0, sleep_err=0.0, include_reasoning=True,
+        reasoning_scope="loop", reasoning_effort=None, extra_body=None,
+        extra_headers=None, session_id=None,
+    ):
+        self.calls.append(dict(model=model, session_id=session_id))
+        return resp("written after session_id, before protocol")
+
+
+async def test_a_transport_predating_only_protocol_keeps_working():
+    old = _SessionEraTransport()
+    rt = AgentRuntime(None, LLMConfig(model="m", base_url="x", api_key="k",
+                                      transport=old, protocol="chat"))
+    events = await _drive(rt)
+    answer = next(e for e in events if e["type"] == "assistant")
+    assert answer["text"] == "written after session_id, before protocol"
+    # the keyword it knows arrived; the one it predates never reached it
+    assert old.calls == [{"model": "m", "session_id": "run-1"}]
+
+
+async def test_a_current_transport_is_given_the_protocol():
+    rec = _Recorder()
+    rt = AgentRuntime(None, LLMConfig(model="m", base_url="x", api_key="k",
+                                      transport=rec, protocol="messages"))
+    await _drive(rt)
+    assert rec.calls[0]["protocol"] == "messages"
+    assert rec.stream_calls == []
 
 
 def test_make_transport_wraps_only_what_cannot_take_the_keyword():

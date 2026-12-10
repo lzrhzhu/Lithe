@@ -167,8 +167,9 @@ class DeepSeekTransport:
     appended), ``api_key`` the key in a Bearer. The conversation goes out by
     :func:`outbound`; everything else — tools, ``tool_choice``, ``max_tokens``,
     ``temperature``, ``reasoning_effort``, the host's ``extra_body`` merged
-    under those — is the protocol's own request. ``session_id`` is accepted
-    and unused: this endpoint wants none.
+    under those — is the protocol's own request. ``session_id`` and
+    ``protocol`` are accepted and unused: this endpoint wants no session
+    and serves the one protocol.
 
     Also streams (:meth:`complete_stream`): the endpoint's SSE chunks are
     folded by the protocol's assembler, the text yielded as it arrives and
@@ -218,6 +219,7 @@ class DeepSeekTransport:
         extra_body: dict | None = None,
         extra_headers: dict | None = None,
         session_id: str | None = None,
+        protocol: str | None = None,
     ) -> TransportResult:
         payload_extra, outbound_messages = self._parts(
             messages, tools, tool_choice, max_tokens, temperature, reasoning_effort,
@@ -262,6 +264,7 @@ class DeepSeekTransport:
         extra_body: dict | None = None,
         extra_headers: dict | None = None,
         session_id: str | None = None,
+        protocol: str | None = None,
     ) -> AsyncIterator[dict]:
         """Streamed variant of :meth:`complete`.
 

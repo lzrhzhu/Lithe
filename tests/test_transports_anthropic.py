@@ -168,6 +168,24 @@ def test_messages_image_blocks():
         )
 
 
+def test_messages_document_blocks():
+    """文档块（documents bundle 的内联 file 块）译成 Messages 的 document 块：
+    base64 来源带着 data URL 里的媒体类型，标题是文件名。上传得到的 file_id 在
+    Messages 协议里没有对应物：如实报错，不悄悄丢掉文档。"""
+    _, turns = _messages_to_anthropic(
+        [{"role": "user", "content": [
+            {"type": "file", "file": {"filename": "plan.pdf",
+                                      "file_data": "data:application/pdf;base64,QUJD"}},
+            {"type": "text", "text": "结论是什么"}]}])
+    assert turns[0]["content"] == [
+        {"type": "document", "title": "plan.pdf",
+         "source": {"type": "base64", "media_type": "application/pdf", "data": "QUJD"}},
+        {"type": "text", "text": "结论是什么"}]
+    with pytest.raises(ValueError, match="file_data"):
+        _messages_to_anthropic(
+            [{"role": "user", "content": [{"type": "file", "file": {"file_id": "f-1"}}]}])
+
+
 def test_messages_tools_and_choice_mapping():
     tools = _tools_to_anthropic(
         [

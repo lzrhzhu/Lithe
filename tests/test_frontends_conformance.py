@@ -3,8 +3,9 @@
 The six behaviors a frontend must have, whoever the vendor is (the plan's
 conformance suite), asserted on each pack in ``_conformance.PACKS`` — the
 three protocol frontends on synthetic replies, the OpenCode Go frontend's
-three routes on replies recorded from its live Go root, and the DeepSeek
-frontend on replies recorded from the official endpoint:
+three routes on replies recorded from its live Go root, and the DeepSeek,
+DashScope Beijing and Moonshot CN frontends on replies recorded from their
+endpoints:
 
 1. a call without tools answers, on the right wire;
 2. a tool loop sends a well-formed conversation: user → (reasoning) →

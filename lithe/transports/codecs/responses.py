@@ -6,6 +6,7 @@ What the protocol's own specification fixes, and nothing else:
 - :func:`messages_to_input` — chat ``messages`` → ``(instructions, input[])``
   with ``function_call`` / ``function_call_output`` items;
 - :func:`content_blocks` — multimodal chat content → Responses content blocks;
+- :func:`input_file` — a chat ``file`` block → a Responses ``input_file``;
 - :func:`convert_tools` / :func:`convert_tool_choice` — the chat tool
   spellings → the Responses ones;
 - :func:`parse_output` — an ``output[]`` list → the unified result.
@@ -24,6 +25,31 @@ from lithe.transports.base import (
 )
 
 
+def input_file(part: dict) -> dict:
+    """Map a chat ``file`` block onto a Responses ``input_file``.
+
+    The block is the documents bundle's (``lithe.bundles.documents``): the
+    inline-file dialect, ``{"file": {"filename": ..., "file_data":
+    "data:<mediatype>;base64,..."}}``, becomes ``file_data`` with the name
+    beside it; the files-api dialect, ``{"file": {"file_id": ...}}``,
+    becomes ``file_id``. Anything else raises, as an image block without
+    a URL does: the model must not be asked to answer about a document
+    that was dropped on the way.
+    """
+    file = part.get("file")
+    if not isinstance(file, dict):
+        raise ValueError("file block without a file object")
+    data = file.get("file_data")
+    if isinstance(data, str) and data:
+        out = {"type": "input_file", "file_data": data}
+        if isinstance(file.get("filename"), str) and file["filename"]:
+            out["filename"] = file["filename"]
+        return out
+    if file.get("file_id"):
+        return {"type": "input_file", "file_id": file["file_id"]}
+    raise ValueError("file block with neither file_data nor file_id")
+
+
 def content_blocks(content: Any, *, role: str) -> list[dict] | None:
     """Map chat content blocks to Responses content blocks, or return None.
 
@@ -35,6 +61,7 @@ def content_blocks(content: Any, *, role: str) -> list[dict] | None:
       role-appropriate Responses text type;
     - ``image_url`` blocks map to ``input_image`` (the URL — remote
       ``https://`` or inline ``data:`` base64 — passes through verbatim);
+    - ``file`` blocks map to ``input_file`` (:func:`input_file`);
     - anything else **raises**: silently dropping a block would have the
       model answer about content it never saw, which is the worst failure
       mode (plausible but wrong). A loud error lets the host switch to the
@@ -52,7 +79,7 @@ def content_blocks(content: Any, *, role: str) -> list[dict] | None:
         if not isinstance(part, dict):
             raise ValueError(
                 f"cannot map content block {part!r} onto the Responses "
-                f"input format (supported: text, image_url)"
+                f"input format (supported: text, image_url, file)"
             )
         ptype = part.get("type")
         if ptype in ("text", "input_text", "output_text"):
@@ -66,10 +93,12 @@ def content_blocks(content: Any, *, role: str) -> list[dict] | None:
             if not isinstance(url, str) or not url:
                 raise ValueError("image_url block without a usable url")
             out.append({"type": "input_image", "image_url": url})
+        elif ptype == "file":
+            out.append(input_file(part))
         else:
             raise ValueError(
                 f"cannot map content block type {ptype!r} onto the Responses "
-                f"input format (supported: text, image_url)"
+                f"input format (supported: text, image_url, file)"
             )
     return out or None
 

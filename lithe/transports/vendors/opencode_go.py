@@ -26,14 +26,18 @@ What OpenCode Go adds to the protocols is all this file is:
   wants cache hits across runs puts one in ``AgentContext.extra["session_id"]``.
 - **Which path a model takes.** The gateway answers every text model on
   every API, translating between them, but each model has one it is native
-  to. This frontend sends ``claude-*`` to Messages and ``gpt-*`` to Responses
-  — the two families on which the documented endpoint table and the live
-  model catalog agree, on both roots — and everything else to
+  to. This frontend sends ``claude-*`` to Messages and ``gpt-*`` to
+  Responses — the two families on which the documented endpoint table and
+  the live model catalog agree, on both roots — and everything else to
   chat-completions, which every model accepts. (The catalog is not
-  consistent for other families — a Qwen or MiniMax model is native to one
-  API on one root and to another on the other — so no rule is made up for
-  them.) A ``base_url`` that already names a protocol's root pins that
-  protocol instead.
+  consistent for other families from one root to the other — a Qwen or
+  MiniMax model is native to one API on one root and to another on the
+  other — so no rule is made up for them here; the ``opencode_go`` preset
+  says it per model for the Go root instead, from Go's own catalog.)
+  A protocol named for the call — ``LLMConfig.protocol``, the platform
+  preset's entry for the model or the host's own word — decides next, and
+  a ``base_url`` that already names a protocol's root pins that protocol
+  over both.
 
 Two more things are the gateway's and live here: the client's name (OpenCode
 asks clients to identify themselves; a ``User-Agent`` is sent unless the
@@ -64,10 +68,42 @@ whose OpenCode Go checks are the record of each item:
   saying so, and a free-tier model from outside OpenCode is refused — both
   arrive as the gateway's own words through the kernel's error diagnostics.
 
-What was not checked: the pay-as-you-go root's own behavior beyond that 402
-(no balance was available to spend), and any model not named above. That is
-why this frontend, its preset and its ``transport`` name all say Go: none of
-them claims more than was checked.
+Checked again on 2026-12-10 (Go root; every text model the catalog lists
+and the account could call — 26 of the 31, the other five being contributor
+and free tiers the gateway refused: HTTP 403 by region, 400 for a privacy
+setting the console asks for first). What was asked of each model is its
+entry in :mod:`lithe.bundles.providers`; the facts behind the entries:
+
+- each model answered on the path its entry names — the catalog's own
+  native API, which for seven models is not the path the table above would
+  pick (Qwen and MiniMax M3 are native to Messages, Grok and Subq Savant to
+  Responses) — with the catalog's output limit as the request's limit, and
+  a real tool loop through the kernel completed on each of those seven,
+  plain and streamed;
+- above its output limit what refuses is the upstream: Claude names 128000
+  as its maximum, the others asked did not refuse twice their limit, and
+  grok-4.7 and qwen3.7-plus take no notice of any limit at all;
+- most models think by default; the levels each takes and the spelling that
+  switches thinking off are in the entries, each asked of its model. Five
+  thought through every spelling tried (glm-5.4's upstream says so in its
+  own 400), and two do not think unless asked;
+- a solid red square was named on every path; one model (longcat-2.5) named
+  four of four wrong, so its entry declares no image input;
+- a one-page PDF was read on all three paths, each in the block its
+  protocol has for it: the gateway has no files upload (404), refuses an
+  uploaded file's id, and not every model takes a document block;
+- the catalog's ``gemini-4-argon`` is native to none of the three APIs and
+  answered on chat-completions;
+- ``usage`` carries the gateway's own count of a reply's reasoning tokens
+  on every path (``usage.opencode.tokens.reasoning``), which sees none of
+  Qwen's thinking on the Messages path — the thinking blocks in the body
+  are what tell there.
+
+What was not checked: any model the account was refused, the pay-as-you-go
+root's own behavior beyond that 402, audio and video input, and documents
+on the models whose entry names no document dialect. That is why this
+frontend, its preset and its ``transport`` name all say Go: none of them
+claims more than was checked.
 """
 from __future__ import annotations
 
@@ -111,20 +147,28 @@ def native_api(model: str) -> str:
     return _DEFAULT_API
 
 
-def route(base_url: str, model: str) -> tuple[str, str]:
+def route(base_url: str, model: str,
+          protocol: str | None = None) -> tuple[str, str]:
     """``(protocol, base_url for that protocol's frontend)``.
 
     The root is ``base_url`` as the host gave it (the Go subscription's,
     ``BASE_URL``, unless another is named) and the protocol's path is
-    appended. An address that already ends in a protocol's path — the roots
-    the model catalog publishes — pins that protocol, whatever the model.
+    appended. Three things may say which protocol, the first to speak
+    winning: an address that already ends in a protocol's path — the roots
+    the model catalog publishes; the protocol named for the model
+    (``LLMConfig.protocol``); and, for a model neither says anything about,
+    the path it is native to. A protocol the gateway does not serve is
+    refused by name.
     """
     root = base_url.rstrip("/")
     # longest path first: ``/openai/v1/responses`` ends with ``/openai/v1``
     for api in ("responses", "chat", "messages"):
         if root.endswith(_PATHS[api]):
             return api, root
-    api = native_api(model)
+    api = protocol or native_api(model)
+    if api not in _PATHS:
+        raise ValueError(
+            f"unknown protocol: {protocol!r} (use 'chat', 'responses' or 'messages')")
     return api, root + _PATHS[api]
 
 
@@ -145,8 +189,9 @@ class OpenCodeGoTransport:
     the session id arrives as ``session_id`` and goes out as
     ``x-opencode-session``. With no session id no header is sent: Go then
     answers 400 ``MissingSessionID``, which is the gateway's own explanation
-    rather than a guess made here. Every other argument is handed to the
-    protocol's frontend unchanged.
+    rather than a guess made here. The protocol a call names arrives as
+    ``protocol`` and is spent here, on the choice of path. Every other
+    argument is handed to the protocol's frontend unchanged.
     """
 
     def __init__(self) -> None:
@@ -166,10 +211,11 @@ class OpenCodeGoTransport:
         model: str,
         extra_headers: dict | None = None,
         session_id: str | None = None,
+        protocol: str | None = None,
         **rest: Any,
     ) -> tuple[Any, dict]:
         """The protocol frontend this call goes to, and the call to make on it."""
-        api, url = route(base_url, model)
+        api, url = route(base_url, model, protocol)
         headers = {
             key: value for key, value in (extra_headers or {}).items()
             if key.lower() != SESSION_HEADER

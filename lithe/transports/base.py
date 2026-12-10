@@ -45,6 +45,11 @@ class LLMTransport(Protocol):
     is used for — a request header on an endpoint that keys its prompt cache
     by session, nothing elsewhere — is each frontend's decision; a
     transport that has no use for it ignores it.
+
+    ``protocol`` is ``LLMConfig.protocol``: the protocol a gateway that
+    serves several takes a model through, named by the platform preset's
+    model entry or by the host. Only a frontend whose endpoint serves
+    several reads it; every other takes it and sends as it always did.
     """
 
     async def complete(
@@ -68,6 +73,7 @@ class LLMTransport(Protocol):
         extra_body: dict | None = None,
         extra_headers: dict | None = None,
         session_id: str | None = None,
+        protocol: str | None = None,
     ) -> TransportResult: ...
 
 

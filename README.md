@@ -51,29 +51,128 @@ Requires Python 3.10+. The only runtime dependency is `httpx`.
 
 ## Quickstart
 
-A minimal host: sandboxed file tools, a JSONL store, and a run.
+Four things make a run: a **model** (an `LLMConfig`), some **tools**, a
+**host** that ties them to a system prompt and a store, and a **run** that
+you read as an event stream. A *provider preset* fills in the model part:
+what is known about one platform's endpoint — its address, the protocol to
+speak, and, on a platform that hosts many models, what is true of each one
+there (its limits, the spelling of its thinking switch).
+
+### 1. The model: take a preset
 
 ```python
-from lithe import AgentContext, LLMConfig, ToolRegistry
-from lithe.bundles import AgentHost, JsonlRunStore
-from lithe.bundles.workspace import Workspace, register_file_tools
+import os
+from lithe import LLMConfig
+from lithe.bundles import apply_preset, known_providers
 
-registry = ToolRegistry()
-# workspace_for(ctx) -> Workspace (a sandboxed root per user):
-register_file_tools(registry, lambda ctx: Workspace(f"/data/{ctx.user_id}"))
-store = JsonlRunStore("/var/lib/myapp/agent")                       # zero-DB default
-host = AgentHost(registry,
-                 LLMConfig(model=..., base_url=..., api_key=...),
-                 store, build_system_prompt=my_prompt_builder)
+known_providers()
+# ['anthropic', 'dashscope_beijing', 'deepseek', 'moonshot', 'moonshot_cn',
+#  'openai', 'opencode_go', 'openrouter', 'qwen', 'zai']
 
-ctx = AgentContext(run_id=rid, user_id=uid)
-async for event in host.run(ctx, task, history=prior_turns):
-    ...  # forward run_start / step / tool_call / tool_result / done to your frontend
+llm = LLMConfig(**apply_preset(
+    "opencode_go",                                  # the platform
+    model="qwen3.8-flash",                          # its model, in its own spelling
+    api_key=os.environ["OPENCODE_API_KEY"],
+))
 ```
 
-A host supplies only its **tools**, **system prompt**, and (optionally) a
-store backend — the engine, persistence, run envelope, undo, and (via
-`subagents`) delegation are all reused.
+`apply_preset` returns `LLMConfig` keyword arguments, laid in three layers:
+the platform's fields, what its model table knows about that model, then
+whatever you passed — yours always wins. For the call above, key left out:
+
+```python
+{'base_url': 'https://opencode.ai/inference/go', 'transport': 'opencode_go',
+ 'document_format': 'none', 'protocol': 'messages',
+ 'context_window': 1000000, 'max_tokens': 131072, 'model': 'qwen3.8-flash'}
+```
+
+That is what a preset is for on a platform that hosts many models: this
+line sends `qwen3.8-flash` over the Messages protocol with a 1M-token
+context and a 131,072-token output limit, while
+`apply_preset("dashscope_beijing", model="qwen3.8-flash", ...)` sends the
+same model over chat-completions — each as its own table says, checked
+against that endpoint. A preset is defaults, never truth: pass
+`protocol="chat"` or `max_tokens=8192` to override one of its fields. For
+an endpoint no preset knows, skip the preset and name the three fields
+yourself: `LLMConfig(model=..., base_url=..., api_key=...)`.
+
+To ask for more or less thinking, add `reasoning_effort="low"`;
+`effort_levels(provider, model)` names the levels a model's entry holds.
+
+### 2. Tools, host, run
+
+A host supplies **tools** and a **system prompt**; lithe supplies the loop
+(retries, streaming, the tool round-trips), the event stream, and the
+store wiring. A complete program — one tool call, then the answer:
+
+```python
+import asyncio
+import os
+import tempfile
+
+from lithe import AgentContext, LLMConfig, ToolCategory, ToolRegistry, ToolResult, ToolSpec
+from lithe.bundles import AgentHost, JsonlRunStore, apply_preset
+
+# 1. A tool: a spec the model sees, and a handler lithe calls.
+reg = ToolRegistry()
+
+async def get_weather(ctx, args):
+    return ToolResult(True, "weather", f'{args["city"]}: 11°C, cloudy')
+
+reg.register(ToolSpec(
+    "get_weather", "Get the current weather for a city",
+    {"type": "object", "properties": {"city": {"type": "string"}},
+     "required": ["city"]},
+    ToolCategory.READ), get_weather)
+
+# 2. The model: a preset says how to reach the platform and what is true
+#    of the model there; the key and the model are always yours.
+llm = LLMConfig(**apply_preset(
+    "opencode_go", model="qwen3.8-flash", api_key=os.environ["OPENCODE_API_KEY"]))
+
+# 3. The host: tools + model + a store (JSONL files here; bring your own).
+host = AgentHost(reg, llm, JsonlRunStore(os.path.join(tempfile.mkdtemp(), "runs")),
+                 max_steps=8,
+                 build_system_prompt=lambda ctx, mode, anchor: "You are a terse assistant.")
+
+# 4. A run is an async event stream: forward it to a UI, or just read it.
+async def main():
+    async for event in host.run(AgentContext(run_id="demo", user_id="u1"),
+                                "What's the weather in Paris right now?"):
+        if event["type"] == "tool_call":
+            print(f"[tool] {event['name']}({event['args']})")
+        elif event["type"] == "assistant":
+            print(f"[assistant] {event['text']}")
+        elif event["type"] == "done":
+            print(f"[done] {event['status']} in {event['steps']} step(s), {event['tokens']} tokens")
+
+asyncio.run(main())
+```
+
+```text
+[tool] get_weather({'city': 'Paris'})
+[assistant] It’s currently 11°C and cloudy in Paris.
+[done] done in 2 step(s), 794 tokens
+```
+
+A run yields `run_start`, then per step an `assistant` text (or
+`assistant_delta` when `LLMConfig(stream=True)`), `tool_call` *before* the
+tool runs, `tool_result`, and a `usage` event per model call, and it ends
+with `done` (`status`, `steps`, token counts) — forward them to a UI over
+SSE, or read them as above. `host.run(..., history=prior_turns)` continues
+a conversation.
+
+### 3. From here
+
+- **Storage.** `AgentHost` writes every turn to a store; `JsonlRunStore`
+  is the zero-database default (a directory of JSONL files). The kernel
+  underneath it, `AgentRuntime`, stores nothing.
+- **Bundled tools are opt-in.** `register_file_tools(registry, lambda ctx:
+  Workspace(f"/data/{ctx.user_id}"))` adds sandboxed read / write / edit /
+  list tools with undo; `undo_run(host, run_id, user_id, reverters=...)`
+  reverts a run's writes.
+- **Examples.** `examples/minimal_host.py` runs this flow offline;
+  `examples/live_host.py` runs it against any OpenAI-compatible endpoint.
 
 ## Architecture
 
@@ -83,9 +182,9 @@ store backend — the engine, persistence, run envelope, undo, and (via
 | --- | --- |
 | `runtime` | `AgentRuntime`, the ReAct loop as an async event stream: streaming deltas; cancellation checked between deltas; run budgets (`max_cost` / `max_total_tokens`) ending with `status="budget_exceeded"` (cost computed from `LLMConfig.pricing` when the gateway reports none; parallel delegations count their in-flight siblings' live spend against the same ceiling); a repeat-call nudge for stuck models (reset by intervening writes, so read-after-write cycles are never flagged); a forced toolless wrap-up when the step budget is hit; mid-run context trimming that escalates from shrinking old tool outputs to dropping whole old exchanges under an omission note; a steering inbox (`inbox=` queue of user texts injected at step boundaries); error-isolated sinks; an injectable `http_client` for connection pooling (a client still on httpx's 5s default is upgraded to `cfg.timeout` instead of silently failing long calls). Every event is stamped with `run_id` + a monotonic `seq`; runs report wall-clock `duration_s`, tool results carry `elapsed_ms`, and streaming calls report time-to-first-token. |
 | `wire` | Protocol-neutral wire plumbing shared by every transport: retry with jittered backoff, `Retry-After`-aware 429 handling (the header is clamped), SSE framing helpers, and 400 diagnosis for `extra_body` fields. (The 0.1 `lithe.llm` alias was removed in 0.2.1.) |
-| `transports` | Chat-completions, Responses, and Messages (Anthropic) transports with usage normalized to `prompt_tokens` / `completion_tokens` / `total_tokens`; reasoning items replayed within the tool loop where the protocol supports it (Responses reasoning items; Messages thinking blocks, verbatim with signatures); `image_url` blocks mapped to `input_image` (Responses) / base64-or-url `source` (Messages) — unmappable blocks raise instead of vanishing. `LLMConfig.extra_body` / `default_headers` carry vendor fields and gateway headers on every call (internal keys win — `model`, `messages`, and a Responses `include` is a union); `LLMConfig.reasoning_effort` maps to `reasoning_effort` (chat) / `reasoning.effort` (Responses) / thinking budgets (Messages, with the temperature/max_tokens shims the protocol requires), deep-merged with `extra_body` siblings. A stream that ends before its terminal event is marked `stream_cut`, never reported complete; a content filter is named, not retried as an empty response; an HTTP error carries the gateway's body and a query-free URL. Each transport is a *frontend* over the shared `codecs`, and `chat` doubles as the generic fallback for an endpoint nothing is known about. `LLMConfig.session_id` names the conversation a run belongs to — the run's id when the host sets none, and a host's cross-run value goes in `AgentContext.extra["session_id"]`; the kernel carries it to the frontend and puts it nowhere itself, and none of the built-in protocols sends one. |
+| `transports` | Chat-completions, Responses, and Messages (Anthropic) transports with usage normalized to `prompt_tokens` / `completion_tokens` / `total_tokens`; reasoning items replayed within the tool loop where the protocol supports it (Responses reasoning items; Messages thinking blocks, verbatim with signatures); `image_url` blocks mapped to `input_image` (Responses) / base64-or-url `source` (Messages), and the documents bundle's inline `file` block to `input_file` (Responses) / a base64 `document` (Messages) — unmappable blocks raise instead of vanishing. `LLMConfig.extra_body` / `default_headers` carry vendor fields and gateway headers on every call (internal keys win — `model`, `messages`, and a Responses `include` is a union); `LLMConfig.reasoning_effort` maps to `reasoning_effort` (chat) / `reasoning.effort` (Responses) / thinking budgets (Messages, with the temperature/max_tokens shims the protocol requires), deep-merged with `extra_body` siblings. A stream that ends before its terminal event is marked `stream_cut`, never reported complete; a content filter is named, not retried as an empty response; an HTTP error carries the gateway's body and a query-free URL. Each transport is a *frontend* over the shared `codecs`, and `chat` doubles as the generic fallback for an endpoint nothing is known about. `LLMConfig.session_id` names the conversation a run belongs to — the run's id when the host sets none, and a host's cross-run value goes in `AgentContext.extra["session_id"]`; the kernel carries it to the frontend and puts it nowhere itself, and none of the built-in protocols sends one. `LLMConfig.protocol` names which of a multi-protocol gateway's protocols a model is sent through — a provider preset's model entry states it, a host's value wins — carried to the frontend the same way and read only by one whose endpoint serves several (OpenCode Go); a host transport that predates either keyword is wrapped and never sees them. |
 | `codecs` | The pure, vendor-blind translation between the kernel's chat-shaped messages and each wire format — one module per protocol (`lithe.transports.codecs.chat_completions` / `responses` / `messages`), holding what the protocol's own specification says: request item shapes, response parsing, stream assembly. Dicts in, dicts out: no I/O, no configuration, and no policy switches (which turns replay their reasoning is decided by the calling transport and handed over as data). Every built-in transport and every vendor frontend shares them. |
-| `vendors` | Vendor frontends (`lithe.transports.vendors`): one self-contained module per vendor endpoint implementing the same `LLMTransport` protocol — its address and auth, the body fields it adds, its outbound message rules, its reasoning decoding and its per-model rules, all in one file, built on the codecs and `wire`. A registry maps vendor names to frontends and `make_transport` consults it after the three protocol names, so `LLMConfig(transport="<vendor>")` reaches one. Two structure tests hold the line: a vendor module never imports another, and no vendor name appears in `codecs` or `wire`. A vendor joins only after its differences were verified against the live endpoint — until then that endpoint is served by the generic `chat` fallback, which probes; `examples/verify_vendors.py` runs that verification by hand (real endpoint, real tokens, key from the environment). A frontend's name is the endpoint that was checked, no wider. Three have joined. OpenCode Go (`transport="opencode_go"`), the gateway's Go root, which puts the three protocols behind one address and one key — Bearer on every path —, sends the session header the gateway keys its chat-path prompt cache by (`x-opencode-session`, the value of `LLMConfig.session_id`), and routes each model to the path it is native to (`claude-*` → Messages, `gpt-*` → Responses, everything else → chat-completions) unless the `base_url` already names a protocol's root. It composes the three protocol frontends — calls them, inherits nothing — so the same conformance suite covers it, on replies recorded from the gateway's Go root. DeepSeek's official endpoint (`transport="deepseek"`) adds one rule to chat-completions: a request that carries `tools` must carry the chain of thought back on every assistant turn of the tool loop, so the frontend sends each turn of the kernel's replay span with its chain as `reasoning_content` — an empty string where there is none — and nothing back without `tools`; it states the endpoint's spellings (`max_tokens`, `stream_options`) instead of probing for them, and builds its own body and outbound messages over the protocol module's client functions and the codec, because its one difference lies inside what the generic chat frontend fixes. The same conformance suite covers it, on replies recorded from the endpoint. DashScope's Beijing region (`transport="dashscope_beijing"`) — the OpenAI-compatible chat-completions endpoint of Alibaba Cloud Model Studio — adds one rule to chat-completions, and it is per model: whether a reasoning chain sent back on an assistant turn is read. Kimi K3 as Model Studio hosts it (`kimi-k3`, `kimi-k3.1-pro`) reads it, so the frontend sends the chain of each turn the kernel's replay policy names; Qwen, documented not to need it, and every model the table does not name are sent none, and a model outside the table gets the generic fallback's request byte for byte. It states the endpoint's spellings instead of probing for them, and builds its own body and outbound messages over the protocol module's client functions and the codec, as DeepSeek's does. The same conformance suite covers it once per rule, on replies recorded from the endpoint; the name says Beijing because a key belongs to its region and only that region was checked. |
+| `vendors` | Vendor frontends (`lithe.transports.vendors`): one self-contained module per vendor endpoint implementing the same `LLMTransport` protocol — its address and auth, the body fields it adds, its outbound message rules, its reasoning decoding and its per-model rules, all in one file, built on the codecs and `wire`. A registry maps vendor names to frontends and `make_transport` consults it after the three protocol names, so `LLMConfig(transport="<vendor>")` reaches one. Two structure tests hold the line: a vendor module never imports another, and no vendor name appears in `codecs` or `wire`. A vendor joins only after its differences were verified against the live endpoint — until then that endpoint is served by the generic `chat` fallback, which probes; `examples/verify_vendors.py` runs that verification by hand (real endpoint, real tokens, key from the environment). A frontend's name is the endpoint that was checked, no wider. Four have joined. OpenCode Go (`transport="opencode_go"`), the gateway's Go root, which puts the three protocols behind one address and one key — Bearer on every path —, sends the session header the gateway keys its chat-path prompt cache by (`x-opencode-session`, the value of `LLMConfig.session_id`), and routes each model to the path it is native to (`claude-*` → Messages, `gpt-*` → Responses, everything else → chat-completions) unless the `base_url` already names a protocol's root or the call names a protocol (`LLMConfig.protocol` — the preset's entries name each Go model's own native path, verified per model). It composes the three protocol frontends — calls them, inherits nothing — so the same conformance suite covers it, on replies recorded from the gateway's Go root. DeepSeek's official endpoint (`transport="deepseek"`) adds one rule to chat-completions: a request that carries `tools` must carry the chain of thought back on every assistant turn of the tool loop, so the frontend sends each turn of the kernel's replay span with its chain as `reasoning_content` — an empty string where there is none — and nothing back without `tools`; it states the endpoint's spellings (`max_tokens`, `stream_options`) instead of probing for them, and builds its own body and outbound messages over the protocol module's client functions and the codec, because its one difference lies inside what the generic chat frontend fixes. The same conformance suite covers it, on replies recorded from the endpoint. DashScope's Beijing region (`transport="dashscope_beijing"`) — the OpenAI-compatible chat-completions endpoint of Alibaba Cloud Model Studio — adds one rule to chat-completions, and it is per model: whether a reasoning chain sent back on an assistant turn is read. Kimi K3 as Model Studio hosts it (`kimi-k3`, `kimi-k3.1-pro`) reads it, so the frontend sends the chain of each turn the kernel's replay policy names; Qwen, documented not to need it, and every model the table does not name are sent none, and a model outside the table gets the generic fallback's request byte for byte. It states the endpoint's spellings instead of probing for them, and builds its own body and outbound messages over the protocol module's client functions and the codec, as DeepSeek's does. The same conformance suite covers it once per rule, on replies recorded from the endpoint; the name says Beijing because a key belongs to its region and only that region was checked. Moonshot's Kimi open platform on its mainland-China root (`transport="moonshot_cn"`) adds one rule to chat-completions, and it is the endpoint's rather than a model's: the chain of thought goes back on the assistant turns the kernel's replay policy names, where the turn has one, because every model the catalog lists reads a chain sent back (it is counted as input) and none requires it — so there is no model table. It states what the endpoint fixes (`temperature` at 1.0, `top_p`, `n` and the penalties: another value is a 400 in the endpoint's own words, which the host reads because the frontend forwards what the host set) and its spellings (`max_completion_tokens`, which counts the chain) instead of probing for them, and builds its own body and outbound messages over the protocol module's client functions and the codec, as the two before it do. The same conformance suite covers it, on replies recorded from the endpoint; the name says `cn` because a key belongs to its platform — the mainland-China key is 401 on the international platform's root — and only that one was checked. |
 | `tools` | `ToolRegistry`: register / unregister / dispatch, READ/WRITE/META category filtering, argument validation (required + top-level types + enums), pre-validation argument **transforms** (path canonicalization, defaults, redaction), per-tool timeouts, and pre-dispatch **middleware** for audit, quota, or human-in-the-loop confirmation of write tools. |
 | `actions` | `Action` + `UndoEngine`: pure, storage-free undo; reverters may be sync or async. |
 | `memory` | `replay_messages` / `recap_text` / `window_with_recap` / `run_timeline` + the `MemoryProvider` protocol; two-sided, window-safe replay reconciliation drops orphaned tool rows instead of sending API-rejected payloads. |
@@ -101,11 +200,11 @@ store backend — the engine, persistence, run envelope, undo, and (via
 | `subagents` | `SubagentEngine` + `delegate` / `delegate_parallel` tools: isolated worker agents the orchestrator hands subtasks to — tagged for undo, bounded by `max_parallel`, per-delegation budgets, cancellation propagated from the parent run, live `subagent_progress` heartbeats. |
 | `admin` | Admin-panel tools: `tool_categories`, `list_tools_admin`, `list_tool_packages_admin`, `check_packages`. |
 | `patch` | `apply_patch`: line-oriented multi-file edits via the Codex `*** Begin Patch` envelope, a four-pass fuzzy matcher, and all-or-nothing application against an in-memory overlay. |
-| `providers` | Vendor presets: known-good `LLMConfig` fields per endpoint (openai / anthropic / zai / deepseek / openrouter / qwen / moonshot / opencode_go / dashscope_beijing) as plain data — `get_preset` / `apply_preset` merge a preset under host overrides (dict fields per key). Defaults, never truth: credentials and model always come from the caller, model-specific switches stay in `notes`. Each preset names its `transport` — a protocol (`chat` / `responses` / `messages`) or a registered vendor frontend (`opencode_go`, `dashscope_beijing`) — and the family's `document_format` dialect (see the `documents` bundle). |
+| `providers` | Vendor presets: known-good `LLMConfig` fields per endpoint (openai / anthropic / zai / deepseek / openrouter / qwen / moonshot / opencode_go / dashscope_beijing / moonshot_cn) as plain data — `get_preset` / `apply_preset` merge a preset under host overrides (dict fields key by key at every depth). Defaults, never truth: credentials and model always come from the caller. Each preset names its `transport` — a protocol (`chat` / `responses` / `messages`) or a registered vendor frontend (`opencode_go`, `dashscope_beijing`, `moonshot_cn`) — and the family's `document_format` dialect (see the `documents` bundle). A preset may also carry a `models` table — one entry per model id, saying what is true of that model *on that platform*, where on an aggregator the models differ in protocol, limits and the shape of their thinking switch: `protocol` (which of a multi-protocol gateway's paths the model takes; becomes `LLMConfig.protocol`), its `context_window` / `max_tokens` / `document_format` / replay defaults, and an effort table mapping each `reasoning_effort` level to the fields that ask for it in that model's spelling (`effort_levels` names a model's levels). OpenCode Go's table is every text model an account could call (26 on 2026-12-10): the catalog's own line per model beside what was asked of the endpoint for it, checked by `examples/verify_vendors.py`. `dashscope_beijing` has an entry for every model of an account's catalog that answered chat (86 on 2026-12-10): the output limit as the endpoint itself names it when refusing one, a context window where models.dev states one, and the thinking controls verified on it. `deepseek` and `moonshot_cn` have an entry for every model their catalogs list (2 and 5 on 2026-12-09): the catalog's context window, DeepSeek's output limit too (Moonshot states none, so none is written), `off` in the model's own `reasoning_effort: "none"` where the model takes it, and the input modalities each platform's documentation states (`deepseek-flash` takes images and `deepseek-v4-pro` does not; every Kimi model listed takes images and video). A model no entry names keeps the platform's fields alone; other model-specific switches stay in `notes`. |
 | `workspace` | Sandboxed file I/O: `read_file` / `write_file` / `edit_file` / `list_files` / `search_files` / `glob_files` with undo reverters, a stale-file guard that refuses to clobber externally changed files, symlink- and junction-safe directory walks, byte-faithful (EOL-preserving, strict UTF-8) reads/writes, and a default deny list for `.git` internals / `.env` / key files. |
 | `todos` | A per-scope task list the agent plans against: `TodoStore` + atomic JSON persistence + `update_todos` / `list_todos` tools + a `todos_block` for the system prompt. |
-| `images` | `image_info` (a stdlib-only header probe: dimensions, dpi, color mode) and `analyze_image` (one vision-model call, memoized per file hash + question) — image answers never enter the main conversation. |
-| `documents` | `document_info` (a stdlib-only probe: PDF version, OOXML subtype, best-effort page count) and `analyze_document` (one model call with the document as a content block, memoized per file hash + question). The block dialect follows the endpoint family: `document_format` = `inline-file` (OpenRouter family, incl. self-built same-format routers) / `files-api` (strict OpenAI two-step upload) / `none` (probe only); `LLMConfig.document_format` carries it, provider presets default it, a 400 names the mismatch. |
+| `images` | `image_info` (a stdlib-only header probe: dimensions, dpi, color mode) and `analyze_image` (one vision-model call, memoized per file hash + question) — image answers never enter the main conversation. The call goes through the frontend the `LLMConfig` names — the one a loop call takes — with the run's session id, so a platform with a frontend of its own is asked the way it takes; the `image_url` block is translated for whichever protocol answers. |
+| `documents` | `document_info` (a stdlib-only probe: PDF version, OOXML subtype, best-effort page count) and `analyze_document` (one model call with the document as a content block, memoized per file hash + question). The block dialect follows the endpoint family: `document_format` = `inline-file` (OpenRouter family, incl. self-built same-format routers) / `files-api` (strict OpenAI two-step upload) / `none` (probe only); `LLMConfig.document_format` carries it, provider presets default it, a 400 names the mismatch. The call goes through the config's frontend as the images bundle's does; the inline-file block is translated for whichever protocol answers (`input_file` on Responses, a `document` on Messages), while an uploaded file's id has no Messages block — there the tool reports the block it cannot translate rather than dropping it. Not every model reads documents: an entry names the dialect where a PDF was read. |
 | `sandbox` | `run_code` / `run_file`: Python execution with bubblewrap or passthrough backends, head+tail output truncation so tracebacks stay visible. WRITE-classified, so invisible in read-only modes. |
 | `command` | `run_command`: opt-in native shell execution (bash/sh on Unix-like systems, PowerShell/cmd on Windows), bounded by timeout/output limits and started in the host-selected workspace. Commands run with the host user's permissions and are not sandboxed or undoable. The dangerous-command fence is part of the tool: catastrophic commands (recursive deletion of a filesystem anchor, disk formatting, shutdown) are refused outright; destructive-but-scoped ones (`rm -r <path>`, `git push --force`, `sudo`, piped downloads, PowerShell `iex (irm …)`) need the host's approver, and stdin is classified too when the program runs what it reads. Quote-aware, so a commit message naming a command is not one. A speed bump, not a sandbox. |
 | `download` | `download_file`: streaming HTTP(S) ingress into the workspace — SSRF-guarded (every redirect hop re-validated, all resolved addresses must be globally routable), size-capped, time-budgeted, landed atomically. |

@@ -1,5 +1,322 @@
 # Changelog
 
+## 0.4.0 (2026-12-10)
+
+The preset round and the fourth vendor frontend: per-model entries for four
+platforms, a protocol field on the config, and the image and document tools
+asking through the platform's frontend.
+
+The fourth vendor frontend, and the first whose one rule is the endpoint's
+rather than a model's. Moonshot's Kimi open platform — checked on its
+mainland-China root, the platform the key at hand belonged to — documents the
+chain of thought going back with the conversation; asked of the live
+endpoint, every model the catalog lists read a chain sent back and none
+required it, so the frontend keeps no model table. Its checks also found what
+a host meets on that platform before anything else: a key that is refused by
+name on the other platform, sampling parameters the endpoint fixes, an output
+limit that counts the chain, an effort vocabulary that refuses nothing, and —
+for the account the checks ran on — a rate limit of three requests a minute
+and one request in flight per model, which the verification script now paces
+itself for. Nothing on the wire changed for an existing configuration, and no
+host changes a line. The suite is offline and goes 1180 → 1284 passed; the
+live checks are run by hand, never in CI.
+
+- **feature: Moonshot's mainland-China endpoint is the fourth vendor in the
+  registry** (`transports.vendors.moonshot_cn`, `bundles.providers`). The
+  chat-completions endpoint of Kimi's open platform under
+  `https://api.moonshot.cn/v1`, where a key belongs to its platform: the
+  mainland-China key is 401 `invalid_authentication_error` on the
+  international platform's root, `https://api.moonshot.ai/v1`, which is why
+  the module, the class, the registry key, the preset and the sample file all
+  say `cn`. *What the live endpoint does* was asked before anything was
+  written. No model checked needs a chain back and none refuses one: the turn
+  after a tool call is 200 with the chain not sent, sent as it came, sent as
+  an empty string, sent as `null`, sent fabricated, and sent on a turn the
+  endpoint never generated; and every model the catalog lists counts a chain
+  sent as input — `kimi-k3` 285 → 324 prompt tokens, `kimi-k3.1-pro` 272 →
+  304, `kimi-k2.6` 111 → 158, `kimi-k2.7-code` 112 → 153 and its high-speed
+  variant 112 → 144. With thinking off a chain sent is left out of the
+  context (the same prompt count either way). *What the frontend sends*: the
+  chain of each assistant turn the kernel's replay policy names
+  (`LLMConfig.reasoning_replay` / `reasoning_scope`), read off the
+  reasoning-source tag as the DeepSeek and DashScope frontends read it, and
+  only where the turn has one to give — this endpoint requires none, so
+  nothing is made up for a turn without a chain, and the rule is the
+  endpoint's, not a table's: the five models the catalog lists answered
+  alike. `reasoning_effort` goes as given: the catalog names `low`, `high`
+  and `max` for the K3 series, and values it does not name (`minimal`,
+  `medium`, an invented one) are 200 with thinking still on, so a misspelt
+  effort surfaces nowhere; thinking is turned off by
+  `reasoning_effort: "none"` or `thinking: {"type": "disabled"}` on the K3
+  series and on `kimi-k2.6`, and the `kimi-k2.7-code` pair takes neither (400
+  `invalid thinking: only type=enabled is allowed for this model`). *No
+  probes*: the output limit goes out as `max_completion_tokens`, the spelling
+  the endpoint documents (`max_tokens` is deprecated there and still taken);
+  it is honored (one token ends the reply with `finish_reason: length` and an
+  empty `content`) and it counts the chain — at the default effort a limit of
+  8 ends the reply before its tool call — which the preset's notes say out
+  loud. The sampling parameters are fixed (`temperature` at 1.0 — 0.6 on
+  `kimi-k2.6` with thinking off —, `top_p` at 0.95, `n` at 1, the penalties
+  at 0) and a host's other value is a 400 in the endpoint's own words: the
+  kernel sends `temperature` only when the host set one, and this frontend
+  forwards it rather than fixing it up as LiteLLM does. `tool_choice` is the
+  kernel's `auto` / `none` (`required` is taken on the K3 series and 400 on
+  the K2 models; a named function is 400 under thinking).
+  `stream_options.include_usage` is sent on streams, and beside
+  `stream: false` it is ignored. A session identifier goes on no wire: the
+  prompt cache is implicit and keyed by the prefix, in 256-token blocks —
+  its hits come and go at short intervals (twenty and forty seconds after a
+  write each missed once, later reads hit), so the checks record them rather
+  than judge them — and the same prefix was read under another
+  `prompt_cache_key` and under none, so `prompt_cache_key` and
+  `prompt_cache_options` (`ttl`: `5m` or `1h`) are the host's, through
+  `extra_body`. The `moonshot` preset is left as it was,
+  still on the fallback: pointing an existing preset at its frontend is the
+  preset round's work.
+- **design: a rule every model answers alike is the endpoint's, not a
+  model's** (`transports.vendors.moonshot_cn`, `bundles.providers`). The two
+  frontends before it taught the other lesson: DeepSeek's rule follows the
+  request (a chain goes back with `tools`), DashScope's follows the model
+  (Kimi K3 reads one, Qwen does not). Asked of every model this endpoint's
+  catalog lists, the answer was the same each time — a chain sent back is
+  counted, none is required, none is refused — so the frontend states one rule
+  for the endpoint and keeps no table; a model the catalog adds later is sent
+  its chain too, the vendor's documentation being the same for the line. The
+  choice is written where the next maintainer can reverse it (the plan's
+  decision list), because it is policy, not measurement.
+- **tests: Moonshot through the one exercise, and its own rules on the wire**
+  (`tests/samples_moonshot_cn.json`, `tests/test_frontends_moonshot_cn.py`,
+  `examples/verify_vendors.py`). The conformance pack is six real replies of
+  `kimi-k3` — three turns, each plain and as SSE — recorded at the endpoint's
+  defaults, thinking on; the second request of the loop carried the first
+  reply's chain back, the way the frontend sends it, and a test ties the pack
+  to its recorder and checks that nothing of the account is in the file. The
+  unit tests hold the frontend's own rules: which turns carry a chain and
+  which chain, nothing made up for a turn without one, the rule reaching
+  every model (the endpoint's, so no table), the body's spelling (the limit
+  as `max_completion_tokens`, the host's `temperature` forwarded), nothing
+  probed (the generic fallback under the same 400 makes the retry this
+  frontend does not), the stream, the address, no session on the wire — and,
+  through the runtime, the first reply's chain going back on step 2 for a
+  named model and for one the catalog never heard of. The script's Moonshot
+  section re-asks each fact the module states — a full run is about 180
+  requests over the two K3 models, the release gate among them: a real tool
+  loop through the runtime, plain and streamed, on each model, the second
+  request's chain compared with the first reply's by digest, beside a
+  contrast run of the same loop through the generic fallback — and asks the
+  K2 models only what the rule says of them, while the catalog still lists
+  them. `--record` takes the pack.
+- **tooling: the verification script paces itself to the account, and
+  strikes the account out of what the kernel logs**
+  (`examples/verify_vendors.py`). This endpoint's account is allowed three
+  requests a minute and one request in flight, per model; both limits answer
+  429 `rate_limit_reached_error` with `Retry-After`. The Moonshot section
+  holds a per-model flight lock for the whole of each request — the release
+  gate's runtime loop included, with two slots reserved for its two requests
+  — spaces request starts a minute, and waits out the 429s it still meets;
+  `MOONSHOT_RPM` raises the pace for an account allowed more. The endpoint
+  names the organization, the project and the key in those 429s, and the
+  kernel logs a failed call's body verbatim, so the section's `red()` also
+  strikes `org-`, `proj-` and `ak-` identifiers (JSON-escaped ones included),
+  and a logging filter applies it to the two loggers the runtime warns
+  through. None of it runs in CI.
+
+A preset was one dialect per platform, which an aggregator cannot honor:
+one address and one key serve models from many makers, and they differ. A
+preset now says what is true of a model *on its platform*, one entry per
+model id; `apply_preset` lays four layers — the platform, the model, the
+effort row the host's `reasoning_effort` selects, the host's own values —
+each winning over the ones before; `LLMConfig.protocol` carries the
+entry's protocol to the frontend that serves several; and the perception
+bundles ask the model through the same frontend a loop call takes. On
+OpenCode Go, asked of the live endpoint on 2026-12-10 with every text model
+the catalog lists and the account could call, the entries are written for
+all 26: the path each model is native to, its limits, what it takes as
+input, how it is asked to think and to stop, and where it reads a document.
+What that changes on the wire is what the entries say — a configuration on
+this preset now sends its model down the catalog's native path with the
+output limit as its `max_tokens`, and for seven models that is another path
+than before. Nothing else changed for an existing configuration: the three
+built-in protocols' requests are held to their recording, a preset without a
+`models` table lays what it did, and a host's own `protocol`, `max_tokens`
+and `extra_body` still win. The suite is offline and goes 1284 → 1326
+passed.
+
+- **design: a model's entry under its platform** (`bundles.providers`,
+  `runtime/config.py`). Asked of eight model families, `apply_preset(
+  "opencode_go", model=…)` returned the same fields for every one — no
+  protocol, no context window, no thinking switch — so a Claude model
+  behind that gateway ran with nothing declared, thinking asked for in
+  whatever shape the host guessed. Each preset may now carry a `models`
+  table keyed by exact model id. An entry states the protocol a
+  multi-protocol gateway serves the model through (`protocol`, which
+  becomes `LLMConfig.protocol`), its `context_window` / `max_tokens` /
+  `document_format` / `reasoning_replay` / `reasoning_scope` /
+  `extra_body`, the modalities it takes (`input`, which goes on no wire),
+  and an effort table: each level the host may ask for, mapped to the
+  fields that ask for it in that model's spelling, a value of `None` in a
+  row keeping its field off the wire. Where a row names `reasoning_effort`
+  the row's word stands — `"off"` said as `"none"`, or the field dropped
+  because the model is asked in another shape — and a level no row names
+  passes as given, the endpoint's own error naming what it takes. Nothing
+  is shared between platforms: the same model takes other effort values and
+  carries another id from one to the next (`claude-haiku-5-5` on OpenCode
+  Go, `anthropic/claude-haiku-5.5` on OpenRouter). A model no entry names
+  keeps the platform's fields and the family tables, as before.
+  `effort_levels(provider, model)` names the levels a host may ask for in
+  that model's spelling — what a picker offers, and what a host consults
+  before sending a level of its own such as `off`.
+- **change: the adaptive-thinking special case is an effort table, dict
+  fields merge at every depth, and a misspelt key fails at import**
+  (`bundles.providers`). The branch that put `extra_body["thinking"]`
+  together for Claude's newest families is gone from `apply_preset`: the
+  family list reads as one row per level, and the same code lays every
+  model's rows. `extra_body` / `default_headers` merge key by key at every
+  depth instead of one level deep — no shipped preset carried a dict
+  before, so no existing configuration changes; a test holds that a host's
+  `thinking.type` still wins and its sibling keys still sit under the mode
+  the preset named. The result shares no dict with the table or with the
+  caller's arguments, and `_check_tables` refuses, at import, a key this
+  module does not read: `contex_window` in a table of hundreds would
+  otherwise leave one model quietly without its limit.
+- **the entries: every OpenCode Go text model an account could call**
+  (`bundles.providers`). The 26 models asked of the live endpoint on
+  2026-12-10, in two tables read side by side: `_GO_CATALOG`, the catalog's
+  own line per model (the protocol it is native to, its context window, its
+  output limit, its input modalities — so that table can be taken from the
+  catalog again without touching what follows), and `_GO_CHECKED`, what was
+  asked of the endpoint beyond it. The catalog's output limit is sent as
+  `max_tokens` for each — accepted on every model and path asked, and
+  Claude's 128000 is the maximum its upstream names — so a Claude model on
+  Go leaves the Messages protocol's 4096 floor. The protocol is the
+  catalog's own native API: for seven models another path than the
+  frontend's table picks (Qwen and MiniMax M3 are native to Messages, Grok
+  and Subq Savant to Responses), and a real tool loop through the kernel
+  completed on each, plain and streamed; the table still decides for a
+  model no entry names. An `off` row is written where the model thinks by
+  default and a spelling switched it off — `reasoning_effort: "none"` on
+  most of the chat and Responses paths, `thinking: {"type": "disabled"}` on
+  Messages and on two chat models — and nowhere else: five models thought
+  through every spelling tried, and two do not think unless asked. On the
+  Messages path each level is asked in the adaptive mode. Where the catalog
+  and the endpoint disagreed the endpoint won: `longcat-2.5` named four
+  solid colours wrong, so its entry declares no image input. The five
+  models the gateway refused (contributor and free tiers: 403 by region,
+  400 for a privacy setting) have no entry — a refusal is the account's,
+  not the model's. `gemini-4-argon` is native to none of the three APIs
+  and is entered on chat-completions, where it answered.
+- **the protocol reaches the wire** (`runtime/loop.py`, `transports`). The
+  runtime hands `LLMConfig.protocol` to the frontend beside `session_id`;
+  every frontend takes it, and one reads it — the only one whose endpoint
+  serves several protocols. OpenCode Go now takes a model's path from the
+  first of three that speak: an address that already ends in a protocol's
+  path (the host typed it), the protocol named for the call (the preset's
+  entry or the host's word), the path the model is native to. The protocol
+  is spent there, on the choice of path, as the session id is on its
+  header: no protocol frontend is asked about it. A protocol the gateway
+  does not serve is refused by name. The promise made for `session_id` is
+  kept for it: `make_transport` wraps a host transport whose methods take
+  neither keyword and drops what it cannot take, so a transport written
+  before either — or between the two — needs no change.
+- **the perception bundles ask through the platform's frontend**
+  (`bundles._perception`, `bundles.images`, `bundles.documents`). An image
+  or document call used to go out as chat-completions whatever the
+  configuration said — a `ChatCompletionsTransport` of the bundle's own,
+  posting to `{base_url}/chat/completions` — which is not the request a
+  platform with a frontend of its own takes: on OpenCode Go it has neither
+  the protocol's path nor the session header the gateway refuses a request
+  without. The call now goes the way a loop call of the same configuration
+  goes: through the frontend `LLMConfig.transport` names, with the run's
+  session id found as the runtime finds it and the model's protocol beside
+  it. The message is still written in the kernel's chat shape and
+  translated by whichever protocol answers — an `image_url` block becomes
+  a Messages image source — and a block the protocol cannot translate
+  raises, so `analyze_document` reports the failure in so many words
+  instead of sending the document nowhere. The documents bundle's
+  inline-file block is now translated on every protocol — sent as it is on
+  chat-completions, as an `input_file` carrying the data on Responses, as a
+  `document` with a base64 source on Messages — each shape read back from
+  the live gateway with a one-page PDF; an uploaded file's id, which the
+  Messages protocol has no block for, still raises. On OpenCode Go a model
+  whose entry names `document_format` read the PDF through the preset's own
+  configuration, and an image was named on all three paths; the gateway has
+  no files upload (404) and refuses an uploaded file's id, so the two-step
+  dialect has nothing to offer there. A configuration on the fallback chat
+  frontend sends what it always sent.
+- **tooling: the verification script asks every entry and every row of a
+  preset** (`examples/verify_vendors.py`). Six checks join the OpenCode Go
+  section: `presets` — every entry answered through the runtime on its
+  entry's path with the catalog's output limit, and every row answered, an
+  `off` row leaving no reasoning by the gateway's count and by what the
+  body carries; `preset-gate` — the release gate on each entry that takes a
+  path the frontend's own table would not; `documents` and `images` — a PDF
+  and a red square through the perception bundles on each path, the files
+  upload's 404 and the refused file id; `output-limit`; and `refused` —
+  the models the gateway refused to the account, reported rather than
+  assumed. Run by hand on 2026-12-10: 108 passed beside the 57 of 12-09.
+- **DashScope's Beijing endpoint gets an entry for every model that
+  answered chat** (`bundles.providers`, `examples/verify_vendors.py`).
+  The platform hosts Qwen's models and third-party ones under their own
+  ids — by its documentation, the same model under several deployments,
+  each with its own thinking mode — so it takes the same per-model table,
+  keyed by its own ids and shared with no other preset. Asked on
+  2026-12-10 with every model of an account's catalog (197 ids; 88
+  answered chat; the third-party ones with a vendor prefix were all "not
+  activated" for that account), 86 are entered. Its catalog lists ids
+  only, so the output limit is read from the endpoint itself — it names
+  the range it takes when it refuses a `max_tokens` (`[1, 131072]` on
+  `qwen3.8-flash`) — and, where it validates nothing, from models.dev;
+  the context window is models.dev's reading of the platform's
+  documentation where it has the model, absent for most dated snapshots;
+  `image` only where the model named a solid-colour square. `off` is the
+  model's own `reasoning_effort: "none"` on 38 models (Qwen 3.5–3.8,
+  Qwen4, Kimi K3, DeepSeek V4.1 Flash, GLM 5–5.2) and
+  `thinking: {"type": "disabled"}` on the two DeepSeek models that have
+  no `none`; the eight models that think through every spelling
+  (thinking-only, as the documentation says of them) have no row.
+  `qwen-plus` and its snapshots that think, `qwen-flash` and
+  `tongyi-xiaomi-analysis-pro` read no effort field and think only when
+  asked, so every level is `enable_thinking: true` — where a host's
+  `reasoning_effort` used to be sent and silently ignored. The
+  confirmation run through the kernel is what found the eleven lines to
+  correct: three character models that name a wider range for ten
+  million than they enforce for the value sent, two models whose answer
+  has nothing the kernel can read, and one that answers nothing once
+  thinking is on. The entry checks of the verification script now serve
+  any preset with a `models` table (`--only presets`): 168 passed.
+- **DeepSeek's official endpoint and Moonshot's mainland-China one get
+  their entries** (`bundles.providers`, `examples/verify_vendors.py`). The
+  two presets take the same per-model table, in two tables read side by
+  side. DeepSeek: an entry for each of the two models its catalog lists —
+  a 1M context and a 384K output limit, both the endpoint's own (it names
+  `[1, 393216]` when it refuses a `max_tokens`) — so a configuration on
+  this preset now sends `max_tokens: 393216` for them (sent none, the
+  endpoint's default is 8K, 64K with thinking) and trims by token against
+  the window; `off` is the model's own `reasoning_effort: "none"`. Moonshot:
+  an entry for each of the five models an account's catalog listed, the
+  context length the catalog states (1M for the K3 series, 256K for the K2
+  models, which the documentation retires at the end of 2026), no output
+  limit (the endpoint states none; the 1048576 the documentation gives the
+  K3 series is left to the host), and `off` on the three models that take
+  it — the `kimi-k2.7-code` pair takes neither switch and has no row. The
+  input modalities are the one thing read of each platform's documentation
+  rather than asked of its endpoint, and the table says so: `deepseek-flash`
+  takes images and `deepseek-v4-pro` does not, as the catalog's own
+  `input_modalities` line states; every Kimi model listed takes text, image
+  and video, as the vision guide and the catalog's capability flags do. No
+  document dialect is declared for either: DeepSeek answers from a file
+  uploaded to its Files API and named by `file_id`, in a block shape and
+  under purposes the kernel's `files-api` does not write; Moonshot's way is
+  to put an uploaded file's extracted text in the prompt, and an inline
+  file block is a 400 there. Neither preset's `transport` changed —
+  `deepseek` still names the fallback. The verification script's `presets`
+  check now runs for both, each reading the catalog first and holding the
+  table to it — the entries' limits, and the modalities where the catalog
+  states them — and on Moonshot pacing every run as one request under the
+  model's flight lock. It was dry-run offline against stand-in endpoints,
+  five scenarios, and has not been run against the live endpoints, which
+  take a key. The suite is offline and goes 1326 → 1332 passed.
+
 ## 0.3.1 (2026-12-09)
 
 The vendor-frontend round. Vendor differences lived as conditional branches

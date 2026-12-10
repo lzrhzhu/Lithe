@@ -315,7 +315,9 @@ class ChatCompletionsTransport:
 
     ``session_id`` is accepted and unused: this frontend knows of no
     endpoint that wants one on the wire, and guessing a header name for an
-    unknown gateway would only cost a 400.
+    unknown gateway would only cost a 400. ``protocol`` is accepted and
+    unused as well: this frontend *is* one protocol, and an endpoint
+    nothing is known about is asked on the one it was called for.
 
     Also streams (:meth:`complete_stream`) when the runtime asks for it:
     server-sent-event chunks are parsed incrementally so the runtime can emit
@@ -376,6 +378,7 @@ class ChatCompletionsTransport:
         extra_body=None,
         extra_headers=None,
         session_id=None,
+        protocol=None,
     ) -> TransportResult:
         # include_reasoning / reasoning_scope are no-ops here: for an
         # endpoint nothing is known about, chat-completions reasoning
@@ -448,6 +451,7 @@ class ChatCompletionsTransport:
         extra_body=None,
         extra_headers=None,
         session_id=None,
+        protocol=None,
     ) -> AsyncIterator[dict]:
         """Streamed variant of :meth:`complete`.
 

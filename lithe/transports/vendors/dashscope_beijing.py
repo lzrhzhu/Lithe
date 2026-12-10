@@ -113,6 +113,15 @@ release gate — a real multi-turn tool loop through the runtime with
 ``transport="dashscope_beijing"``, plain and streamed — was run on one model
 per rule (``qwen3.8-flash``, ``kimi-k3``), not inferred.
 
+On 2026-12-10 every model of an account's catalog that answered chat was
+asked the same questions — 88 of the 197 ids it lists; the third-party
+ones with a vendor prefix were all "not activated" for that account — and
+what each answered is its entry in :mod:`lithe.bundles.providers`: the
+output limit it names when it refuses a ``max_tokens`` (the endpoint says
+``Range of max_tokens should be [1, N]``), the spelling that switches its
+thinking off, and whether it reads an image. Two more answered with
+nothing the kernel can read and have no entry.
+
 What was not checked: any other region (Singapore beyond that 401, Virginia,
 Tokyo), the workspace-specific domain the documentation recommends for this
 region (``{WorkspaceId}.cn-beijing.maas.aliyuncs.com``), the Responses-
@@ -207,8 +216,9 @@ class DashScopeBeijingTransport:
     replays after a 400 (``max_completion_tokens``; a stream without
     ``stream_options``): this endpoint's answers to both are known and
     written in the module doc, so a 400 here is the endpoint's own words
-    about what it got, and is raised as that. ``session_id`` is accepted and
-    unused. Streaming asks for in-stream usage, which the endpoint sends.
+    about what it got, and is raised as that. ``session_id`` and
+    ``protocol`` are accepted and unused. Streaming asks for in-stream
+    usage, which the endpoint sends.
     """
 
     def __init__(self) -> None:
@@ -238,6 +248,7 @@ class DashScopeBeijingTransport:
         extra_body: dict | None = None,
         extra_headers: dict | None = None,
         session_id: str | None = None,
+        protocol: str | None = None,
     ) -> TransportResult:
         payload_extra = _merge_extra(
             extra_body,
@@ -284,6 +295,7 @@ class DashScopeBeijingTransport:
         extra_body: dict | None = None,
         extra_headers: dict | None = None,
         session_id: str | None = None,
+        protocol: str | None = None,
     ) -> AsyncIterator[dict]:
         """Streamed variant of :meth:`complete`.
 

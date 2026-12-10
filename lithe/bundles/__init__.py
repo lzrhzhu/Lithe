@@ -29,7 +29,7 @@ from lithe.bundles.patch import (  # noqa: F401
     register_apply_patch_tool,
 )
 from lithe.bundles.providers import (  # noqa: F401
-    PRESETS, apply_preset, get_preset, known_providers,
+    PRESETS, apply_preset, effort_levels, get_preset, known_providers,
 )
 from lithe.bundles.sandbox import CodeRunner, register_code_tools  # noqa: F401
 from lithe.bundles.skills import (  # noqa: F401
@@ -59,7 +59,7 @@ __all__ = [
     "SubagentEngine", "SubagentRoster", "SubagentSpec", "TodoStore",
     "ToolPackage", "Workspace",
     "apply_preset", "assemble_messages", "check_packages",
-    "get_preset", "known_providers", "list_tool_packages_admin",
+    "effort_levels", "get_preset", "known_providers", "list_tool_packages_admin",
     "list_tools_admin", "make_delegate_tool", "make_parallel_delegate_tool",
     "package_meta", "package_of", "parse_servers", "register_apply_patch_tool",
     "register_code_tools", "register_command_tools", "register_download_tools",

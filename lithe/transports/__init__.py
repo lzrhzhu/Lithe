@@ -20,9 +20,10 @@ knows neither.
   - :class:`ChatCompletionsTransport` (:mod:`lithe.transports.openai_chat`)
     — ``/chat/completions``: the default, and the generic *fallback* for an
     endpoint nothing is known about (it probes a 400's own words for the
-    known alternative spellings). The module also carries the one-shot
-    :func:`~lithe.transports.openai_chat.chat_completion` client used by the
-    perception bundles.
+     known alternative spellings). The module also carries the one-shot
+     :func:`~lithe.transports.openai_chat.chat_completion` client that
+     chat-completions is spoken through, by the vendor frontends of that
+     protocol and by the perception bundles' calls alike.
   - :class:`ResponsesTransport` (:mod:`lithe.transports.openai_responses`) —
     ``Responses API`` (``/responses``), the 2025 standard that supersedes
     chat completions.
@@ -41,8 +42,8 @@ A host picks a frontend via ``LLMConfig(transport="chat" | "responses" |
 "messages" | <vendor name>)`` or passes a custom :class:`LLMTransport`.
 ``lithe`` stays storage-/host-agnostic — these are wire protocols and
 endpoint dialects, not host specifics: a provider preset's ``transport``
-field names the frontend, which is the only place vendor knowledge enters a
-configuration.
+field names the frontend, and its model entries say what is true of one
+model on that endpoint, ``LLMConfig.protocol`` among it.
 
 This package was a single ``lithe/transports.py`` module until 0.1.9; every
 name importable from it back then is still importable from ``lithe.transports``
@@ -87,7 +88,7 @@ _BUILTIN = {
 # Keyword arguments a host's transport predates: when its ``complete`` /
 # ``complete_stream`` take neither the keyword nor ``**kwargs``, the shim
 # below drops it on the way in, and the old host needs no change.
-_GROWN_KEYWORDS = ("session_id",)
+_GROWN_KEYWORDS = ("session_id", "protocol")
 
 
 def _takes_keyword(fn: Any, name: str) -> bool:
@@ -129,11 +130,13 @@ class _LegacyTransport:
     called the way it was written.
 
     :func:`make_transport` hands the runtime one of these when a custom
-    transport's ``complete`` / ``complete_stream`` take neither
-    ``session_id`` nor ``**kwargs``: that keyword is dropped on its way in
-    and everything else is forwarded untouched, so the old host needs no
-    change for a parameter it never heard of. A transport that accepts the
-    keyword — or ``**kwargs`` — is never wrapped and sees it.
+    transport's ``complete`` / ``complete_stream`` take neither a keyword
+    the protocol has grown (``session_id``, ``protocol``; the list is
+    :data:`_GROWN_KEYWORDS`) nor ``**kwargs``: each keyword it cannot take
+    is dropped on its way in and everything else is forwarded untouched, so
+    the old host needs no change for a parameter it never heard of. A
+    transport that accepts the keyword — or ``**kwargs`` — is never wrapped
+    and sees it.
 
     Anything not defined here resolves on the wrapped transport, so a host
     reading its own attributes off ``runtime.transport`` still can, and a
@@ -192,10 +195,11 @@ def make_transport(spec: str | LLMTransport) -> LLMTransport:
 
     An :class:`LLMTransport` instance — a host's own transport — is
     returned as-is, with one exception made for older hosts: a transport
-    whose methods take neither ``session_id`` nor ``**kwargs`` comes back
-    wrapped in :class:`_LegacyTransport`, which drops that keyword on the
-    way in. The protocol grew the parameter; a host that never heard of it
-    must not be made to fail with a ``TypeError`` mid-run for that.
+    whose methods take neither ``session_id`` nor ``protocol`` nor
+    ``**kwargs`` comes back wrapped in :class:`_LegacyTransport`, which
+    drops each keyword it cannot take on the way in. The protocol grew
+    those parameters; a host that never heard of them must not be made to
+    fail with a ``TypeError`` mid-run for that.
     """
     if isinstance(spec, str):
         cls = _BUILTIN.get(spec)
