@@ -441,8 +441,11 @@ _DASHSCOPE_BEIJING_CHECKED: dict[str, dict[str, Any]] = {
 # catalog's own line as its documentation prints it — ``input_modalities``:
 # ``["text", "image"]`` on ``deepseek-flash``, the one model the vision
 # guide names, ``["text"]`` on ``deepseek-v4-pro``, "not supported" there —
-# read on 2026-12-10 and not asked of the endpoint: no image was sent to
-# either model. A document is no modality there: ``deepseek-flash`` answers
+# read on 2026-12-10, and what the live catalog states of both models when
+# it is asked (``examples/verify_vendors.py deepseek``, the same day). No
+# image was sent to either model; the output limit was, as each entry's
+# ``max_tokens``, and both models took it. A document is no modality
+# there: ``deepseek-flash`` answers
 # from one uploaded to the Files API and named by ``file_id``, which none
 # of the kernel's dialects writes (the preset's notes say how). The ids the
 # endpoint answers with ``deepseek-flash`` are not listed and have no
@@ -461,7 +464,9 @@ _DEEPSEEK_CATALOG: dict[str, tuple[int, int, tuple[str, ...]]] = {
 # too). The other levels the endpoint names — ``minimal``, ``low``,
 # ``medium``, ``high``, ``xhigh``, ``ultra``, ``max``, ``high`` the default
 # — are taken as the kernel spells them, with thinking on, and any other
-# value is a 422 naming them: no row is written for them.
+# value is a 422 naming them: no row is written for them. Each row was
+# asked through the runtime on 2026-12-10: switched off, a reply carries
+# no chain and no reasoning count.
 _DEEPSEEK_CHECKED: dict[str, dict[str, Any]] = {
     "deepseek-flash": {"thinking": {"off": _EFFORT_NONE}},
     "deepseek-v4-pro": {"thinking": {"off": _EFFORT_NONE}},
@@ -475,11 +480,12 @@ _DEEPSEEK_CHECKED: dict[str, dict[str, Any]] = {
 # the limit counts the chain, so a small one is spent before the answer.
 # (The documentation says the K3 series takes ``max_completion_tokens`` up
 # to 1048576; that was not asked of the endpoint, and is not sent.) The
-# modalities are the documentation's, read on 2026-12-10 and not asked of
-# the endpoint: every model listed takes text, image and video — the vision
-# guide names the K3 series, the overview and the catalog's own
-# ``supports_image_in`` / ``supports_video_in`` the K2 models too — an
-# image as a base64 ``image_url``, a video as ``ms://<file-id>``. A document
+# modalities are the documentation's, read on 2026-12-10: every model
+# listed takes text, image and video — the vision guide names the K3
+# series, the overview the K2 models too — an image as a base64
+# ``image_url``, a video as ``ms://<file-id>``; asked the same day, the
+# catalog's own ``supports_image_in`` / ``supports_video_in`` were true of
+# all five models. No image was sent to a model. A document
 # is no modality there: the platform's way is to upload one for extraction
 # and put the text in the prompt, and an inline file block is a 400. The
 # documentation retires the K2 models at the end of 2026, and lists
@@ -501,7 +507,11 @@ _MOONSHOT_CN_CATALOG: dict[str, tuple[int | None, int | None, tuple[str, ...]]] 
 # has no ``off`` row and a host's ``off`` is the endpoint's to answer. The
 # efforts the catalog names for the K3 series (``low``, ``high``, ``max``,
 # ``max`` the default) go out as the kernel spells them, and a value it
-# does not name is a 200 with thinking still on.
+# does not name is a 200 with thinking still on. Each row was asked through
+# the runtime on 2026-12-10: switched off, no chain comes back — the K3
+# models send no reasoning count with it, ``kimi-k2.6`` counts one
+# reasoning token for the chain that came back empty, by either field that
+# switches its thinking off.
 _MOONSHOT_CN_CHECKED: dict[str, dict[str, Any]] = {
     "kimi-k3": {"thinking": {"off": _EFFORT_NONE}},
     "kimi-k3.1-pro": {"thinking": {"off": _EFFORT_NONE}},
@@ -599,16 +609,19 @@ PRESETS: dict[str, dict[str, Any]] = {
                   "transport=\"deepseek\" 按规则回传推理链（没有链的轮补空串），工具"
                   "循环请显式用它；本预设默认的 chat 兜底前端不回传，靠端点对自己"
                   "生成过的轮自行补回。max_tokens 取值 1 到 393216。"
-                  "条目（2026-12-09 核对）：目录的两个模型 deepseek-flash、"
+                  "条目（2026-12-09 核对，12-10 经内核逐条在线核对）：目录的两个模型 "
+                  "deepseek-flash、"
                   "deepseek-v4-pro 各一条，上下文 1048576、输出上限 393216 都是目录"
                   "和端点自己说的；有了条目，这两个模型的每个请求都带 "
-                  "max_tokens: 393216（宿主自己设的 max_tokens 仍然优先；不设时端点"
+                  "max_tokens: 393216（12-10 实测两个模型都接受；宿主自己设的 "
+                  "max_tokens 仍然优先；不设时端点"
                   "默认 8K，思考模式 64K、effort 为 max 时 128K），上下文长度"
                   "也让内核的中途裁剪按 token 校准。off 一档是模型自己的 "
                   "reasoning_effort: none；文档给的映射是 minimal→low、"
                   "medium/xhigh→high、ultra→max。"
-                  "输入模态取目录的 input_modalities（2026-12-10 读文档，没有向"
-                  "端点问过）：deepseek-flash 收文本和图像（image_url 里放 base64 "
+                  "输入模态取目录的 input_modalities（2026-12-10 读文档，同日在线"
+                  "核对，目录自己说的与条目一致；没有给模型发过图像）："
+                  "deepseek-flash 收文本和图像（image_url 里放 base64 "
                   "data URL 或 http(s) 网址，JPEG/PNG/GIF/WebP），deepseek-v4-pro "
                   "只有文本。文档：deepseek-flash 能回答上传到 Files API 的文件"
                   "（PDF、Office 等，上传时 purpose 选 text_recognition 或 "
@@ -739,22 +752,27 @@ PRESETS: dict[str, dict[str, Any]] = {
                  "这个端点在过载时回 429 `engine_overloaded_error`（不带 Retry-After），"
                  "按账号档位还有很紧的限速；把 LLMConfig.sleep_429 设成几十秒，内核的重试"
                   "才有地方等。chat content 不收文档块（内联 file 块是 400）。"
-                  "条目（2026-12-09 核对）：目录的五个模型各一条，上下文长度取目录"
-                  "（K3 系列 1048576，K2 系列 262144）；输出上限不写——端点自己不说"
-                  "上限、默认 131072，设小了会被思考用完（文档说 K3 系列最大可设"
-                  " 1048576，输入加输出超过窗口时 API 会自动调低）。off 一档："
-                  "kimi-k3、kimi-k3.1-pro、kimi-k2.6 是模型自己的 reasoning_effort: "
-                  "none（文档说 K3 不支持 thinking、kimi-k2.6 不支持 "
-                  "reasoning_effort，关 kimi-k2.6 用 thinking.type: disabled——两种"
-                  "写法 12-09 都实测关得掉）；kimi-k2.7-code 两个关不掉，没有这一档，"
-                  "宿主的 off 原样发出、端点回 400。"
-                  "输入模态取文档（2026-12-10 读，没有向端点问过）：五个模型都收"
-                  "文本、图像和视频，图像是 image_url 里放 base64 data URL（不支持"
-                  "公网网址），视频是 ms://<file-id>。文档问答的办法是把文件上传"
-                  "（purpose=file-extract）抽取成文本再放进提示词，对话里没有文档块"
-                  "（内联 file 块是 400）。K2 三个文档说 2026 年 12 月底全面下线；"
-                  "文档还列了 kimi-k3.1-pro-highspeed，12-09 这个账号的目录里没有，"
-                  "没有条目。",
+                   "条目（2026-12-09 核对，12-10 经内核逐条在线核对）：目录的五个"
+                   "模型各一条，上下文长度取目录"
+                   "（K3 系列 1048576，K2 系列 262144）；输出上限不写——端点自己不说"
+                   "上限、默认 131072，设小了会被思考用完（文档说 K3 系列最大可设"
+                   " 1048576，输入加输出超过窗口时 API 会自动调低）。off 一档："
+                   "kimi-k3、kimi-k3.1-pro、kimi-k2.6 是模型自己的 reasoning_effort: "
+                   "none（文档说 K3 不支持 thinking、kimi-k2.6 不支持 "
+                   "reasoning_effort，关 kimi-k2.6 用 thinking.type: disabled——两种"
+                   "写法 12-09 都实测关得掉；12-10 实测关掉后 K3 两个不带回推理链、"
+                   "也不计推理 token，kimi-k2.6 带回空链、计 1 个推理 token，两种"
+                   "写法一样）；kimi-k2.7-code 两个关不掉，没有这一档，"
+                   "宿主的 off 原样发出、端点回 400。"
+                   "输入模态取文档（2026-12-10 读，同日在线核对：目录的 "
+                   "supports_image_in / supports_video_in 对五个模型都是真；没有给"
+                   "模型发过图像）：五个模型都收"
+                   "文本、图像和视频，图像是 image_url 里放 base64 data URL（不支持"
+                   "公网网址），视频是 ms://<file-id>。文档问答的办法是把文件上传"
+                   "（purpose=file-extract）抽取成文本再放进提示词，对话里没有文档块"
+                   "（内联 file 块是 400）。K2 三个文档说 2026 年 12 月底全面下线；"
+                   "文档还列了 kimi-k3.1-pro-highspeed，12-09 这个账号的目录里没有，"
+                   "12-10 目录还是这五个，没有条目。",
     },
 }
 

@@ -1,5 +1,38 @@
 # Changelog
 
+## Unreleased
+
+The two entry checks 0.4.0 shipped dry-run only, run against the live
+endpoints on 2026-12-10. Nothing on the wire changed.
+
+- **DeepSeek's and Moonshot's entries hold against their endpoints**
+  (`examples/verify_vendors.py`, the notes of two presets). `deepseek --only
+  presets --only catalog`: 9 passed. The catalog lists the two entered
+  models with the limits the entries carry, and states `input_modalities`
+  as the documentation had printed it; each model answered through the
+  runtime with `max_tokens: 393216` on the wire — until then a value the
+  endpoint had named only when refusing a larger one, and that no request
+  had carried. `moonshot_cn --only presets --only catalog`: 13 passed. The
+  catalog lists the five entered models and no other
+  (`kimi-k3.1-pro-highspeed` still absent, the K2 models still listed),
+  `supports_image_in` and `supports_video_in` are true of all five, and
+  the context lengths are as entered. No image was sent to a model of
+  either platform.
+- **An `off` row is judged against what the endpoint counts for an empty
+  chain** (`examples/verify_vendors.py`). The first Moonshot run failed
+  one check: with the thinking switched off on `kimi-k2.6`, the chain
+  comes back empty and the endpoint counts one reasoning token for it —
+  the same by `reasoning_effort: "none"`, the entry's row, as by
+  `thinking: {"type": "disabled"}`; one on seven asks, the chain empty on
+  every one — where the K3 models send no chain and no count at all. The
+  row was right; the check was stricter than that accounting allows.
+  `check_preset_rows` takes what an empty chain costs on an endpoint
+  (`empty`: none by default, so every other section judges as it did) and
+  the Moonshot section passes `MS_EMPTY_CHAIN`, with the evidence line
+  saying so where that is what let a row pass. The two presets' notes say
+  the modalities were held to the live catalogs, and what an `off` reply
+  looks like on each Kimi model.
+
 ## 0.4.0 (2026-12-10)
 
 The preset round and the fourth vendor frontend: per-model entries for four

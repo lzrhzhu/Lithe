@@ -483,7 +483,8 @@ def test_the_deepseek_entries_are_the_catalog_s_line_plus_what_was_asked():
     """DeepSeek 官方的条目是两张表读在一起：目录的两个模型各一行，上下文和输出上限都是
     目录说的（端点拒绝超限的 max_tokens 时说的也是这个数），输入模态取目录的
     input_modalities——文档里印着的样子（deepseek-flash 收图像，deepseek-v4-pro 不收），
-    没有向端点问过；核对过的只有 off 一档，是模型自己的 reasoning_effort: none。
+    与 12-10 在线核对的目录一致，没有给模型发过图像；核对过的只有 off 一档，是模型
+    自己的 reasoning_effort: none。
     端点只有 chat 一条路径，条目不写协议，也不声明文档方言（文档走 Files API 加
     file_id，内核没有对应的方言）。"""
     from lithe import LLMConfig
@@ -524,13 +525,14 @@ def test_the_deepseek_entries_are_the_catalog_s_line_plus_what_was_asked():
     assert not {"context_window", "max_tokens"} & set(alias)
     assert alias["reasoning_effort"] == "off"
     notes = PRESETS["deepseek"]["notes"]
-    assert "393216" in notes and "input_modalities" in notes and "没有向端点问过" in notes
+    assert "393216" in notes and "input_modalities" in notes and "没有给模型发过图像" in notes
 
 
 def test_the_moonshot_cn_entries_are_the_catalog_s_line_plus_what_was_asked():
     """Kimi 开放平台（中国大陆）的条目是两张表读在一起：目录的五个模型各一行，上下文长度
     取目录；输出上限不写（端点自己不说上限：默认 131072、不校验，设小了会被思考用完）；
-    输入模态取文档——五个模型都收文本、图像、视频，没有向端点问过。
+    输入模态取文档——五个模型都收文本、图像、视频，与 12-10 在线核对的目录旗标
+    （supports_image_in / supports_video_in）一致，没有给模型发过图像。
     off 一档只写在关得掉的三个模型上，是模型自己的 reasoning_effort: none；
     kimi-k2.7-code 两个关不掉，宿主的 off 原样交给端点。"""
     from lithe import LLMConfig
@@ -566,8 +568,8 @@ def test_the_moonshot_cn_entries_are_the_catalog_s_line_plus_what_was_asked():
     # the older preset is not this platform's table: an entry is never shared
     assert "models" not in PRESETS["moonshot"]
     assert "262144" in PRESETS["moonshot_cn"]["notes"]
-    # the modalities say where they come from, since no endpoint was asked
-    assert "没有向端点问过" in PRESETS["moonshot_cn"]["notes"]
+    # the modalities say where they come from: no model was sent an image
+    assert "没有给模型发过图像" in PRESETS["moonshot_cn"]["notes"]
 
 
 def test_the_shared_rows_are_never_written_through():

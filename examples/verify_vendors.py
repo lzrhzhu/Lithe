@@ -75,11 +75,16 @@ Three kinds of check, per vendor:
   row. Those entries' input modalities were read of each platform's
   documentation, no image having been sent to a model of either; each
   catalog states them too (``input_modalities`` there,
-  ``supports_image_in`` / ``supports_video_in`` here), so each section's
-  catalog check holds the entries to it, where the catalog states them.
-  There every check reads the catalog first and holds the table to it, and
-  on Moonshot every run is one request, paced as the rest of that section
-  is.
+   ``supports_image_in`` / ``supports_video_in`` here), so each section's
+   catalog check holds the entries to it, where the catalog states them —
+   and both do: both sections' checks were run against the live endpoints
+   on 2026-12-10, every entry answered through the runtime (DeepSeek's with
+   the catalog's output limit on the wire), and an ``off`` row is judged
+   against what the endpoint counts for an empty chain
+   (``check_preset_rows``).
+   There every check reads the catalog first and holds the table to it, and
+   on Moonshot every run is one request, paced as the rest of that section
+   is.
 - **the release gate** — a real multi-turn tool loop through
   :class:`~lithe.AgentRuntime` with ``transport="<vendor>"``, on every path,
   streaming and plain;
@@ -1010,13 +1015,16 @@ async def check_preset_entries(e: Endpoint, rep: Report, provider: str = "openco
 
 async def check_preset_rows(e: Endpoint, rep: Report, provider: str = "opencode_go", *,
                             run: Callable[..., Awaitable[tuple[RunStats, _UsageTap]]] | None = None,
-                            models: Any = None) -> None:
+                            models: Any = None, empty: int = 0) -> None:
     """Every row of every entry of a vendor preset: asked through the
     runtime in the model's own spelling, the level is answered — and an
     ``off`` row leaves no reasoning in the reply: none by the endpoint's
     count, and no chain in the body (the count is blind to some models'
-    thinking, so both are looked at). *run* and *models* as in
-    :func:`check_preset_entries`."""
+    thinking, so both are looked at). *empty* is what the endpoint counts
+    for a chain that came back empty — none where it sends no count with
+    one; Moonshot's mainland-China endpoint counts one on ``kimi-k2.6``,
+    whichever field switches the thinking off (``MS_EMPTY_CHAIN``). *run*
+    and *models* as in :func:`check_preset_entries`."""
     ask = run or _preset_run
     spent = 0.0
 
@@ -1028,12 +1036,17 @@ async def check_preset_rows(e: Endpoint, rep: Report, provider: str = "opencode_
             problems = []
             if stats.status != "done":
                 problems.append(f"status {stats.status}: {e.red(str(stats.error))[:160]}")
-            if level == "off" and (any((n or 0) > 0 for n in tap.reasoning) or any(tap.chains)):
+            counted = any((n or 0) > empty for n in tap.reasoning)
+            if level == "off" and (counted or any(tap.chains)):
                 problems.append(f"reasoning still came back: {tap.reasoning}, chains {tap.chains}")
+            priced = f"; an empty chain counts {empty} on this endpoint" if (
+                level == "off" and empty and not counted
+                and any(n == empty for n in tap.reasoning)) else ""
             (rep.fail if problems else rep.ok)(
                 f"preset row: {model} {level}", "; ".join(problems) or (
                     f"done, {tap.reasoning} reasoning tokens by the endpoint's count, "
-                    f"{tap.chains} chain as it came back, answer: {_brief(stats.final_text, 30)}"))
+                    f"{tap.chains} chain as it came back, answer: {_brief(stats.final_text, 30)}"
+                    f"{priced}"))
 
     wanted = PRESETS[provider]["models"]
     if models is not None:
@@ -2910,6 +2923,14 @@ MS_FINAL = {"role": "assistant", "content": "It is 11C and cloudy in Paris."}
 # to the endpoint, the size the check was established at, of which the first
 # three 256-token blocks are what gets written and read.
 MS_CACHE_REPEATS = 40
+# What the endpoint counts of a chain that came back empty with the thinking
+# switched off on kimi-k2.6: one reasoning token, by either field that
+# switches it off there — reasoning_effort none, asked four times on
+# 2026-12-10, thinking disabled three, one every time and the chain empty
+# every time. The K3 models send no chain and no count at all when switched
+# off. An off row is judged against what the endpoint counts for an empty
+# chain, so one is none here.
+MS_EMPTY_CHAIN = 1
 
 
 class _MsRedacted(logging.Filter):
@@ -3892,7 +3913,8 @@ async def ms_check_presets(e: _MsEndpoint, models, rep: Report) -> None:
               if model in listed_set and (narrow is None or model in narrow)]
     await asyncio.gather(
         check_preset_entries(e, rep, provider="moonshot_cn", run=_ms_preset_run, models=wanted),
-        check_preset_rows(e, rep, provider="moonshot_cn", run=_ms_preset_run, models=wanted))
+        check_preset_rows(e, rep, provider="moonshot_cn", run=_ms_preset_run, models=wanted,
+                          empty=MS_EMPTY_CHAIN))
 
 
 MS_CHECKS: dict[str, Callable[[_MsEndpoint, Any, Report], Awaitable[None]]] = {
