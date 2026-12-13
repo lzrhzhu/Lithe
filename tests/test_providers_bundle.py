@@ -15,7 +15,7 @@ from lithe.bundles.providers import (
 def test_known_providers_cover_documented_set():
     names = known_providers()
     for expected in ("openai", "anthropic", "zai", "deepseek", "openrouter",
-                     "qwen", "moonshot"):
+                     "qwen", "moonshot", "kimi_code_cn"):
         assert expected in names
     assert names == sorted(names)
 

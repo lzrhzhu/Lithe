@@ -2,10 +2,10 @@
 
 | 项 | 内容 |
 | --- | --- |
-| 状态 | 第 1–5 批（含第 4 批的两家）随 v0.3.1 发布（`edb0025`）；第四家厂商前端 Moonshot 中国大陆（`moonshot_cn`）、12-10 的预设改向（模型条目、`LLMConfig.protocol`、感知调用改走平台前端）、Go 的 26 个条目、百炼的 86 个条目，以及 DeepSeek 与 Kimi 的 7 个条目（输入模态读官方文档），一并随 v0.4.0 提交、推送并在 GitHub 发布（标签 `v0.4.0`），由 GitHub Actions 发布到 PyPI；发版后 DeepSeek 与 Kimi 两组条目检查对着真端点跑过，全过，由此的一小批改动已提交（`f8a2493`，0.5 末尾）；lithe-cli 的配套改动已提交（`2f79137`）；两个都没有推送；第 6、7 批的其余部分见 0.1。详见第 0 节（实施交接） |
+| 状态 | 第 1–5 批（含第 4 批的两家）随 v0.3.1 发布（`edb0025`）；第四家厂商前端 Moonshot 中国大陆（`moonshot_cn`）、12-10 的预设改向（模型条目、`LLMConfig.protocol`、感知调用改走平台前端）、Go 的 26 个条目、百炼的 86 个条目，以及 DeepSeek 与 Kimi 的 7 个条目（输入模态读官方文档），一并随 v0.4.0 提交、推送并在 GitHub 发布（标签 `v0.4.0`），由 GitHub Actions 发布到 PyPI；发版后 DeepSeek 与 Kimi 两组条目检查对着真端点跑过，全过，由此的一小批改动已提交（`f8a2493`，0.5 末尾）；lithe-cli 的配套改动已提交（`2f79137`）；内核的这些提交随 v0.4.1 一起推送，lithe-cli 的没有推送；12-13 另有两件随 v0.4.1 发布：内核发给模型端点的每个请求都带自己的 `User-Agent: lithe/<版本>`，第五家厂商前端 Kimi Code（`kimi_code_cn`，会员订阅的编程 API，读官方文档写成，没有向端点问过）；第 6、7 批的其余部分见 0.1。详见第 0 节（实施交接） |
 | 适用范围 | `lithe` 内核包（`transports`、`bundles/providers.py`、`runtime/config.py`），以及 `lithe-cli` 的少量配套改动 |
 | 基线版本 | `lithe 0.2.3`、`lithe-cli 0.4.3` |
-| 当前版本 | `lithe 0.4.0`（预设改向、Moonshot 前端与四家的条目随它发布；上一版 0.3.1）。`lithe-cli` 仍是 0.4.3，它的虚拟环境里装的内核副本还是 0.2.3，见 0.8 |
+| 当前版本 | `lithe 0.4.1`（内核的名字上线路、第五家前端 Kimi Code；上一版 0.4.0，预设改向、Moonshot 前端与四家的条目）。`lithe-cli` 仍是 0.4.3，它的虚拟环境里装的内核副本还是 0.2.3，见 0.8 |
 | 一句话 | 把厂商差异从通用传输层的条件分支里搬出来，改成"每个厂商一个自成一体、直接走 httpx 的前端"，结构类比 GCC：前端按语言各写各的，中间表示和中端共用 |
 
 本计划给实施对话使用。请按第 6 节的批次顺序做，每批满足验收标准后再进入下一批。第 5 节列出的公开面必须保持不变。第 9 节是需要真实密钥才能确认的事项，没有验证过的内容不得写进厂商文件并发版。
@@ -26,7 +26,7 @@
 
 - **代码在哪**：都已提交并推送。第 1–3 批在 `1277ec4`，第 5 批在 `055d927`；第 4 批的两家（DeepSeek 官方端点、百炼北京地域，都是 12-09 做的）连同版本号在 `edb0025`，也就是 v0.3.1：标签 `v0.3.1`，GitHub 发布页是 2026-12-09 11:17（+0800）。第四家（Moonshot 中国大陆，`moonshot_cn`，12-09 下午）连同 12-10 的预设改向（内核和 lithe-cli 两边）、四家预设的模型条目，12-10 晚随 v0.4.0 提交、推送并发布（标签 `v0.4.0`，PyPI 由 `publish.yml` 发布）；lithe-cli 的配套改动已提交（`2f79137`，合成一个提交；未推送、未发版，版本仍是 0.4.3）。v0.4.0 的提交是 `3eaa734`，标签 `v0.4.0`，GitHub 发布页是 https://github.com/lzrhzhu/Lithe/releases/tag/v0.4.0 ，PyPI 上 2026-12-10 08:40 UTC 发布。发版后（12-10）DeepSeek、Kimi 两组条目检查对着真端点跑过（9 项、13 项全过），由此改了核对脚本的一处判定、两个预设的 notes 和对应测试，连同 `CHANGELOG` 的 Unreleased、本文档和交接文档，提交为 `f8a2493`。两个仓库都没有推送，工作区都干净。
 - **做完了什么**：传输层拆成"编解码器 + 前端 + 线路"三层，现有宿主线上的请求与 0.2.3 逐字节相同；前三家厂商前端入库，发版门槛都已过：OpenCode Go；DeepSeek 官方端点（文档写明"带 `tools` 必须回传推理链"，第一家规则落在请求体里的厂商）；百炼北京地域（要不要回传推理链由模型决定：Kimi K3 读，Qwen 不读）。第四家 Moonshot 中国大陆（`moonshot_cn`）在 12-09 下午做完，在工作区里，发版门槛已过：回传的推理链每个模型都读、没有模型要求，所以前端只有一条端点级的规则，没有模型表。
-- **下一步从哪开始**：0.7 节。第 1–5 批已经发布，接下来是第 6 批，其中 0.6 节的两项决定（`deepseek`、`qwen` 两个预设指向谁）各只有一行；第 6 批的另外两家薄前端（`zai`、`openrouter`）要先有密钥核对，`moonshot` 的已经在工作区里做完；工作区里这一轮（Moonshot 前端和本文档的修订）还没提交，提交与否等维护者定。做第 7 批之前，先把 lithe-cli 虚拟环境里的内核副本重装成 0.3.1。12-10 另有一轮预设改向（内核和 lithe-cli 两边）也在工作区里、未提交，接手时先看 0.2 末尾的决定和 0.7 第 6 项。12-10 晚另写了一份简短交接 `docs/handoff-2026-12-10.md`，接手先读它；其中记着一件没完成的事：维护者问 DeepSeek、Kimi 要不要做"如下的修改"，清单没有贴进来，要先向维护者要。（**12-10 晚已办**：维护者说不用找清单，照 OpenCode、百炼的做法直接做，图像和文档输入查官方文档就行；条目、检查、测试都写完了，见 0.1、0.2 末尾和 0.5 末尾。）（**12-10 深夜**：预设改向、Moonshot 前端和四家的条目随 v0.4.0 发布；lithe-cli 的配套改动仍在它自己的工作区里、未提交。下一步回到第 6 批的其余部分，见 0.7。）（**12-10，发版后**：DeepSeek、Kimi 的条目已在线核对，全过，见 0.5 末尾；这一小批改动已提交（`f8a2493`），lithe-cli 的配套改动也已提交（`2f79137`），都没有推送。）
+- **下一步从哪开始**：0.7 节。第 1–5 批已经发布，接下来是第 6 批，其中 0.6 节的两项决定（`deepseek`、`qwen` 两个预设指向谁）各只有一行；第 6 批的另外两家薄前端（`zai`、`openrouter`）要先有密钥核对，`moonshot` 的已经在工作区里做完；工作区里这一轮（Moonshot 前端和本文档的修订）还没提交，提交与否等维护者定。做第 7 批之前，先把 lithe-cli 虚拟环境里的内核副本重装成 0.3.1。12-10 另有一轮预设改向（内核和 lithe-cli 两边）也在工作区里、未提交，接手时先看 0.2 末尾的决定和 0.7 第 6 项。12-10 晚另写了一份简短交接 `docs/handoff-2026-12-10.md`，接手先读它；其中记着一件没完成的事：维护者问 DeepSeek、Kimi 要不要做"如下的修改"，清单没有贴进来，要先向维护者要。（**12-10 晚已办**：维护者说不用找清单，照 OpenCode、百炼的做法直接做，图像和文档输入查官方文档就行；条目、检查、测试都写完了，见 0.1、0.2 末尾和 0.5 末尾。）（**12-10 深夜**：预设改向、Moonshot 前端和四家的条目随 v0.4.0 发布；lithe-cli 的配套改动仍在它自己的工作区里、未提交。下一步回到第 6 批的其余部分，见 0.7。）（**12-10，发版后**：DeepSeek、Kimi 的条目已在线核对，全过，见 0.5 末尾；这一小批改动已提交（`f8a2493`），lithe-cli 的配套改动也已提交（`2f79137`），都没有推送。）（**12-13**：两件新事随 v0.4.1：每个请求带 `User-Agent: lithe/<版本>`；第五家厂商前端 Kimi Code，读文档写成，没有向端点问过。见 0.1、0.2 末尾、0.5 末尾、0.7 第 8 项。）
 - **入口**：在线核对、发版门槛、重录样本都在 `examples/verify_vendors.py`；读 Go 的目录、看目录和预设的表差在哪在 `examples/opencode_catalog.py`；离线一致性测试在 `tests/_conformance.py`；加下一家厂商照 0.9 节做。
 
 ### 0.1 状态一览
@@ -44,6 +44,8 @@
 | 百炼的模型条目（12-10） | **完成，随 v0.4.0 发布**。账号目录里能应答 chat 的模型逐个在线核对过，条目 86 个 | 四条检查通过：`ruff check .`、`mypy`、`python examples/minimal_host.py`，`pytest` 1326 通过、0 失败、2 跳过。在线核对：`verify_vendors.py dashscope_beijing --only presets` 经内核逐条问过，168 项全过（第一遍 166 过、11 败，败的都在数据里，改完重跑）；原有检查抽跑了 12 项，全过。见 0.5 末尾 |
 | DeepSeek、Kimi 的模型条目（12-10 晚） | **完成，随 v0.4.0 发布**。数值用 12-09 的实测，输入模态读官方文档；写的时候没有在线核对，发版后核对过，见下一行 | 四条检查通过：`ruff check .`、`mypy`（49 个源文件）、`python examples/minimal_host.py`，`pytest` 1332 通过、0 失败、2 跳过（加 6 条）。lithe-cli 对工作区内核 355 通过、1 跳过，`ruff`、`mypy` 也过。核对脚本的两组新检查（`deepseek`、`moonshot_cn` 各一组 `presets`）用替身端点离线干跑过五个场景；发版后对着真端点跑过，见下一行。见 0.2 末尾和 0.5 末尾 |
 | DeepSeek、Kimi 条目的在线核对（12-10，发版后） | **完成，已提交（`f8a2493`，未推送）** | `verify_vendors.py deepseek --only presets --only catalog` 9 项全过；`moonshot_cn` 同一条 13 项全过（第一遍 12 过、1 败：`kimi-k2.6` 的 `off` 行，端点对空链计 1 个推理 token，改的是检查的判定，不是条目）。四条检查通过：`ruff check .`、`mypy`（49 个源文件）、`python examples/minimal_host.py`，`pytest` 1332 通过、0 失败、2 跳过；lithe-cli 提交前重跑，对工作区内核 355 通过、1 跳过，对它自带的 0.2.3 副本 353 通过、3 跳过，`ruff`、`mypy` 也过（`2f79137`）。见 0.2 末尾和 0.5 末尾 |
+| User-Agent：内核发给模型端点的每个请求都带 `lithe/<版本>`（12-13） | **完成，随 v0.4.1 发布** | 此前只有 OpenCode Go 的前端带，其余请求发的是 httpx 自带的 `python-httpx/<版本>`（本地起服务器抓包确认过）。规则放在 `wire.name_request`，两个请求头构造函数都调它，所以三个协议前端（流式和非流式）、其余厂商前端、图像和文档的模型调用、`/files` 上传都带；OpenCode Go 不再自己加。宿主的话优先：`default_headers` 里有 `User-Agent`（大小写不限）就不动、不重复；宿主自己配过 `User-Agent` 的客户端也不动。线上指纹不受影响（它从来不含这个头）。维护者说这个头只是标识、不必在线核对：DeepSeek 的 `presets` 和 `gate` 9 项跑过全过，Moonshot 的 `presets` 8 项跑过全过，`gate` 没有跑完，没有再跑。`tests/test_user_agent.py` 和一致性测试的第 7 条守住它。见 0.2 末尾 |
+| 第五家厂商前端：`kimi_code_cn.py`（12-13） | **完成，随 v0.4.1 发布；读官方文档写成，没有向端点问过任何一件事** | Kimi Code（会员订阅的编程 API，即 Coding Plan）在中国大陆的根地址 `https://api.kimi.com/coding/v1`，chat-completions。文档写明：开着思考时，工具循环里调用过工具的助手轮必须带 `reasoning_content`，否则 400——通用的 chat 兜底前端会剥掉推理链，跑不了工具循环，所以要有前端：回传内核回传范围内每个助手轮的链，没有链的轮补空串，请求带不带 `tools` 都回传。预设 `kimi_code_cn` 四个条目（`k3.1-pro`、`k3.1-pro-highspeed`、`kimi-for-coding`、`kimi-for-coding-highspeed`；`k3`、`k3-256k` 12-18 下线）。当时没有 Kimi Code 密钥，订阅的社区倡议也不允许脚本化的非交互调用，所以没有在线核对，核对脚本把它列在 `UNASKED` 下；第一次实际跑工具循环就是核对。四条检查通过：`ruff check .`、`mypy`（50 个源文件）、`python examples/minimal_host.py`，`pytest` 1525 通过、0 失败、2 跳过。见 0.2 末尾和 0.5 末尾 |
 | 第 6 批的其余部分、第 7 批 | 未开始 | 第 6 批剩两家的薄前端（`zai`、`openrouter`，还要各自的密钥）和预设收口；`moonshot` 的部分已经以 `moonshot_cn` 的名字随 v0.4.0 发布。第 7 批依赖第 6 批。从哪开始见 0.7 |
 
 第 5 批先于第 4 批做，是因为实施中只拿到了 OpenCode 的密钥。第 4 批的 DeepSeek 部分在 12-09 做，密钥由维护者在对话里提供（当时要求先不提交，后随 v0.3.1 一起发布）；百炼的部分同一天由并行的另一个对话做，密钥同样由维护者提供。
@@ -143,6 +145,9 @@
 | Moonshot 的条目仍是 12-09 目录里的五个，文档模型列表里的 `kimi-k3.1-pro-highspeed` 没有条目 | 文档有它，12-09 这个账号的目录没有，一次也没被问过。`presets` 检查先把目录和表对照（`_preset_against_catalog`，DeepSeek 那一段同样有）：目录列了而没有条目的模型、有条目而目录不再列的模型都会报出来。K2 三个文档说 2026 年 12 月底全面下线，目录不再列它们的那天这条检查会失败，届时删掉三行 |
 | 核对脚本：`check_preset_entries` / `check_preset_rows` 多两个参数——`run`（怎么问一次运行；默认是共用的 `_preset_run`，Moonshot 一段给的是按限速排队的 `_ms_preset_run`）和 `models`（只问这些条目）；根地址不带路径时（`https://api.deepseek.com`）路径的判断改对了 | 两个共用的检查原来写死了自己建 tap、自己占 `e.slots`，而 Moonshot 的内核自己建的客户端不经过 `_MsEndpoint` 的排队。`_ms_preset_run` 把模型握在飞行锁里、占一个名额、`attempts=1`，一次运行就是一个请求，遇到 429 整轮再问（最多四轮、间隔 45 秒），和发版门槛一个办法。原来 `httpx.URL(e.root).path` 在没有路径的根地址下是 `/`，拼出来是 `//chat/completions`，对不上；百炼和 Go 的根地址带路径，所以之前没暴露。Go、百炼两段的调用方式没变 |
 | **`off` 行的判定给空链留出端点自己的数（12-10，发版后）**：`check_preset_rows` 多一个 `empty` 参数——空链在端点上计几个推理 token，默认 0，Go、百炼、DeepSeek 三段的判定不变；Moonshot 一段传 `MS_EMPTY_CHAIN = 1`，证据行里写明是它让这一行通过的 | 第一遍在线核对里 `kimi-k2.6` 的 `off` 行失败：链是空的，端点计 1 个推理 token。单独问端点：`reasoning_effort: none` 四次、`thinking: {"type": "disabled"}` 三次，都是空链、1 个；默认开启时 121–187 个；K3 两个关掉后既没有链、也没有计数。条目没有改（两种写法关得掉是事实，行照旧写成模型自己的 `none`），改的是判定：这 1 个是这个端点给空链的计数，不是思考 |
+| **内核的名字是客户端的，不是某一家网关的（12-13）**：`lithe.wire.name_request` 在没有别人给请求命名时加上 `User-Agent: lithe/<版本>`；`bearer_headers` / `anthropic_headers` 多一个 `client` 参数并调它；OpenCode Go 的前端去掉自己那一段 | 维护者要其它请求也发这个头。本地抓包：Go 三条路径都是 `lithe/0.4.0`，其余六个前端是 `python-httpx/0.28.1`。宿主的话优先：`default_headers` 里的 `User-Agent` 不动（不分大小写、不重复）；宿主自己配过 `User-Agent` 的客户端也不动（只有 httpx 自带的那一个名字会被替换），所以已有配置的线路只在原本发 httpx 自带名字的地方变。`lithe.user_agent()` 跟着 `bearer_headers` 从顶层导出，宿主可以在自己名字的旁边带上内核的名字。Kimi Code 的文档要求工具保持真实的客户端标识、篡改 User-Agent 违规——发内核自己的名字正是如实自报 |
+| **第五家前端读文档入库，是"核对过才入库"的一次例外（12-13）**：`kimi_code_cn.py` 的每条规则都读自 Kimi Code 的官方文档，没有向端点问过；文件头、注册表、预设的 notes、核对脚本（`UNASKED`）都写明 | 当时没有 Kimi Code 密钥；订阅的社区倡议写明只供交互式使用、不允许脚本化的非交互调用，所以也没有写脚本化的核对。文档写明工具循环里调用过工具的助手轮必须带 `reasoning_content`（否则 400），通用 chat 前端跑不了工具循环，所以不能只加预设。三处是协议自己的读法、不是端点的回答：拼写（`max_tokens`、`stream_options.include_usage`）、没有链的轮补空串（文档只说字段缺失会被拒；DeepSeek 的端点要同一个字段、接受空串）、请求不带 `tools` 时也回传（文档的规则说的是消息，内核的收尾调用不带 tools）。第一次实际跑工具循环就是核对，结果记回前端的文件说明 |
+| **Kimi Code 的条目（12-13）**：四个不在一周内下线的模型 ID；上下文长度取能调用该模型的档位都有的那一个（K3.1 Pro 两个 262144，Pro 及以上档位的宿主自己改成 1048576；`kimi-for-coding` 1048576；`kimi-for-coding-highspeed` 262144）；不写输出上限；`minimal` 说成模型自己的 `low`；`off` 只写在文档说了去向的两个模型上；`kimi-for-coding-highspeed` 除 `off` 外没有写法行 | 读自模型配置页。端点取 `low/high/max`，`minimal` 不在它的映射表里、是未知值（400）；`medium→high`、`xhigh/ultra→max` 端点自己映射，原样发。K3.1 Pro 关不掉思考（400），不写 `off`；`kimi-for-coding` 和 `kimi-for-coding-highspeed` 关掉后由无思考的 K2.8 Preview 应答。K3.1 Pro 的 1M 只有 Pro 及以上档位有，别的档位超过 256K 是 403，所以默认取 262144（预设是默认值：宁可早裁剪，不可超限）。模型 ID 写错会悄悄兜底到无思考的 K2.8 Preview，notes 里写了 |
 
 ### 0.3 改动清单
 
@@ -239,6 +244,17 @@
 | `README.md`、`CHANGELOG.md`、本文档、`docs/handoff-2026-12-10.md` | 12-10 晚 |
 | `examples/verify_vendors.py` | 12-10（发版后）：`check_preset_rows` 的 `empty` 参数，Moonshot 一段的 `MS_EMPTY_CHAIN`；模块说明补一句两组检查已在真端点上跑过 |
 | `lithe/bundles/providers.py`、`tests/test_providers_bundle.py`、`CHANGELOG.md`、本文档、`docs/handoff-2026-12-10.md` | 12-10（发版后）：两张表前的注释和两个预设的 notes 写上在线核对的结果（模态与在线目录一致、`max_tokens: 393216` 被两个模型接受、关掉思考后回复的样子），测试里钉住的 notes 字样跟上；`CHANGELOG` 另起 Unreleased；0.1 状态表里四行过时的"未提交"改成已发布 |
+| `lithe/wire.py` | 12-13：`user_agent()`、`name_request()`；`bearer_headers` 多一个 `client` 参数，在没有别人命名请求时加上 `User-Agent: lithe/<版本>` |
+| `lithe/transports/anthropic.py`、`openai_chat.py`、`openai_responses.py` | 12-13：`anthropic_headers` 多一个 `client` 参数；六个调用点把 `client` 传给请求头构造函数 |
+| `lithe/transports/vendors/opencode_go.py` | 12-13：去掉自己加 `User-Agent` 的那段（名字现在是所有前端共用的），模块说明跟上 |
+| `lithe/bundles/documents.py` | 12-13：`/files` 上传也带内核的名字（`name_request`） |
+| `lithe/__init__.py`、`lithe/context.py`、`lithe/runtime/config.py` | 12-13：顶层导出 `user_agent`；`AgentContext` 的说明改成"每个前端都发"；`default_headers` 的说明写上它会盖过内核的 `User-Agent`；版本号 0.4.0 → 0.4.1 |
+| `lithe/transports/vendors/kimi_code_cn.py` | 新增（12-13）：`KimiCodeCnTransport`、`chain_of`、`outbound`；文件头写明每条规则读自文档、没有向端点问过 |
+| `lithe/transports/vendors/__init__.py` | `FRONTENDS` 加 `kimi_code_cn`（12-13）；模块说明从"四家"改成"五家"，写明这一家是读文档入库的例外 |
+| `lithe/bundles/providers.py` | 12-13：`_KIMI_CODE_CN_CATALOG` / `_KIMI_CODE_CN_ROWS`、`_EFFORT_LOW`；`kimi_code_cn` 预设；模块说明补一句 |
+| `examples/verify_vendors.py` | 12-13：`UNASKED`（读文档入库、没有脚本化核对的前端），`kimi_code_cn` 列在其下 |
+| `tests/test_user_agent.py`、`tests/_conformance.py`、`tests/test_frontends_conformance.py`、`tests/test_frontends_opencode_go.py`、`tests/test_frontends_kimi_code_cn.py`、`tests/test_providers_bundle.py` | 12-13：名字上线路的规则（宿主的头、宿主命名的客户端、感知调用、上传）；一致性测试多记 `user_agent`、多第 7 条行为、多一个合成样本包；Kimi Code 前端的单元测试；预设清单加上 `kimi_code_cn`。1332 → 1525 |
+| `README.md`、`CHANGELOG.md`、本文档、`docs/handoff-2026-12-10.md` | 12-13：`wire`、`transports`、`vendors`、`providers` 四行跟上；Unreleased 成为 0.4.1 一节 |
 
 ### 0.4 第 5 批的收尾记录（2026-12-09）
 
@@ -442,6 +458,25 @@
 
 仍然没验证的：两个端点上的图像输入——没有给模型发过图像（维护者 12-10 晚定的是读文档；要问是 6 个小请求）；Moonshot K3 系列的输出上限 1048576 仍没有向端点问过。
 
+**Kimi Code（会员订阅的编程 API，即 Coding Plan），读文档，没有在线核对**，2026-12-13。页面是 `https://www.kimi.com/code/docs/` 下的产品概览、模型配置、错误参考、社区倡议（英文版和中文版各读过）。没有 Kimi Code 密钥，订阅也只供交互式使用（社区倡议：不允许脚本化的非交互自动化），所以一个请求也没有发。
+
+| 事项 | 文档怎么说（2026-12-13 读） |
+| --- | --- |
+| 地址 | OpenAI 兼容（Chat Completions 和 Responses）：国内 `https://api.kimi.com/coding/v1`，海外 `https://api.kimi.ai/coding/v1`；Anthropic 兼容：国内 `https://api.kimi.com/coding/`，海外 `https://api.kimi.ai/coding/`（端点是 `/coding/v1/messages`） |
+| 密钥与计费 | 在 Kimi Code 控制台创建（最多 5 把）。和开放平台是两套系统，密钥和地址不能混用，拿错是 401 `Invalid Authentication`。按会员额度计费：所有设备和密钥共用，滚动 5 小时窗口加月度总量（老套餐另有每周额度）；额度用完是 429，可以另买 Extra Usage |
+| 模型 ID（6 个） | `k3.1-pro`、`k3.1-pro-highspeed`、`k3`、`k3-256k`、`kimi-for-coding`（K2.8 Preview）、`kimi-for-coding-highspeed`（K2.7 Code Highspeed）。`k3`、`k3-256k` 2026-12-18 20:00（UTC+8）下线。ID 写错不报错，兜底到 K2.8 Preview 的无思考版 |
+| 上下文 | K3.1 Pro 两个和 `k3`：最高 1048576（高档位会员；Plus/Moderato 只有 256K，超过是 403 或 400）；`k3-256k`、`kimi-for-coding-highspeed`：262144；`kimi-for-coding`：1048576 |
+| 思考程度 | `reasoning_effort` 取 low/high/max；默认 K3.1 Pro 和 K3 系列是 high，K2.8 Preview 是 max。映射：`ultra/max/xhigh→max`，`high/medium→high`，`low/minimum/light→low`，其他未知取值 400（内核的 `minimal` 在此列）。K3.1 Pro 只支持思考模式，关闭是 400 `K3.1 Pro does not support disabled thinking mode`；K3 系列、K2.8 Preview、K2.7 Code Highspeed 关闭后由 K2.8 Preview 的无思考版处理；K2.7 Code Highspeed 不支持调整思考程度 |
+| 回传推理链 | 400 `thinking is enabled but reasoning_content is missing in assistant tool call message at index 2`：开着思考时，调用过工具的助手消息必须带 `reasoning_content` |
+| 输入 | 图片、视频（`k3-256k` 仅图片）。图片要 base64 data URL 或可访问的网址，本地路径不支持 |
+| 大小限制 | 一次请求的 messages 总大小上限 2097152 字节（2 MB），文档说是最常见的 400 |
+| 缓存 | 隐式；同一会话里换模型或换思考程度会让它失效 |
+| 错误 | 403：套餐不含该模型或 1M 上下文；429：5 小时、每周（老套餐）、月度额度用完，并发上限（风控），引擎过载；500、502 多为瞬时 |
+| User-Agent | 请保持工具的真实身份标识，篡改客户端标识（User-Agent）视为违规，可能暂停会员权益；社区倡议：不要伪造或篡改客户端身份信息 |
+| 使用范围 | 订阅供交互式使用，兼容主流编程工具和 agent 框架；不允许转售，不允许拿它做非交互自动化（脚本化的批量执行、数据标注流水线）；企业集成走开放平台 |
+
+没有验证的：全部——地址和认证、每个模型是否应答、图像和视频输入、Responses 和 Anthropic 兼容两种协议、额度用完和上下文被拒时的回答。第一次拿密钥实际跑一个工具循环（工具调用被应答，带上链的第二个请求也被应答）就是核对，结果记回 `kimi_code_cn.py` 的文件说明。
+
 **第 11 节的状态**：V1–V3（DeepSeek）、V4、V5（百炼）和 V6–V8（OpenCode）已核对。V9、V10 没有密钥、未核对；0.6 节有它们在 LiteLLM 里的做法，可以当作待核对的假设。
 
 ### 0.6 关于 LiteLLM
@@ -503,6 +538,7 @@ Moonshot 一行（前端 `moonshot_cn`）也于 12-09 核对，结果见 0.5。"
 5. **发版**：v0.3.1 已经发了（提交 `edb0025`，标签 `v0.3.1`，GitHub 发布页是 2026-12-09 11:17 +0800）。维护者定的是 0.3.1，不是 7.5 节建议的 0.3.0：0.3.0 这个号以前可能有过、已被删掉。**还没做的一件事**：lithe-cli 虚拟环境里装的内核副本仍是 0.2.3（12-09 下午查的），系统 site-packages 里的也是 0.2.3。做第 7 批之前要重装成 0.3.1，否则 CLI 的测试跑的还是旧内核；第 6 批发版之后同样要再重装一次。（12-10：没有重装，虚拟环境里仍是 0.2.3 副本；那一轮 CLI 的测试是用 `PYTHONPATH` 指向工作区内核跑的，见 0.8。）（12-10 晚：v0.4.0 已发，提交 `3eaa734`，标签 `v0.4.0`，触发 `publish.yml` 发布到 PyPI（2026-12-10 08:40 UTC），发布前 `scripts/check_release.py` 在两个 job 里各校验一次 wheel 和 sdist 的元数据。lithe-cli 的虚拟环境和系统 site-packages 仍是 0.2.3，做第 7 批之前重装成 0.4.0。）
 6. **预设改向之后（12-10）**，按先后：(a) 有密钥时在 Go 上问三件事——**已做（12-10 下午）**：输出上限、各模型的思考开关和档位、图像和文档都核对过了，条目写成 26 个，见 0.5 末尾；再动 Go 的条目之前，先用 `examples/verify_vendors.py opencode_go` 跑一遍 `presets` 那一组。(b) 生成脚本有了雏形：`examples/opencode_catalog.py` 读目录、打印表的行、报告差异；快照多久刷新一次要维护者定。(c) 百炼已经照 Go 的做法做完（12-10 下午，见第 7 项）；DeepSeek、Moonshot（Kimi）的条目**没做**。建议做，而且不需要新的密钥：要写的内容 12-09 都核对过——DeepSeek 两个条目：上下文 1048576、输出上限 393216、`off` 是 `reasoning_effort: none`；Kimi 五个条目：K3 两个上下文 1048576、K2 三个 262144，K3 两个和 `kimi-k2.6` 的 `off` 是 `reasoning_effort: none`，`kimi-k2.7-code` 两个关不掉，输出上限不写。动手之前先看维护者 12-10 晚的那条消息：问的是"对于 DeepSeek、kimi 我们是否需要进行如下的修改"，清单没有贴进来，要先要来逐条对照。另外 DeepSeek 的条目会让每个请求带上 `max_tokens: 393216`，先问维护者要不要。简短交接在 `docs/handoff-2026-12-10.md`（0.6 第 16 项 d）。**12-10 晚已做**：维护者说不用找清单、照先例做，图像和文档输入查官方文档；条目、检查、测试都写完了（见 0.2 末尾和 0.5 末尾）。再动这两张表之前，有密钥时先跑 `python examples/verify_vendors.py deepseek --only presets --only catalog`，`moonshot_cn` 是同一条命令（Moonshot 的 `--model` 只认 K3 两个，给了就只问它们的条目；K2 的条目只在目录还列着时才问）。12-10 发版后跑过，全过，见 0.5 末尾。 (d) lithe-cli：推理档位选择器要不要改成读 `effort_levels`（0.6 第 16 项 e）；F7 表单里还没有 transport 这一项，现在只能手写档案或用 `--transport`。(e) 第 7 批的其余内容照旧（会话标识存进会话的 meta、`models_request` 按前端的认证方式取模型列表）。
 7. **百炼的条目已做完（12-10 下午）**。再动百炼的条目之前先跑 `python examples/verify_vendors.py dashscope_beijing --only presets`（168 项，几分钟，按量计费）。还剩三件：(a) 带厂商前缀的第三方 id（`kimi/`、`vanchin/`、`MiniMax/`、`ZHIPU/`、`stepfun/` 等 40 个）这个账号没有开通，开通之后照 0.9 的办法逐个问，再写条目；(b) 带日期的快照没有上下文长度，要补就对着我读不了的文档页人工抄；(c) 一批模型的输出上限端点不校验，条目取的是 models.dev，文档改了要跟着改。
+8. **Kimi Code（12-13）**。前端和预设读文档写成，没有向端点问过（0.5 末尾）。有 Kimi Code 密钥时，交互式地跑一个工具循环就是核对，不要写脚本（订阅不允许）：结果记回 `kimi_code_cn.py` 的文件说明。三处是协议自己的读法，最该先看：没有链的轮补空串端点收不收；请求不带 `tools` 时回传链会不会被拒；`max_tokens` 和 `stream_options` 的拼写。宿主要在 lithe-cli 里用这个预设，先把它虚拟环境里的内核装到 0.4.1（第 5 项）。
 
 ### 0.8 环境与注意事项
 
@@ -559,6 +595,8 @@ Moonshot 一行（前端 `moonshot_cn`）也于 12-09 核对，结果见 0.5。"
 
 名字的口径：名字说的是核对过的那个端点，不更宽。一家有多个端点而只核对了一个（比如 OpenCode 的 Go 和按量），名字要能区分。
 
+一次例外（12-13）：订阅类端点不允许脚本调用时，前端可以读官方文档入库，条件是文件头、注册表、预设的 notes 和核对脚本（`UNASKED`）都写明"没有向端点问过"，把协议自己的读法和文档的事实分开写，并把第一次实际使用当作核对。`kimi_code_cn` 是这样入库的。
+
 ### 0.10 这一轮的教训
 
 - 探测脚本要把想核对的东西真的发出去。12-08 的"空会话头"探测把空值当作不带，请求里根本没有这个头。
@@ -589,6 +627,7 @@ Moonshot 一行（前端 `moonshot_cn`）也于 12-09 核对，结果见 0.5。"
 - 余额接口有延迟（Moonshot）。两轮之间没有任何请求，余额却少了 0.24；一轮跑完前后余额可以一样。单轮的花费只能估。
 - 文档能回答的先问文档（DeepSeek、Kimi 的条目）。要发到线路上的字段，仍然只写端点应答过的形状；"模型收不收图像"这种不上线路的事实，目录接口自己的字段（DeepSeek 的 `input_modalities`、Moonshot 的 `supports_image_in` / `supports_video_in`）和平台指南就是平台自己的说法，读到了就可以写，来源写明，再让 `catalog` 检查在有密钥时对着端点核一遍。先例里为这件事给每个模型发一张纯色图，花的是密钥和几十个请求。
 - 端点对空链的计数不一定是 0（Moonshot 的 `kimi-k2.6`，12-10 发版后）。关掉思考后链是空的，`completion_tokens_details.reasoning_tokens` 却是 1，两种关闭写法都一样；K3 两个关掉后没有链也没有计数。"计数为 0"是从 Go 和 K3 上量出来的，写判定时当成了通例。同一次运行里两个证据（计数、回复体）不一致时，先单独问端点，分清是条目错了还是判定过严；判定要改，也只改量到的那一段（`empty` 默认 0），证据行里写明是哪条允许让它通过的。
+- 订阅类端点不让脚本调用时（Kimi Code，12-13），"核对过才入库"做不到：读文档入库，每个文件都写明没有问过，把协议自己的读法（拼写、空链、不带 `tools` 的回传）和文档的事实分开写，第一次实际使用就是核对。另外，纯标识的改动（User-Agent）维护者明说不必在线核对——先问清一件事值不值得花密钥，再动手核对。
 - 文档给的输入形状要和内核的方言对得上才能声明（DeepSeek、Kimi 的条目）。两家都能"上传文件再问答"，但都不是内核现有的方言：DeepSeek 的 `file` 块是平的 `file_id`，PDF 要用 `text_recognition` 上传（`user_data` 是 400），内核的 `files-api` 发的是嵌套的 `file.file_id`、`purpose=user_data`；Moonshot 是把抽取出的文本放进提示词，对话里没有文档块。条目只写内核真能发出去的东西，其余写进 notes。
 - 文档和端点各说各的，要分开记（DeepSeek、Kimi 的条目）。这一轮里两边不一致的地方有四处：K3 系列的 `thinking`（文档说不支持，实测是开关）、`kimi-k2.6` 的 `reasoning_effort`（文档说不支持，实测 `none` 关得掉）、`deepseek-chat` 和 `deepseek-reasoner`（文档说已停用，实测仍能调）、DeepSeek 的 `reasoning_effort` 取值（端点列八个原值，文档列四个加映射）。写进条目的是实测，文档的说法记在旁边——哪天端点照文档收紧了，查得到是哪一条。
 

@@ -39,13 +39,14 @@ What OpenCode Go adds to the protocols is all this file is:
   a ``base_url`` that already names a protocol's root pins that protocol
   over both.
 
-Two more things are the gateway's and live here: the client's name (OpenCode
-asks clients to identify themselves; a ``User-Agent`` is sent unless the
-host's ``default_headers`` already carries one), and nothing else. Every
-request body is the protocol's own, built by the protocol's own frontend,
-which this frontend calls: composition, not inheritance — a change to how
-the chat or Messages wire is spoken reaches this gateway the way it reaches
-the protocol's own endpoint, and nothing else does.
+Nothing else is the gateway's. (OpenCode asks clients to identify themselves
+by their user agent; the kernel's own name, ``lithe/<version>``, goes on
+every request it makes to a model endpoint — :func:`lithe.wire.name_request`
+— so nothing needs saying for it here.) Every request body is the
+protocol's own, built by the protocol's own frontend, which this frontend
+calls: composition, not inheritance — a change to how the chat or Messages
+wire is spoken reaches this gateway the way it reaches the protocol's own
+endpoint, and nothing else does.
 
 Checked against the live endpoint on 2026-12-08 and 2026-12-09 (Go root;
 models ``deepseek-v4.1-flash``, ``qwen3.8-flash``, ``minimax-m3``,
@@ -176,12 +177,6 @@ def _has(headers: dict, name: str) -> bool:
     return any(key.lower() == name.lower() for key in headers)
 
 
-def _user_agent() -> str:
-    from lithe import __version__  # at call time: lithe imports this package
-
-    return f"lithe/{__version__}"
-
-
 class OpenCodeGoTransport:
     """The OpenCode Go gateway as one :class:`~lithe.transports.base.LLMTransport`.
 
@@ -225,8 +220,6 @@ class OpenCodeGoTransport:
             # x-api-key; OpenCode documents Bearer on every path, so that is
             # sent too (both together are accepted; the Bearer is the one checked).
             headers["Authorization"] = f"Bearer {api_key}"
-        if not _has(headers, "User-Agent"):
-            headers["User-Agent"] = _user_agent()
         if session_id:
             # the run's value over any static one a host put in its headers
             headers[SESSION_HEADER] = session_id

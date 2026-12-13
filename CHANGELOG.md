@@ -1,10 +1,63 @@
 # Changelog
 
-## Unreleased
+## 0.4.1 (2026-12-13)
 
-The two entry checks 0.4.0 shipped dry-run only, run against the live
-endpoints on 2026-12-10. Nothing on the wire changed.
+A name on the wire and one more endpoint. Every request the kernel makes to
+a model endpoint now says who sends it; Kimi Code, the membership
+subscription's API, joins as the fifth vendor frontend — the first read of
+a documentation and asked of no endpoint; and the two entry checks 0.4.0
+shipped dry-run only were run against the live endpoints.
 
+- **Every request to a model endpoint names the kernel** (`wire`,
+  `transports`, `bundles.documents`). Through 0.4.0 only the OpenCode Go
+  frontend sent a `User-Agent` of its own — OpenCode asks clients to
+  identify themselves — and every other request went out under httpx's
+  stock `python-httpx/<version>`. The name is the client's, not one
+  gateway's: `lithe.wire.name_request` puts `lithe/<version>`
+  (`lithe.user_agent()`) on where nothing else names the request, and the
+  two header builders every frontend builds through call it, so all three
+  protocol frontends plain and streamed — hence every vendor frontend, the
+  OpenCode Go frontend now adding nothing of its own — the image and
+  document tools' calls and the files upload carry it. The host's word
+  wins: a `User-Agent` in `default_headers`, in any spelling of the name,
+  and a client the host configured to introduce itself (one whose own
+  headers carry a name that is not httpx's stock) are left alone; one
+  header, never two. The wire fingerprint is untouched: it never held the
+  header. The conformance suite holds every frontend's every request to
+  the name (a seventh behaviour), and `tests/test_user_agent.py` to whose
+  it is. `AgentContext`'s docstring said "the vendor frontend" sends it; it
+  is every frontend's now.
+- **Kimi Code is the fifth vendor in the registry**
+  (`transports.vendors.kimi_code_cn`, `bundles.providers`). The API of
+  Kimi's membership subscription (the coding plan) on its mainland-China
+  root, `https://api.kimi.com/coding/v1`: OpenAI-compatible
+  chat-completions, a Kimi Code console key in a Bearer — which the open
+  platform's does not stand in for (401 `Invalid Authentication`) — and the
+  overseas root a host's `base_url` away. *What its documentation says*,
+  and the one rule the frontend states: with thinking on, the assistant
+  turn that called a tool has to carry `reasoning_content` on the request
+  that follows — one without it is 400 `thinking is enabled but
+  reasoning_content is missing in assistant tool call message at index 2`
+  — so the frontend sends each turn of the kernel's replay span with its
+  chain or an empty string, `tools` in the request or none (the generic
+  chat frontend never sends a chain back, so a tool loop through it is
+  that 400). The preset `kimi_code_cn` takes four entries from the same
+  pages — `k3.1-pro`, `k3.1-pro-highspeed`, `kimi-for-coding` and
+  `kimi-for-coding-highspeed`; `k3` and `k3-256k` retire on 2026-12-18 —
+  with the context window every plan that can call the model has (256K for
+  the K3.1 Pro pair, 1M for K2.8 Preview), `minimal` said as the model's
+  own `low` (the endpoint takes `low` / `high` / `max` and answers 400 to a
+  value it does not know), and `off` on the two models the documentation
+  says take it. *Asked of no endpoint*, and said in every file: no Kimi
+  Code key was at hand, and the subscription is for interactive use — its
+  guidelines rule out the scripted calls a check is — so the spellings are
+  the protocol's own and `examples/verify_vendors.py` names the frontend
+  under `UNASKED` instead of scripting a check; the first tool loop a key
+  is used for is the check. Kimi Code also asks that a tool keep its real
+  client identity, which is what the first bullet has the kernel doing.
+  The conformance suite runs the frontend on synthetic replies, its
+  tool-call turn given a chain so the rule has something to carry. The
+  suite is offline and goes 1332 → 1525 passed.
 - **DeepSeek's and Moonshot's entries hold against their endpoints**
   (`examples/verify_vendors.py`, the notes of two presets). `deepseek --only
   presets --only catalog`: 9 passed. The catalog lists the two entered

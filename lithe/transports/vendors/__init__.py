@@ -40,10 +40,13 @@ one entry in :data:`FRONTENDS` here, the one place allowed to import it —
 and only once each of its differences was checked against the live
 endpoint: a frontend states what an endpoint does, it does not probe for
 it. A vendor whose differences are still unverified does not join; until
-then its endpoint is served by the generic fallback (``transport="chat"``),
-which probes, and its checks wait in ``examples/verify_vendors.py``.
+then that endpoint is served by the generic fallback (``transport="chat"``),
+which probes, and its checks wait in ``examples/verify_vendors.py``. One
+frontend is here on the documentation alone — Kimi Code's, whose
+subscription rules out the scripted calls a check is — and its file says so
+at its head.
 
-A name says the endpoint that was checked, no wider. Four have joined:
+A name says the endpoint that was checked, no wider. Five have joined:
 OpenCode Go — the Go subscription's root
 (:mod:`lithe.transports.vendors.opencode_go`), which says Go because only
 that root was verified, its pay-as-you-go root joining under a name of its
@@ -53,12 +56,16 @@ chat-completions protocol is that the chain of thought has to go back with
 a tool loop; DashScope's Beijing region
 (:mod:`lithe.transports.vendors.dashscope_beijing`), which says Beijing
 because only that region was verified and whose one difference is that
-whether the chain of thought goes back is each model's own rule; and
-Moonshot's Kimi open platform on its mainland-China root
+whether the chain of thought goes back is each model's own rule; Moonshot's
+Kimi open platform on its mainland-China root
 (:mod:`lithe.transports.vendors.moonshot_cn`), which says ``cn`` because a
 key belongs to its platform and only that one was verified, and whose one
 difference is that the chain of thought goes back — read by every model,
-required by none.
+required by none; and the Kimi Code API on its mainland-China root
+(:mod:`lithe.transports.vendors.kimi_code_cn`), the membership
+subscription's endpoint, which requires the chain in a tool loop, and
+which says ``cn`` because its overseas root is a host's ``base_url`` away —
+neither having been asked.
 """
 from __future__ import annotations
 
@@ -67,6 +74,7 @@ from collections.abc import Callable
 from lithe.transports.base import LLMTransport
 from lithe.transports.vendors.dashscope_beijing import DashScopeBeijingTransport
 from lithe.transports.vendors.deepseek import DeepSeekTransport
+from lithe.transports.vendors.kimi_code_cn import KimiCodeCnTransport
 from lithe.transports.vendors.moonshot_cn import MoonshotCnTransport
 from lithe.transports.vendors.opencode_go import OpenCodeGoTransport
 
@@ -76,6 +84,7 @@ from lithe.transports.vendors.opencode_go import OpenCodeGoTransport
 FRONTENDS: dict[str, Callable[[], LLMTransport]] = {
     "dashscope_beijing": DashScopeBeijingTransport,
     "deepseek": DeepSeekTransport,
+    "kimi_code_cn": KimiCodeCnTransport,
     "moonshot_cn": MoonshotCnTransport,
     "opencode_go": OpenCodeGoTransport,
 }

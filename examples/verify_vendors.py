@@ -225,6 +225,15 @@ PENDING = {
     "openrouter": ("OPENROUTER_API_KEY", "V10 must reasoning_details be replayed as sent"),
 }
 
+# A frontend that is registered though no endpoint was asked of: read of its
+# documentation, because the subscription it is served under is for
+# interactive use and rules out the scripted calls a check is. Its check is
+# a tool loop by hand, with a key set to the named variable; what the
+# endpoint answers goes back into the frontend's file.
+UNASKED = {
+    "kimi_code_cn": "KIMI_CODE_API_KEY",
+}
+
 
 class Report:
     """One line per check: what was observed. The key is never in it."""
@@ -4118,7 +4127,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Online verification for vendor frontends (spends real tokens).")
     parser.add_argument("vendor", nargs="?",
-                        choices=["opencode_go", "deepseek", "dashscope_beijing", "moonshot_cn", *PENDING])
+                        choices=["opencode_go", "deepseek", "dashscope_beijing", "moonshot_cn",
+                                 *PENDING, *UNASKED])
     parser.add_argument("--skip", action="append", default=[], metavar="CHECK",
                         help=f"leave a check out (OpenCode Go: {', '.join(CHECK_NAMES)}; "
                              f"deepseek: {', '.join(DS_CHECK_NAMES)}; "
@@ -4148,11 +4158,22 @@ def main() -> int:
               f" (root: {os.environ.get('MOONSHOT_ROOT') or MS_ROOT})")
         for name, (env, _) in PENDING.items():
             print(f"  {name:10}  no frontend yet; its checks wait for {env}")
+        for name, env in UNASKED.items():
+            print(f"  {name:10}  a frontend read of its documentation, asked of no endpoint;"
+                  f" no check is scripted (it takes a tool loop by hand, with {env})")
         return 0 if oc_key or ds_key or dash_key or ms_key else 2
     if args.vendor in PENDING:
         env, items = PENDING[args.vendor]
         sys.exit(f"{args.vendor}: no checks are written yet — nothing about this endpoint has been "
                  f"verified, so it has no frontend. Set {env} and check, against the endpoint: {items}")
+    if args.vendor in UNASKED:
+        sys.exit(
+            f"{args.vendor}: no check is scripted. Its frontend was read of the endpoint's "
+            f"documentation and asked of no endpoint, and the subscription it is served under "
+            f"is for interactive use, which rules out scripted calls. Check it by hand: set "
+            f"{UNASKED[args.vendor]} and run one tool loop through it — a tool call answered, "
+            f"then the reply to the tool's result, which is the request that must carry the "
+            f"chain — and put what the endpoint answered into the frontend's file.")
 
     if args.vendor == "moonshot_cn":
         unknown = sorted((set(args.skip) | set(args.only)) - set(MS_CHECK_NAMES))

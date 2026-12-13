@@ -11,10 +11,13 @@ per built-in protocol (synthetic, protocol-shaped replies), one per
 route of the OpenCode Go frontend (real replies recorded from the live Go
 root, ``samples_opencode_go.json``), one for DeepSeek's official endpoint
 (real replies recorded from it, ``samples_deepseek.json``), two for
-DashScope's Beijing region (real replies recorded from it, one per rule of
+ DashScope's Beijing region (real replies recorded from it, one per rule of
 its model table, ``samples_dashscope_beijing.json``) and one for Moonshot's
 mainland-China endpoint (real replies recorded from it,
-``samples_moonshot_cn.json``);
+``samples_moonshot_cn.json``); one more, for the Kimi Code frontend, runs on
+the synthetic replies because nothing was recorded from that endpoint — the
+frontend was read of its documentation — and so holds it to the protocol's
+shape and to its one rule alone;
 ``tests/test_frontends_conformance.py`` asserts
 the six behaviors on every run. A new vendor is a new frontend and one pack,
 and a test fails while a registered frontend has none.
@@ -44,6 +47,9 @@ from lithe.transports.vendors.dashscope_beijing import (
     BASE_URL as DASHSCOPE_URL, DashScopeBeijingTransport,
 )
 from lithe.transports.vendors.deepseek import BASE_URL as DEEPSEEK_URL, DeepSeekTransport
+from lithe.transports.vendors.kimi_code_cn import (
+    BASE_URL as KIMI_CODE_CN_URL, KimiCodeCnTransport,
+)
 from lithe.transports.vendors.moonshot_cn import BASE_URL as MOONSHOT_CN_URL, MoonshotCnTransport
 from lithe.transports.vendors.opencode_go import BASE_URL, OpenCodeGoTransport
 
@@ -58,6 +64,8 @@ TOOL_RESULT = '{"temp_c": 11, "sky": "cloudy"}'
 TOOL_CALL_ARGS = {"city": "Paris"}
 
 # Headers httpx itself puts on a request; everything else is the frontend's.
+# The ``User-Agent`` is kept apart, as the list of values the wire carried:
+# it names the kernel, so each recorded request has it once as ``user_agent``.
 _HTTPX_MANAGED = frozenset({"host", "content-length", "connection", "user-agent",
                             "accept", "accept-encoding"})
 
@@ -408,6 +416,26 @@ def _moonshot_cn(recorded_pack: dict) -> Pack:
         auth={"authorization": "Bearer k"}, frontend=MoonshotCnTransport)
 
 
+def _kimi_code_cn() -> Pack:
+    """The Kimi Code frontend on the subscription API's mainland-China
+    root, on the synthetic replies: nothing was recorded from that endpoint
+    (the frontend was read of its documentation), so the pack holds it to
+    the protocol's shape and to its one rule — the chain goes back — and to
+    nothing the endpoint alone could confirm. The tool-call turn is given a
+    chain of its own, as the endpoint's documentation says a thinking one
+    carries, so that the rule has something to carry."""
+    samples = synthetic("chat")
+    step1 = samples["step1"]
+    message = step1["choices"][0]["message"]
+    message["reasoning_content"] = "先想再调用"
+    samples["step1_sse"] = _chat_sse(message, step1["choices"][0]["finish_reason"], step1["usage"])
+    return Pack(
+        "kimi_code_cn:chat", "chat", KimiCodeCnTransport, KIMI_CODE_CN_URL,
+        KIMI_CODE_CN_URL + "/chat/completions", samples,
+        replays_reasoning=True, auth={"authorization": "Bearer k"},
+        frontend=KimiCodeCnTransport)
+
+
 PACKS: list[Pack] = [
     _builtin("chat", "chat", ChatCompletionsTransport, "http://gw/v1",
              "http://gw/v1/chat/completions", {"authorization": "Bearer k"}, False),
@@ -419,6 +447,7 @@ PACKS: list[Pack] = [
     _deepseek(recorded_deepseek()),
     *_dashscope_beijing(recorded_dashscope()),
     _moonshot_cn(recorded_moonshot_cn()),
+    _kimi_code_cn(),
 ]
 
 
@@ -494,12 +523,17 @@ def _registry() -> ToolRegistry:
 
 
 async def drive(pack: Pack, *, stream: bool, kind: str = "loop", slow: bool = False,
-                cancel_after_first_delta: bool = False, session_id: str | None = None) -> Run:
+                cancel_after_first_delta: bool = False, session_id: str | None = None,
+                default_headers: dict | None = None,
+                client_headers: dict | None = None) -> Run:
     """Run the pack's exercise through :class:`AgentRuntime` over a scripted gateway.
 
     ``kind="loop"`` is the two-request tool loop (step 1, step 2);
     ``kind="text"`` the single no-tool call. ``slow`` hands the SSE out frame
     by frame with a pause between, for a cancellation to land mid-stream.
+    ``default_headers`` is the host's ``LLMConfig.default_headers`` and
+    ``client_headers`` the defaults of the client the host injects, for
+    asking whose word a header is.
     """
     requests: list[dict] = []
 
@@ -523,6 +557,7 @@ async def drive(pack: Pack, *, stream: bool, kind: str = "loop", slow: bool = Fa
         requests.append({
             "method": request.method, "url": str(request.url),
             "headers": {k: v for k, v in request.headers.items() if k.lower() not in _HTTPX_MANAGED},
+            "user_agent": request.headers.get_list("user-agent"),
             "body": body,
         })
         sample = "text" if kind == "text" else ("step1" if len(requests) == 1 else "step2")
@@ -530,12 +565,14 @@ async def drive(pack: Pack, *, stream: bool, kind: str = "loop", slow: bool = Fa
 
     tap = _Tap(pack.make())
     cfg = LLMConfig(model=pack.model, base_url=pack.base_url, api_key="k", transport=tap,
-                    stream=stream, session_id=pack.session_id if session_id is None else session_id)
+                    stream=stream, session_id=pack.session_id if session_id is None else session_id,
+                    default_headers=default_headers)
     reg = _registry()
     saw_delta = {"v": False}
     events: list[dict] = []
     stats = RunStats()
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                 headers=client_headers) as client:
         rt = AgentRuntime(reg, cfg, http_client=client)
         messages = [{"role": "user", "content": ASK if kind == "loop" else TEXT_ASK}]
         async for ev in rt.run(AgentContext(run_id="r", user_id="u"), messages,

@@ -1,11 +1,12 @@
 """Every frontend through the same exercise.
 
-The six behaviors a frontend must have, whoever the vendor is (the plan's
+The behaviors a frontend must have, whoever the vendor is (the plan's
 conformance suite), asserted on each pack in ``_conformance.PACKS`` — the
 three protocol frontends on synthetic replies, the OpenCode Go frontend's
-three routes on replies recorded from its live Go root, and the DeepSeek,
+three routes on replies recorded from its live Go root, the DeepSeek,
 DashScope Beijing and Moonshot CN frontends on replies recorded from their
-endpoints:
+endpoints, and the Kimi Code frontend on the synthetic replies (nothing was
+recorded from that endpoint: its frontend was read of its documentation):
 
 1. a call without tools answers, on the right wire;
 2. a tool loop sends a well-formed conversation: user → (reasoning) →
@@ -14,7 +15,9 @@ endpoints:
 4. usage comes back in the normalized shape;
 5. reasoning is lifted off the reply, and goes back on the next request
    only where the frontend's rule says so;
-6. a stream cancelled mid-generation is closed, not paid for.
+6. a stream cancelled mid-generation is closed, not paid for;
+7. every request names the kernel once — ``User-Agent: lithe/<version>``
+   (``_assert_wire``; whose word wins is ``tests/test_user_agent.py``).
 
 A failure names the frontend: that is the point — one suite, every
 frontend, and a vendor that joins the registry without a pack fails the
@@ -33,6 +36,8 @@ from pathlib import Path
 
 import pytest
 
+from lithe import __version__
+
 from _conformance import (
     ASK, PACKS, TEXT_ASK, TOOL_CALL_ARGS, TOOL_RESULT, _registry, call_of,
     call_of_stream, content_of, drive, recorded, recorded_deepseek, uncovered_frontends,
@@ -45,7 +50,8 @@ EVERY = pytest.mark.parametrize("pack", PACKS, ids=PACK_IDS)
 
 
 def _assert_wire(pack, request: dict) -> None:
-    """Method, address, auth and session: what the frontend alone decides."""
+    """Method, address, auth, session and the kernel's name: what the
+    frontend alone decides."""
     assert request["method"] == "POST" and request["url"] == pack.url
     headers = request["headers"]
     for name, value in pack.auth.items():
@@ -54,6 +60,7 @@ def _assert_wire(pack, request: dict) -> None:
         assert headers.get(pack.session_header) == pack.session_id
     else:
         assert "x-opencode-session" not in headers
+    assert request["user_agent"] == [f"lithe/{__version__}"], request["user_agent"]
 
 
 # 1. a call without tools --------------------------------------------------------
@@ -95,6 +102,8 @@ async def test_a_tool_loop_sends_a_well_formed_conversation(pack, stream):
     # step 2: the same wire, carrying user → (reasoning) → call → result
     assert [r["url"] for r in run.requests] == [pack.url] * 2
     _assert_wire(pack, run.requests[1])
+    # and each request named the kernel, once
+    assert [r["user_agent"] for r in run.requests] == [[f"lithe/{__version__}"]] * 2
     kinds = wire_kinds(pack.protocol, run.requests[1]["body"])
     assert kinds == ["user"] + (["reasoning"] if pack.replays_reasoning else []) + [
         "call", "result"], kinds

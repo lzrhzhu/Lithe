@@ -101,7 +101,7 @@ async def chat_completion(
     # extra_body["model"] / ["messages"] used to replace the real ones here.
     payload["model"] = model
     payload["messages"] = messages
-    headers = bearer_headers(api_key, extra_headers)
+    headers = bearer_headers(api_key, extra_headers, client=client)
     last_exc: Exception | None = None
     for attempt in range(attempts):
         try:
@@ -181,7 +181,7 @@ async def iter_chat_completion(
     payload["model"] = model
     payload["messages"] = messages
     payload["stream"] = True
-    headers = bearer_headers(api_key, extra_headers)
+    headers = bearer_headers(api_key, extra_headers, client=client)
     url = f"{base_url.rstrip('/')}/chat/completions"
     last_exc: Exception | None = None
     for attempt in range(attempts):

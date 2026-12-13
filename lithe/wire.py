@@ -2,11 +2,14 @@
 
 Everything here is shared by *every* wire protocol the kernel speaks —
 retry policy (which statuses are retryable, ``Retry-After`` parsing,
-equal-jitter backoff), header assembly, SSE frame parsing, and the 400
-diagnosis annotation for host-supplied ``extra_body`` fields. The chat
-client and every transport (:mod:`lithe.transports`) build on this module,
-so the transport layer never depends on a legacy client — the chat client
-and the transports are siblings over ``wire``.
+equal-jitter backoff), header assembly (the protocol's auth and
+content-type, the host's ``default_headers`` over them, and the kernel's
+own name as the ``User-Agent`` where nothing else names the request), SSE
+frame parsing, and the 400 diagnosis annotation for host-supplied
+``extra_body`` fields. The chat client and every transport
+(:mod:`lithe.transports`) build on this module, so the transport layer
+never depends on a legacy client — the chat client and the transports are
+siblings over ``wire``.
 
 No vendor is named here, by rule: what one endpoint does differently from
 the protocols is its frontend's business (:mod:`lithe.transports.vendors`),
@@ -64,18 +67,66 @@ def _retry_after(resp: httpx.Response) -> float | None:
         return None
 
 
-def bearer_headers(api_key: str, extra: dict | None = None) -> dict:
+# The name httpx gives every client that was given none: what goes on the
+# wire as ``User-Agent`` where neither the kernel's nor a host's replaces it.
+_HTTPX_OWN_NAME = f"python-httpx/{httpx.__version__}"
+
+
+def _has(headers: Any, name: str) -> bool:
+    return any(str(key).lower() == name.lower() for key in headers)
+
+
+def user_agent() -> str:
+    """The kernel's name on the wire: ``lithe/<version>``."""
+    from lithe import __version__  # at call time: lithe imports this module
+
+    return f"lithe/{__version__}"
+
+
+def _names_itself(client: Any) -> bool:
+    """Whether *client*'s own headers carry a ``User-Agent`` that is not
+    httpx's stock one."""
+    own = getattr(client, "headers", None)
+    items = getattr(own, "items", None)
+    if items is None:
+        return False
+    return any(str(key).lower() == "user-agent" and value != _HTTPX_OWN_NAME
+               for key, value in items())
+
+
+def name_request(headers: dict, client: Any = None) -> dict:
+    """*headers*, with the kernel's ``User-Agent`` (:func:`user_agent`) where
+    nothing else names the request — the same dict, changed in place.
+
+    The host's word wins, whichever way it was said. A ``User-Agent``
+    already in *headers* — the host's ``default_headers``, in any spelling
+    of the name — is left as it is. So is a client whose own headers carry
+    one that is not httpx's stock ``python-httpx/<version>``: a host that
+    configured the client it injects to introduce itself has spoken too.
+    Only where that stock name would have gone out does the kernel's
+    replace it — one header, never two.
+    """
+    if not _has(headers, "User-Agent") and not _names_itself(client):
+        headers["User-Agent"] = user_agent()
+    return headers
+
+
+def bearer_headers(api_key: str, extra: dict | None = None,
+                   client: Any = None) -> dict:
     """Standard ``Authorization: Bearer`` + JSON content-type header.
 
     ``extra`` (e.g. ``LLMConfig.default_headers``) is merged on top, so a
     host can add gateway-specific headers (attribution headers, an
-    organization id, a session id, ...) or override the defaults.
+    organization id, a session id, ...) or override the defaults. The
+    kernel's ``User-Agent`` is put on where nothing else names the request
+    (:func:`name_request`); *client* is the one the request goes through,
+    that a client the host configured to introduce itself is recognised.
     """
     headers = {"Authorization": f"Bearer {api_key}",
                "Content-Type": "application/json"}
     if extra:
         headers.update(extra)
-    return headers
+    return name_request(headers, client)
 
 
 # How much of a gateway error body rides an error message: enough for

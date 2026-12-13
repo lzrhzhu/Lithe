@@ -19,8 +19,10 @@ Three names that are easy to mix up, and where each one goes:
   run, message and action row is keyed by ``(run_id, user_id)`` so a
   multi-tenant store never crosses users. It is **never sent to a model
   endpoint**: the "client identifies itself" header some gateways ask for is
-  an HTTP ``User-Agent``, which the vendor frontend sends as
-  ``lithe/<version>`` unless the host sets one, and handing a business id to
+  an HTTP ``User-Agent``, which every request the kernel makes to a model
+  endpoint carries as ``lithe/<version>`` unless the host names itself
+  instead (``LLMConfig.default_headers``; see
+  :func:`lithe.wire.name_request`), and handing a business id to
   a third party is exactly what ``session_id``'s random-value guidance
   avoids.
 - ``subagent`` — the tag of the worker an engine delegated to, again for

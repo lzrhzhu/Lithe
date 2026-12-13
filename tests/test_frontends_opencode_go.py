@@ -366,10 +366,10 @@ async def test_a_call_reaches_exactly_one_protocol_frontend_the_rest_untouched()
         (frontends["responses"].calls[0], "gpt-6-luna", "/openai/v1/responses"),
         (frontends["chat"].calls[0], "deepseek-v4.1-flash", "/openai/v1"),
     ):
-        # decided here: the address, the headers
+        # decided here: the address, the session header (the kernel's own
+        # name is the protocol frontend's to put on, as on any other wire)
         assert call["base_url"] == BASE_URL + root
-        assert call["extra_headers"] == {
-            "User-Agent": f"lithe/{__version__}", "x-opencode-session": "s-1"}
+        assert call["extra_headers"] == {"x-opencode-session": "s-1"}
         # ...and everything else as it was given
         assert {k: v for k, v in call.items() if k != "extra_headers"} == {
             **given, "model": model, "base_url": BASE_URL + root}

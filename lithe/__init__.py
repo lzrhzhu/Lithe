@@ -7,8 +7,9 @@ DB, a file, or drop) and reads prior turns through an optional memory provider
 (added in a later step).
 
 Layout:
-  - wire       : protocol-neutral wire plumbing (retry, Retry-After, headers,
-                  SSE framing, 400 diagnosis) shared by every transport
+  - wire       : protocol-neutral wire plumbing (retry, Retry-After, headers
+                  with the kernel's own User-Agent, SSE framing, 400
+                  diagnosis) shared by every transport
   - transports : frontends — one LLMTransport per endpoint (base contract,
                   openai_chat client + generic fallback transport,
                   openai_responses, anthropic, and a registry of
@@ -24,7 +25,7 @@ Layout:
 """
 # Single source of truth for the package version; pyproject reads it via
 # [tool.setuptools.dynamic] (statically, without importing this module).
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from lithe.actions import (  # noqa: F401
     Action, Reverter, UndoEngine, UndoReport,
@@ -53,7 +54,7 @@ from lithe.transports import (  # noqa: F401
 from lithe.transports.openai_chat import (  # noqa: F401
     chat_completion, first_content, strip_think,
 )
-from lithe.wire import bearer_headers  # noqa: F401
+from lithe.wire import bearer_headers, user_agent  # noqa: F401
 
 __all__ = [
     "Action", "AgentContext", "AgentMode", "AgentRuntime",
@@ -70,5 +71,5 @@ __all__ = [
     "make_transport", "register_mode",
     "recap_text", "replay_messages", "reasoning_summary_text",
     "run_timeline", "strip_think",
-    "to_sse", "truncate_tool_result", "window_with_recap",
+    "to_sse", "truncate_tool_result", "user_agent", "window_with_recap",
 ]

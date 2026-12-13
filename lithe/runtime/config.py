@@ -49,8 +49,10 @@ class LLMConfig:
     ``tool_choice``, ``max_tokens`` ...) win on collision — those knobs have
     first-class members here. ``default_headers`` merges over the bearer /
     JSON content-type headers (OpenRouter's ``HTTP-Referer`` /
-    ``X-Title``, ``OpenAI-Organization``, ...). Values in both must be
-    JSON-serializable / header-safe.
+    ``X-Title``, ``OpenAI-Organization``, ...) and over the kernel's own
+    ``User-Agent`` (``lithe/<version>``, :func:`lithe.wire.user_agent`): a
+    host that wants its model requests to introduce themselves puts its own
+    there. Values in both must be JSON-serializable / header-safe.
 
     ``pricing`` is a host-declared per-1M-token price table,
     ``{"prompt": float, "completion": float, "cached_prompt": float?,

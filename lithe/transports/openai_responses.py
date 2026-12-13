@@ -107,7 +107,7 @@ async def _post_responses(
     """POST to the Responses endpoint (``base_url`` is the full ``/responses`` URL)
     with the same retry policy as the chat client
     (:func:`lithe.transports.openai_chat.chat_completion`)."""
-    headers = bearer_headers(api_key, extra_headers)
+    headers = bearer_headers(api_key, extra_headers, client=client)
     url = base_url
     last_exc: Exception | None = None
     for attempt in range(attempts):
@@ -386,7 +386,7 @@ class ResponsesTransport:
     ) -> AsyncGenerator[dict, None]:
         """One streamed attempt cycle over an established payload (see
         :meth:`complete_stream`)."""
-        headers = bearer_headers(api_key, extra_headers)
+        headers = bearer_headers(api_key, extra_headers, client=client)
         last_exc: Exception | None = None
         for attempt in range(attempts):
             delivered = False

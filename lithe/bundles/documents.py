@@ -46,7 +46,9 @@ rather than drop the document. Whether a model reads documents at all is
 the endpoint's to say (the provider preset's model entries name the
 dialect where a PDF was read), and a 400 says so in the gateway's words.
 Not every gateway has a ``/files`` upload: OpenCode Go answers 404 there
-and refuses an uploaded file's id.
+and refuses an uploaded file's id. Both requests of the files-api way, like
+every model call, name the kernel as their ``User-Agent``
+(:func:`lithe.wire.name_request`).
 
 Optional bundle — stdlib + httpx only (like the rest of lithe).
 """
@@ -70,6 +72,7 @@ from lithe.tools import ToolCategory, ToolRegistry, ToolResult, ToolSpec
 from lithe.transports.openai_chat import strip_think
 from lithe.bundles._perception import perceive, perception_frontend
 from lithe.bundles.workspace import Workspace
+from lithe.wire import name_request
 
 DEFAULT_MAX_DOCUMENT_BYTES = 32 * 1024 * 1024
 DEFAULT_CACHE_SIZE = 16
@@ -206,12 +209,12 @@ async def _upload_file(client: httpx.AsyncClient, cfg: LLMConfig,
 
     The strict-OpenAI two-step: the returned id goes into the chat call's
     ``file_id`` block. multipart bodies pick their own content-type, so
-    only the bearer header is set here (a JSON content-type would corrupt
-    the upload).
+    no JSON content-type is set here (it would corrupt the upload); the
+    bearer and the kernel's own name are.
     """
     resp = await client.post(
         f"{cfg.base_url}/files",
-        headers={"Authorization": f"Bearer {cfg.api_key}"},
+        headers=name_request({"Authorization": f"Bearer {cfg.api_key}"}, client),
         data={"purpose": "user_data"},
         files={"file": (filename, data, mime)},
     )

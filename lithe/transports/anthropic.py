@@ -40,7 +40,7 @@ from lithe.transports.codecs.messages import (
 )
 from lithe.wire import (
     _annotate_extra_body, _jitter, _retry_after, _retryable_status,
-    http_error, raise_for_status,
+    http_error, name_request, raise_for_status,
     iter_sse_lines,
 )
 
@@ -156,12 +156,16 @@ def _last_cacheable(blocks: list) -> int:
     return -1
 
 
-def anthropic_headers(api_key: str, extra: dict | None = None) -> dict:
+def anthropic_headers(api_key: str, extra: dict | None = None,
+                      client: Any = None) -> dict:
     """Messages-protocol headers: ``x-api-key`` + version, ``extra`` on top.
 
     The protocol's own auth is the API-key header (no ``Authorization:
     Bearer``); ``extra`` (``LLMConfig.default_headers``) merges over the
-    defaults so a host can add gateway headers.
+    defaults so a host can add gateway headers. The kernel's ``User-Agent``
+    is put on where nothing else names the request
+    (:func:`lithe.wire.name_request`), *client* being the one the request
+    goes through.
     """
     headers = {
         "x-api-key": api_key,
@@ -170,7 +174,7 @@ def anthropic_headers(api_key: str, extra: dict | None = None) -> dict:
     }
     if extra:
         headers.update(extra)
-    return headers
+    return name_request(headers, client)
 
 
 # The names these carried while they were defined here. ``lithe.transports``
@@ -234,7 +238,7 @@ async def _post_messages(
     extra_body: dict | None = None,
 ) -> dict:
     """POST to ``{base_url}/messages`` with the shared retry policy."""
-    headers = anthropic_headers(api_key, extra_headers)
+    headers = anthropic_headers(api_key, extra_headers, client=client)
     url = f"{base_url.rstrip('/')}/messages"
     last_exc: Exception | None = None
     for attempt in range(attempts):
@@ -749,7 +753,7 @@ class MessagesTransport:
     ) -> AsyncGenerator[dict, None]:
         """One streamed attempt cycle over an established payload (see
         :meth:`complete_stream`)."""
-        headers = anthropic_headers(api_key, extra_headers)
+        headers = anthropic_headers(api_key, extra_headers, client=client)
         url = f"{base_url.rstrip('/')}/messages"
         last_exc: Exception | None = None
         for attempt in range(attempts):
