@@ -340,12 +340,19 @@ class _Capturing(CodeRunner):
 
 
 def _bind_of(argv):
-    """``(index, host, sandbox)`` of the inline bind in *argv* — the script
-    is the command's last word whether or not a host wrapped the tail."""
-    sandbox = argv[-1]
-    i = argv.index(sandbox)
-    assert argv[i - 2] == "--ro-bind"
-    return i - 2, argv[i - 1], sandbox
+    """``(index, host, sandbox)`` of the inline bind in *argv*.
+
+    The bind is the one ``--ro-bind`` whose target is the script the command
+    runs — the command's last word, whether or not a host wrapped the tail.
+    It is matched on the target because the two paths can be the same
+    string: on Linux the host's temp dir is ``/tmp``, the sandbox's too, so
+    the first match of the script's path is the bind's *source*."""
+    script = argv[-1]
+    hits = [k for k, a in enumerate(argv[:-1]) if a == "--ro-bind" and argv[k + 2] == script]
+    assert len(hits) == 1, argv
+    k = hits[0]
+    assert k < argv.index(sys.executable)     # ahead of the command
+    return k, argv[k + 1], argv[k + 2]
 
 
 async def test_bwrap_binds_the_inline_script_onto_the_tmpfs(tmp_path):

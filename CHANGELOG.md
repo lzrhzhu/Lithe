@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.3 (2026-12-14)
+
+Three tests that could not pass on Linux, and nothing else. The bwrap
+command-line tests 0.4.2 added locate the inline script's bind by the
+script's path — and on Linux the host's temp directory is `/tmp`, the
+sandbox's own, so the host file and its sandbox path are the same string
+and the helper stopped at the bind's source instead of its target. The
+kernel's code is untouched and the bind itself was right (the production
+sandbox it was first tried in is a Linux container). 0.4.2 was published
+before its CI had finished and so went out with that red run —
+`publish.yml` builds and uploads, it does not test — which is why this
+release exists: a tag whose suite is green on both systems. The helper now
+matches the bind on its target, the command's last word, and the suite is
+1536 passed, 2 skipped on Windows with 3.10 and on Linux with 3.12.
+
 ## 0.4.2 (2026-12-14)
 
 The sandbox bundle, read against a host's run logs. `run_code` was the
