@@ -2,18 +2,24 @@
 
 ## 0.4.3 (2026-12-14)
 
-Three tests that could not pass on Linux, and nothing else. The bwrap
-command-line tests 0.4.2 added locate the inline script's bind by the
-script's path — and on Linux the host's temp directory is `/tmp`, the
-sandbox's own, so the host file and its sandbox path are the same string
-and the helper stopped at the bind's source instead of its target. The
-kernel's code is untouched and the bind itself was right (the production
-sandbox it was first tried in is a Linux container). 0.4.2 was published
-before its CI had finished and so went out with that red run —
-`publish.yml` builds and uploads, it does not test — which is why this
-release exists: a tag whose suite is green on both systems. The helper now
-matches the bind on its target, the command's last word, and the suite is
-1536 passed, 2 skipped on Windows with 3.10 and on Linux with 3.12.
+Four tests that could not pass everywhere CI runs, and nothing else. The
+three bwrap command-line tests 0.4.2 added locate the inline script's bind
+by the script's path — and on Linux the host's temp directory is `/tmp`,
+the sandbox's own, so the host file and its sandbox path are the same
+string and the helper stopped at the bind's source instead of its target.
+The fourth asked for a line of carets under the failing expression and
+found none: 3.11 and 3.13 write tildes beside the carets (`~~^^^` under
+`rc[i]`), and only 3.12 happened to show bare ones where the test looked.
+The kernel's code is untouched, and the bind itself was right (the
+production sandbox it was first tried in is a Linux container). 0.4.2 was
+published before its CI had finished and so went out with a red run —
+`publish.yml` builds and uploads, it does not test — and the first commit
+meant as 0.4.3 failed CI a second time on the fourth test; this release is
+the first of the three whose tag has a green suite on both systems. The
+tests now match the bind on its target, the command's last word, and
+accept carets with or without tildes; the suite is 1536 passed, 2 skipped
+on Windows with 3.10, 3.11 and 3.13 and on Linux with 3.12, and the tag
+was pushed only after CI on `main` had gone green.
 
 ## 0.4.2 (2026-12-14)
 

@@ -124,8 +124,9 @@ async def test_run_code_traceback_shows_the_failing_line(tmp_path):
     assert ", line 6, in spectrum" in res["stderr"]
     assert "    total += rc[i] + extra[i]" in res["stderr"]
     assert "print(spectrum(3))" in res["stderr"]
-    # the caret under the failing expression is 3.11's (PEP 657)
-    assert bool(re.search(r"\n\s+\^+\s*\n", res["stderr"])) == (sys.version_info >= (3, 11))
+    # the caret under the failing expression is 3.11's (PEP 657), tildes
+    # beside it for the parts that were fine (`~~^^^` under `rc[i]`)
+    assert bool(re.search(r"\n[ \t]*[~^]*\^+[~^]*[ \t]*\n", res["stderr"])) == (sys.version_info >= (3, 11))
 
 
 async def test_run_code_script_is_outside_the_workspace_and_removed(tmp_path):
