@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.4.2 (2026-12-14)
+
+The sandbox bundle, read against a host's run logs. `run_code` was the
+most-called tool of one host (678 calls across five projects) and failed
+one time in ten; `run_file` was the alternative and failed two times in
+five. Reading every one of those calls said what the kernel was getting
+wrong — not the inline channel itself (no SyntaxError, no mangled
+arguments: not one unparsable call), but what the tools never told the
+model and what a traceback never showed it. Four changes, all in
+`lithe.bundles.sandbox`; nothing else in the kernel moved.
+
+- **Inline code runs as a script, so a traceback shows the failing line**
+  (`bundles.sandbox.CodeRunner.run_code`). `python -c` is the obvious way
+  to run model-written code, and every frame of its tracebacks read
+  `File "<string>", line 17` with no source line under it — there is no
+  file for the traceback to read. Thirty-four of the host's 47 failed
+  inline tracebacks looked like that, and the model had to count lines in
+  code it had just written to find the one that raised. `run_code` now
+  writes the code to a temp file outside every workspace and runs that:
+  the traceback names the file and prints each frame's line with its
+  caret, `__file__` is defined, and a warning quotes its line — what
+  `run_file` always showed. What `-c` gave the code is kept: the
+  workspace root is the cwd and sits on `sys.path` (through
+  `PYTHONPATH`, since a script's own directory takes `sys.path[0]`), so
+  `import helper` finds the root's module the way it did. The file is
+  removed when the call returns, a timeout or a crash included, and is
+  never a workspace file — no listing shows it, nothing has to undo it,
+  and the model's own `os.listdir('.')` does not find it. Under bwrap it
+  is bound read-only into the sandbox's `/tmp`, after the tmpfs that would
+  otherwise cover it; the bind is placed in `CodeRunner._full_argv` right
+  ahead of the command, so a host's override that wraps the tail (paper's
+  memory-cap prelude does) still finds its own cut. The pending script
+  reaches `_full_argv` through a ContextVar, because one runner serves
+  every concurrent call of a run. Two things a host can see: `sys.argv[0]`
+  is the script's path, no longer `-c`, and the command line of an inline
+  run is `python -u <script>` rather than `python -u -c <code>`.
+- **`run_file` takes the script's arguments** (`CodeRunner.run_file(...,
+  argv=())`, the `argv` property of the `run_file` tool). A model whose
+  script read `sys.argv` had nowhere to put the arguments: in the host's
+  logs it wrote them into `stdin` — the same `IndexError` seven times in a
+  row — or worked around it with `subprocess` inside `run_code` (34 calls,
+  several of them launching a script). `argv` is a list of strings handed to
+  the script as `sys.argv[1:]`; both tool descriptions now say that `stdin`
+  is standard input and not the command line.
+- **A timeout says what happened and what to do next**
+  (`register_code_tools(..., long_runs=None)`). A timeout was the
+  commonest failed `run_code` in the logs (23 of 69), its result said only
+  that the run was terminated, and the model's next call was `run_code`
+  again 14 times out of 23. The result now keeps what printed before the
+  kill, says how long the limit is, that a file the code was writing may
+  be incomplete, and what to use for a longer computation: `long_runs` is
+  the host's own sentence for its background-job tool (paper would pass
+  `start_job(...)`), and without one the advice is to run less per call or
+  to save the code and use `run_file`. Its summary is `运行超时` instead of
+  `运行出错`. The runner's mark stays in the dict it returns, where a
+  host's own run button reads it.
+- **Both descriptions state the limit and where the code runs**
+  (`register_code_tools`). Told only "超时终止", a model planned a
+  simulation for a 30 s tool — the timeouts above; never told the cwd, one
+  assumed another platform's paths (`sys.path.insert(0, '/userdata/code')`)
+  and could not import a module that sat in its own workspace. Both
+  descriptions now name the limit in seconds, the workspace root as the
+  working directory, and how a module is imported (`run_file`: the
+  script's own directory; `run_code`: the root, a subfolder through
+  `sys.path`).
+
+Nothing else changed. `run_file`'s command line is `python -u <script>
+<argv...>`, the shape paper's runner already reads for its jobs; the dict
+a run returns carries one more key, `timeout` (the limit it ran under);
+`CodeRunner`'s other attributes, the two backends and the secret-free env
+are as they were. The suite is offline and goes 1525 → 1536 passed.
+
 ## 0.4.1 (2026-12-13)
 
 A name on the wire and one more endpoint. Every request the kernel makes to

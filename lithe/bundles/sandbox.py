@@ -1,6 +1,12 @@
 """Sandbox bundle: run Python in an isolated sandbox with a secret-free
 environment, timeout and output cap. Provides run_code / run_file tools.
 
+``run_code`` runs its inline code as a script — written to a temp file
+outside every workspace — so a traceback prints the failing line, where
+``python -c`` only ever said ``File "<string>", line 17`` (see
+``_PENDING_INLINE``). ``run_file`` takes the script's command line in
+``argv``.
+
 Optional bundle. The backend is pluggable:
 
 - ``bwrap`` (default, Linux): a bubblewrap mount namespace — filesystem and
@@ -18,12 +24,17 @@ bundle knows nothing of app.config.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import locale
 import os
-import signal
+import re
 import shutil
+import signal
 import subprocess
+import tempfile
 import time
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 from collections.abc import Awaitable, Callable
 
@@ -68,6 +79,68 @@ def _sandbox_env(*, windows: bool | None = None) -> dict[str, str]:
 def _err_result(msg: str) -> dict:
     return {"stdout": "", "stderr": msg, "exit_code": -1,
             "duration": 0.0, "timed_out": False}
+
+
+def _timeout_mark(seconds: float) -> str:
+    return f"\n[执行超时（{seconds:g}s 已终止）]"
+
+
+# The same mark, wherever a run leaves it: a runner may delegate the run to
+# one built per call, with a timeout of its own.
+_TIMEOUT_MARK = re.compile(r"\n\[执行超时（[^（）]*s 已终止）\]$")
+
+
+# Inline code runs as a script, not through ``python -c``.
+#
+# ``-c`` is the obvious way to run model-written code, and its tracebacks
+# are useless to the one who has to fix them: every frame reads
+# ``File "<string>", line 17`` with no source line under it, because there
+# is no file for the traceback to read. In one host's run logs 34 of the 47
+# failed inline tracebacks looked like that, and the model had to count
+# lines in code it had just written to find the one that raised. So
+# ``run_code`` writes the code to a temp file outside every workspace and
+# runs that: the traceback names the file and prints the failing line with
+# its caret, ``__file__`` is defined, and a warning quotes its line — what
+# ``run_file`` always showed. What ``-c`` gave the code is kept: the
+# workspace root is the cwd and sits on ``sys.path`` (through
+# ``PYTHONPATH``, since a script's own directory takes ``sys.path[0]``).
+#
+# Under bwrap the file has to be bound into the sandbox, and only
+# ``_full_argv`` knows where the command starts — a host's override may
+# have wrapped the tail — so ``run_code`` leaves the pending script here
+# for ``_full_argv`` to mount. A ContextVar and not an attribute because one
+# runner serves every concurrent call of a run: each call's task sets and
+# reads its own value.
+_PENDING_INLINE: ContextVar[_InlineScript | None] = ContextVar(
+    "lithe_sandbox_inline", default=None)
+
+# Where bwrap shows the host's temp file: the sandbox's own ``/tmp``, the
+# tmpfs the base command line mounts before the bind lands on it.
+_INLINE_DIR_IN_SANDBOX = "/tmp"
+
+
+@dataclass(frozen=True)
+class _InlineScript:
+    host: str       # the temp file, on the host
+    sandbox: str    # where bwrap shows it
+
+
+def _write_inline(code: str) -> _InlineScript:
+    fd, path = tempfile.mkstemp(prefix="lithe-inline-", suffix=".py")
+    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(code)
+    return _InlineScript(path, f"{_INLINE_DIR_IN_SANDBOX}/{os.path.basename(path)}")
+
+
+def _drop_inline(script: _InlineScript) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(script.host)
+
+
+def _with_pythonpath(env: dict[str, str], path: str) -> dict[str, str]:
+    """``env`` with *path* in front of ``PYTHONPATH``."""
+    old = env.get("PYTHONPATH")
+    return {**env, "PYTHONPATH": path + (os.pathsep + old if old else "")}
 
 
 class _Capped:
@@ -190,9 +263,21 @@ class CodeRunner:
         return self.backend == "bwrap" and bool(shutil.which("bwrap"))
 
     async def run_code(self, root, code: str, stdin: str | None = None) -> dict:
-        return await self._execute([self.interpreter, "-u", "-c", code], root, stdin)
+        """Run *code* as a script (``_PENDING_INLINE`` says why not ``-c``):
+        a temp file outside every workspace, removed once the run returns.
+        The workspace root is the cwd and is on ``sys.path``, so the root's
+        modules import the way they did under ``-c``."""
+        script = await asyncio.to_thread(_write_inline, code)
+        token = _PENDING_INLINE.set(script)
+        try:
+            path = script.sandbox if self.backend == "bwrap" else script.host
+            return await self._execute([self.interpreter, "-u", path], root, stdin)
+        finally:
+            _PENDING_INLINE.reset(token)
+            await asyncio.to_thread(_drop_inline, script)
 
-    async def run_file(self, root, rel: str, stdin: str | None = None) -> dict:
+    async def run_file(self, root, rel: str, stdin: str | None = None, argv=()) -> dict:
+        """Run a saved script; ``argv`` is its command line (``sys.argv[1:]``)."""
         root = Path(root)
         target = (root / rel).resolve()
         root_resolved = root.resolve()
@@ -200,11 +285,17 @@ class CodeRunner:
             return _err_result("路径越界，拒绝执行。")
         if not target.is_file():
             return _err_result(f"文件不存在: {rel}")
-        return await self._execute([self.interpreter, "-u", rel], root, stdin)
+        tail = [self.interpreter, "-u", rel, *[str(a) for a in argv]]
+        return await self._execute(tail, root, stdin)
 
     def _full_argv(self, tail, root) -> tuple[list[str], str | None]:
         """Return ``(argv, cwd)``. bwrap wraps *tail* (cwd=None); none returns
-        *tail* unchanged with cwd=root."""
+        *tail* unchanged with cwd=root.
+
+        An inline script in flight (``_PENDING_INLINE``) is bound read-only
+        into the sandbox here, right before the tail — so an override that
+        wraps the tail afterwards still cuts the command out of what this
+        returns."""
         if self.backend != "bwrap":
             return tail, str(root)
         env = _sandbox_env()
@@ -226,6 +317,13 @@ class CodeRunner:
                  "--dev", "/dev", "--tmpfs", "/tmp"]
         if self.mount_proc:
             argv += ["--proc", "/proc"]
+        script = _PENDING_INLINE.get()
+        if script is not None:
+            # After --tmpfs /tmp: bwrap mounts in order, so the file lands
+            # on that tmpfs instead of being covered by it.
+            argv += ["--ro-bind", script.host, script.sandbox]
+            # The sandbox's cwd (below) takes the place ``-c`` gave it.
+            env = _with_pythonpath(env, "/workspace")
         argv += ["--chdir", "/workspace", "--clearenv"]
         for k, v in env.items():
             argv += ["--setenv", k, v]
@@ -236,6 +334,10 @@ class CodeRunner:
             return _err_result("代码沙箱不可用（缺少解释器或 bwrap），已禁止执行。")
         env = _sandbox_env()
         full, cwd = self._full_argv(tail, root)
+        if cwd is not None and _PENDING_INLINE.get() is not None:
+            # Passthrough: the script sits in the host's temp dir, so the
+            # workspace root — the cwd — goes on the path by hand.
+            env = _with_pythonpath(env, str(root))
         started = time.time()
         process_options = (
             {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
@@ -291,10 +393,11 @@ class CodeRunner:
         out = out_text if out_reader.overflowed() else truncate_tool_result(out_text, self.max_output)
         err = err_text if err_reader.overflowed() else truncate_tool_result(err_text, self.max_output)
         if timed_out:
-            err += f"\n[执行超时（{self.timeout:.0f}s 已终止）]"
+            err += _timeout_mark(self.timeout)
         return {"stdout": out, "stderr": err,
                 "exit_code": proc.returncode if not timed_out else -1,
-                "duration": round(time.time() - started, 3), "timed_out": timed_out}
+                "duration": round(time.time() - started, 3), "timed_out": timed_out,
+                "timeout": self.timeout}
 
 
 def _under_downloads(rel: str, dirs: tuple[str, ...]) -> bool:
@@ -315,6 +418,7 @@ def register_code_tools(
     *,
     approver: Callable[[str], Awaitable[bool]] | None = None,
     download_dirs: tuple[str, ...] = ("downloads",),
+    long_runs: str | None = None,
 ) -> None:
     """Register ``run_code`` (inline) and ``run_file`` (saved file) tools bound
     to a host-supplied ``workspace_for(ctx) -> root path``.
@@ -325,21 +429,42 @@ def register_code_tools(
     authority on a passthrough backend — is arbitrary downloaded code. With
     no approver the call is refused with guidance, like every other
     approval-gated escalation. Pass ``download_dirs=()`` to disable.
+
+    ``long_runs`` is the host's own sentence for what outlasts
+    ``runner.timeout`` — the background-job tool it registered, e.g.
+    ``"start_job(path=...)"``; the ``run_code`` description and every
+    timed-out result repeat it. Without one the advice is to run less per
+    call, or to save the code and use ``run_file``. A timeout was the
+    commonest failed ``run_code`` in one host's logs (23 of 69), its result
+    said only that the run was terminated, and the model's next call was
+    ``run_code`` again 14 times out of 23.
     """
 
+    def _timeout_note(limit: float) -> str:
+        onward = (f"更长的计算用 {long_runs}。" if long_runs
+                  else "更长的计算请缩小单次规模、分批运行，或把代码存成文件后用 run_file 运行。")
+        return (f"（执行超时：运行超过 {limit:g} 秒后被终止。"
+                f"终止前已输出的内容在上面；它当时在写的文件可能不完整，"
+                f"再次运行前先检查。{onward}）")
+
     def _format(res: dict) -> ToolResult:
+        timed_out = res["timed_out"]
         ok = res["exit_code"] == 0
         if ok and not res["stderr"].strip():
             return ToolResult(True, "运行成功",
                               f"运行结果：\n{res['stdout']}".rstrip() or "（无输出）")
+        # The runner's mark stays in the dict it returns (a host's own run
+        # button shows that one); the model gets the sentence below instead,
+        # in the words of the limit the run actually had.
+        err = (_TIMEOUT_MARK.sub("", res["stderr"]) if timed_out else res["stderr"])
         parts = []
         if res["stdout"].strip():
             parts.append(res["stdout"])
-        if res["stderr"].strip():
-            parts.append(f"[stderr]\n{res['stderr']}")
-        if res["timed_out"]:
-            parts.append("（执行超时已终止）")
-        return ToolResult(ok, "运行完成" if ok else "运行出错",
+        if err.strip():
+            parts.append(f"[stderr]\n{err}")
+        if timed_out:
+            parts.append(_timeout_note(res.get("timeout", runner.timeout)))
+        return ToolResult(ok, "运行超时" if timed_out else ("运行完成" if ok else "运行出错"),
                           "\n".join(parts) or "（无输出）")
 
     async def run_code(ctx, args):
@@ -352,6 +477,9 @@ def register_code_tools(
         rel = (args.get("path") or "").strip()
         if not rel:
             return ToolResult(False, "缺少 path", "run_file 需要 path。")
+        argv = args.get("argv") or []
+        if not isinstance(argv, (list, tuple)):
+            return ToolResult(False, "argv 无效", "argv 应是字符串数组，如 ['16', '0']。")
         if download_dirs and _under_downloads(rel, download_dirs):
             if approver is None:
                 return ToolResult(
@@ -368,7 +496,7 @@ def register_code_tools(
                 return ToolResult(False, "用户已拒绝",
                                   f"用户拒绝运行下载的文件：{rel}\n"
                                   f"请询问用户希望如何处理，不要原样重试。")
-        return _format(await runner.run_file(workspace_for(ctx), rel, args.get("stdin")))
+        return _format(await runner.run_file(workspace_for(ctx), rel, args.get("stdin"), argv))
 
     # Executing model-written code can mutate the workspace (run_code may
     # create/overwrite files), so both tools are WRITE-classified: they are
@@ -385,28 +513,50 @@ def register_code_tools(
     else:
         isolation = ("注意：当前主机没有 bwrap 隔离，代码在普通子进程中以当前用户权限运行，"
                      "可访问网络和工作区之外的文件，等同于直接在主机上执行 Python；")
+    # Both descriptions say the limit and where the code runs. Told only
+    # "超时终止", a model planned a simulation for a 30 s tool (the timeouts
+    # above); never told the cwd, one assumed another platform's paths —
+    # `sys.path.insert(0, '/userdata/code')` — and could not import a module
+    # that sat in its own workspace.
+    limit = f"单次最多运行 {runner.timeout:g} 秒，到时终止"
+    onward = (f"更长的计算用 {long_runs}。" if long_runs
+              else "更长的计算请缩小单次规模、分批运行。")
     registry.register(
-        ToolSpec("run_code", f"运行内联 Python 代码（{isolation}超时终止；"
+        ToolSpec("run_code", f"运行内联 Python 代码（{isolation}{limit}；"
                               "可能写入文件，故按写工具对待）。"
+                              "工作目录是工作区根目录，根目录下的模块可以直接 import，"
+                              "子目录里的模块先把该目录加进 sys.path。"
+                              "代码在临时文件里执行，报错时 traceback 带出错的源码行。"
+                              f"只适合限时内跑完的快速检查；{onward}"
                               "注意：代码造成的文件改动不会产生可撤销记录，"
                               "undo 无法回滚 run_code 的副作用；重要内容请先用 "
                               "write_file/edit_file 保存，或让代码把产物写到新文件。",
-                 {"type": "object",
-                  "properties": {"code": {"type": "string", "description": "Python 代码"},
-                                 "stdin": {"type": "string", "description": "标准输入（可选）"}},
-                  "required": ["code"]}, ToolCategory.WRITE,
-                 # Kernel-level backstop past the runner's own timeout, so a
-                 # drain edge case can never wedge the whole step.
-                 timeout=runner.timeout + 10),
+                  {"type": "object",
+                   "properties": {"code": {"type": "string", "description": "Python 代码"},
+                                  "stdin": {"type": "string",
+                                            "description": "标准输入（可选）；不是命令行参数"}},
+                   "required": ["code"]}, ToolCategory.WRITE,
+                  # Kernel-level backstop past the runner's own timeout, so a
+                  # drain edge case can never wedge the whole step.
+                  timeout=runner.timeout + 10),
         run_code)
     registry.register(
         ToolSpec("run_file", "运行工作区内已保存的 Python 文件"
-                             "（同样按写工具对待；其文件改动同样不可撤销）。"
+                             f"（同样按写工具对待；其文件改动同样不可撤销；{limit}）。"
+                             "argv 是传给脚本的命令行参数（脚本的 sys.argv[1:]），"
+                             "stdin 是标准输入，两者不是一回事：脚本读 sys.argv 的用 argv。"
+                             "工作目录是工作区根目录，脚本所在目录自动在 sys.path 上，"
+                             "可以直接 import 同目录的模块。"
                              "运行 downloads/ 下下载得到的文件需要用户确认——"
                              "那等同于执行来自网络的代码。",
-                 {"type": "object",
-                  "properties": {"path": {"type": "string", "description": "工作区内 .py 相对路径"},
-                                 "stdin": {"type": "string", "description": "标准输入（可选）"}},
-                  "required": ["path"]}, ToolCategory.WRITE,
-                 timeout=runner.timeout + 10),
+                  {"type": "object",
+                   "properties": {
+                       "path": {"type": "string", "description": "工作区内 .py 相对路径"},
+                       "argv": {"type": "array", "items": {"type": "string"},
+                                "description": "命令行参数，即脚本的 sys.argv[1:]，"
+                                               "如 ['16', '0']"},
+                       "stdin": {"type": "string",
+                                 "description": "标准输入（可选）；不是命令行参数"}},
+                   "required": ["path"]}, ToolCategory.WRITE,
+                  timeout=runner.timeout + 10),
         run_file)

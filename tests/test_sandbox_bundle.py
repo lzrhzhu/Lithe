@@ -4,8 +4,13 @@ the ``none`` backend (direct interpreter exec) so they need no bwrap/Linux — t
 bwrap *argv shape* is asserted separately without executing it."""
 from __future__ import annotations
 
+import asyncio
+import glob
+import os
+import re
 import shutil
 import sys
+import tempfile
 
 from lithe import AgentContext, ToolCategory, ToolRegistry
 from lithe.bundles.sandbox import (
@@ -69,6 +74,195 @@ async def test_run_file_traversal_rejected(tmp_path):
     assert res["exit_code"] == -1 and "越界" in res["stderr"]
 
 
+# --- inline code runs as a script ------------------------------------------------
+#
+# ``python -c`` raised ``File "<string>", line 17`` with no source line under
+# it, so a model had to count lines in code it had just written to find the
+# one that raised (34 of the 47 failed inline tracebacks in one host's logs).
+# run_code now writes the code to a temp file outside every workspace and
+# runs that; what ``-c`` gave the code — the workspace root as cwd and on
+# sys.path — is kept.
+
+_ERRING = (
+    "def spectrum(n):\n"
+    "    rc = list(range(n))\n"
+    "    extra = [0.0] * (n + 1)\n"
+    "    total = 0.0\n"
+    "    for i in range(len(extra)):\n"
+    "        total += rc[i] + extra[i]\n"
+    "    return total\n"
+    "\n"
+    "print('start')\n"
+    "print(spectrum(3))\n"
+)
+
+
+def _norm(p) -> str:
+    return os.path.normcase(os.path.realpath(p))
+
+
+def _inside(child, parent) -> bool:
+    child, parent = _norm(child), _norm(parent)
+    return child == parent or child.startswith(parent + os.sep)
+
+
+def _exists(path) -> bool:
+    return os.path.exists(path)
+
+
+def _stray_scripts() -> set:
+    return set(glob.glob(os.path.join(tempfile.gettempdir(), "lithe-inline-*")))
+
+
+async def test_run_code_traceback_shows_the_failing_line(tmp_path):
+    res = await _runner().run_code(tmp_path, _ERRING)
+    assert res["exit_code"] != 0
+    assert "<string>" not in res["stderr"]
+    assert "IndexError" in res["stderr"]
+    # the frames' line numbers are the code's own, and each shows its line
+    assert ", line 10, in <module>" in res["stderr"]
+    assert ", line 6, in spectrum" in res["stderr"]
+    assert "    total += rc[i] + extra[i]" in res["stderr"]
+    assert "print(spectrum(3))" in res["stderr"]
+    # the caret under the failing expression is 3.11's (PEP 657)
+    assert bool(re.search(r"\n\s+\^+\s*\n", res["stderr"])) == (sys.version_info >= (3, 11))
+
+
+async def test_run_code_script_is_outside_the_workspace_and_removed(tmp_path):
+    """The temp file is never a workspace file — no host lists it, undoes it
+    or lets the model's own code find it in the cwd — and it is gone once
+    the call returns, a crash included."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    before = _stray_scripts()
+    code = ("import os\n"
+            "print(os.path.realpath(__file__))\n"
+            "print(sorted(os.listdir('.')))\n")
+    res = await _runner().run_code(ws, code)
+    assert res["exit_code"] == 0, res["stderr"]
+    path, listing = res["stdout"].splitlines()[:2]
+    assert not _inside(path, ws)
+    assert listing == "[]"
+    assert not _exists(path)
+    assert _stray_scripts() == before
+
+    res = await _runner().run_code(ws, "raise SystemExit(3)\n1/0\n")
+    assert res["exit_code"] == 3
+    assert _stray_scripts() == before
+
+
+async def test_run_code_keeps_the_cwd_importable(tmp_path):
+    """Under ``-c`` the workspace root was ``sys.path[0]``: a module in the
+    root imported with no plumbing, and code written for that keeps working."""
+    (tmp_path / "helper.py").write_text("ANSWER = 6 * 7\n")
+    code = "import helper, os\nprint(helper.ANSWER, os.getcwd() == os.path.realpath('.'))\n"
+    res = await _runner().run_code(tmp_path, code)
+    assert res["exit_code"] == 0, res["stderr"]
+    assert res["stdout"].split() == ["42", "True"]
+    # a module one folder down is reached the way it always was
+    (tmp_path / "pkg").mkdir()
+    (tmp_path / "pkg" / "mod.py").write_text("X = 1\n")
+    code = "import sys\nsys.path.insert(0, 'pkg')\nimport mod\nprint(mod.X)\n"
+    res = await _runner().run_code(tmp_path, code)
+    assert res["exit_code"] == 0, res["stderr"]
+    assert res["stdout"].strip() == "1"
+
+
+async def test_run_code_defines_dunder_file_and_takes_stdin(tmp_path):
+    code = ("import os, sys\n"
+            "print(os.path.exists(__file__), sys.argv[1:])\n"
+            "print(input().upper())\n")
+    res = await _runner().run_code(tmp_path, code, stdin="hi")
+    assert res["exit_code"] == 0, res["stderr"]
+    assert res["stdout"].split() == ["True", "[]", "HI"]
+
+
+# --- run_file takes the script's command line ------------------------------------
+
+
+async def test_run_file_passes_argv_to_the_script(tmp_path):
+    """A model whose script read ``sys.argv`` had nowhere to put the
+    arguments and wrote them into ``stdin`` — the same IndexError seven
+    times in a row — or launched the script from inside ``run_code``."""
+    (tmp_path / "s.py").write_text("import sys\nprint(sys.argv[1:])\n")
+    res = await _runner().run_file(tmp_path, "s.py", argv=["16", "0"])
+    assert res["exit_code"] == 0 and res["stdout"].strip() == "['16', '0']"
+    res = await _runner().run_file(tmp_path, "s.py", argv=[16, 0])
+    assert res["stdout"].strip() == "['16', '0']"
+    res = await _runner().run_file(tmp_path, "s.py")
+    assert res["stdout"].strip() == "[]"
+
+
+async def test_run_file_tool_takes_argv_and_refuses_a_string(tmp_path):
+    (tmp_path / "s.py").write_text("import sys\nprint(sys.argv[1:])\n")
+    reg, ctx = _reg(tmp_path)
+    res = await reg.dispatch("run_file", {"path": "s.py", "argv": ["a", "1"]}, ctx)
+    assert res.ok and "['a', '1']" in res.content
+    # the old mistake still runs — as a script with no arguments reading
+    # nothing from stdin — but the schema now offers where the arguments go
+    res = await reg.dispatch("run_file", {"path": "s.py", "stdin": "16 0"}, ctx)
+    assert res.ok and "[]" in res.content
+    assert "sys.argv[1:]" in reg.spec("run_file").parameters["properties"]["argv"]["description"]
+    res = await reg.dispatch("run_file", {"path": "s.py", "argv": "16 0"}, ctx)
+    assert res.ok is False and "参数 argv 应为 array" in res.content
+
+
+# --- what a timeout tells the model ----------------------------------------------
+
+
+async def test_timeout_result_keeps_output_and_points_onward(tmp_path):
+    """The commonest failed run_code in one host's logs (23 of 69) ended in
+    a result that said only that the run was terminated; the model's next
+    call was run_code again 14 times out of 23."""
+    ctx = AgentContext(run_id="r", user_id="u")
+    slow = CodeRunner(sys.executable, backend="none", timeout=1.5)
+    code = "print('partial result')\nimport time\ntime.sleep(20)\n"
+    reg = ToolRegistry()
+    register_code_tools(reg, lambda c: str(tmp_path), slow)
+    res = await reg.dispatch("run_code", {"code": code}, ctx)
+    assert res.ok is False and res.summary == "运行超时"
+    assert res.content.startswith("partial result")       # printed before the kill
+    assert "运行超过 1.5 秒后被终止" in res.content
+    assert "已输出的内容在上面" in res.content and "可能不完整" in res.content
+    assert "用 run_file 运行" in res.content               # the host said nothing
+    assert "[执行超时" not in res.content                   # the runner's mark, not repeated
+
+    named = ToolRegistry()
+    register_code_tools(named, lambda c: str(tmp_path), slow,
+                        long_runs="start_job(path=...) 后 job_status 跟进")
+    hint = "start_job(path=...) 后 job_status 跟进"
+    res = await named.dispatch("run_code", {"code": code}, ctx)
+    assert hint in res.content and "run_file" not in res.content
+    assert f"更长的计算用 {hint}。" in named.spec("run_code").description
+
+    # a runner that hands each run to a fresh one says that run's limit
+    class _Delegating(CodeRunner):
+        async def run_code(self, root, code, stdin=None):
+            each = CodeRunner(sys.executable, backend="none", timeout=1.5)
+            return await each.run_code(root, code, stdin)
+
+    delegating = ToolRegistry()
+    register_code_tools(delegating, lambda c: str(tmp_path),
+                        _Delegating(sys.executable, backend="none", timeout=90.0))
+    res = await delegating.dispatch("run_code", {"code": code}, ctx)
+    assert "运行超过 1.5 秒后被终止" in res.content and "[执行超时" not in res.content
+
+
+def test_descriptions_state_the_limit_and_where_code_runs():
+    """Told only "超时终止", a model planned a simulation for a 30 s tool;
+    never told the cwd, one assumed another platform's paths."""
+    reg = ToolRegistry()
+    register_code_tools(reg, lambda ctx: "/tmp",
+                        CodeRunner(sys.executable, backend="none", timeout=90.0))
+    code, script = reg.spec("run_code").description, reg.spec("run_file").description
+    for text in (code, script):
+        assert "单次最多运行 90 秒" in text and "工作目录是工作区根目录" in text
+    assert "traceback 带出错的源码行" in code and "缩小单次规模" in code
+    assert "sys.argv[1:]" in script and "两者不是一回事" in script
+    argv = reg.spec("run_file").parameters["properties"]["argv"]
+    assert argv["type"] == "array"
+
+
 def test_sandbox_env_includes_windows_runtime_without_secrets(monkeypatch):
     monkeypatch.setenv("SYSTEMROOT", r"C:\Windows")
     monkeypatch.setenv("COMSPEC", r"C:\Windows\System32\cmd.exe")
@@ -112,6 +306,115 @@ def test_bwrap_argv_mount_proc_toggle(tmp_path):
         return out
 
     assert strip_proc(argv) == argv2     # everything else identical
+
+
+# --- the bwrap command line of an inline script ----------------------------------
+# bwrap may be absent where these run, so the argv is captured where _execute
+# would have launched it.
+
+
+class _Capturing(CodeRunner):
+    """The bwrap backend's command line, without bwrap: ``_execute`` hands
+    back what would have run instead of launching anything, and notes whether
+    the host file the bind names existed at that moment. The sleep is what
+    lets a second call interleave with a first one."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.seen: list[tuple[list[str], list[bool]]] = []
+
+    def ready(self):
+        return True
+
+    def _note(self, tail, root):
+        argv, _cwd = self._full_argv(tail, root)
+        sources = [argv[k + 1] for k, a in enumerate(argv)
+                   if a == "--ro-bind" and "lithe-inline-" in argv[k + 1]]
+        self.seen.append((argv, [_exists(p) for p in sources]))
+
+    async def _execute(self, tail, root, stdin):
+        await asyncio.sleep(0.05)
+        self._note(tail, root)
+        return {"stdout": "", "stderr": "", "exit_code": 0, "duration": 0.0,
+                "timed_out": False}
+
+
+def _bind_of(argv):
+    """``(index, host, sandbox)`` of the inline bind in *argv* — the script
+    is the command's last word whether or not a host wrapped the tail."""
+    sandbox = argv[-1]
+    i = argv.index(sandbox)
+    assert argv[i - 2] == "--ro-bind"
+    return i - 2, argv[i - 1], sandbox
+
+
+async def test_bwrap_binds_the_inline_script_onto_the_tmpfs(tmp_path):
+    runner = _Capturing(sys.executable, backend="bwrap", mount_proc=False)
+    await runner.run_code(tmp_path, "print(1)")
+    [(argv, [existed])] = runner.seen
+    i, host, sandbox = _bind_of(argv)
+    assert sandbox.startswith("/tmp/lithe-inline-") and sandbox.endswith(".py")
+    assert os.path.basename(host) == os.path.basename(sandbox)
+    assert existed and not _exists(host)     # there for the run, gone after
+    # after --tmpfs /tmp — bwrap mounts in order, so the file lands on the
+    # tmpfs instead of being covered by it — and ahead of the command
+    assert argv.index("--tmpfs") < i < argv.index("--chdir")
+    assert argv[-3:] == [sys.executable, "-u", sandbox]
+    # the sandbox's cwd takes the place -c gave the workspace root
+    assert any(argv[k:k + 3] == ["--setenv", "PYTHONPATH", "/workspace"]
+               for k in range(len(argv)))
+
+    # a saved script needs neither: its own directory is on sys.path
+    (tmp_path / "s.py").write_text("print(1)")
+    runner.seen.clear()
+    await runner.run_file(tmp_path, "s.py", argv=["x"])
+    [(argv, bound)] = runner.seen
+    assert argv[-4:] == [sys.executable, "-u", "s.py", "x"]
+    assert bound == []
+    assert "--ro-bind" not in argv[argv.index("--tmpfs"):]
+    assert "PYTHONPATH" not in argv
+
+
+class _Wrapping(_Capturing):
+    """A host that rewrites the tail before the kernel sees it, the way
+    paper's SandboxRunner caps memory: the command becomes
+    ``python -u -c PRELUDE -- <the tail minus its interpreter>``, and the
+    host's own extra mount is cut in front of that command."""
+
+    def _full_argv(self, tail, root):
+        wrapped = [self.interpreter, "-u", "-c", "PRELUDE", "--", *tail[1:]]
+        argv, cwd = super()._full_argv(wrapped, root)
+        cut = len(argv) - len(wrapped)
+        return argv[:cut] + ["--tmpfs", "/workspace/.store"] + argv[cut:], cwd
+
+
+async def test_bwrap_inline_bind_survives_a_host_that_wraps_the_tail(tmp_path):
+    runner = _Wrapping(sys.executable, backend="bwrap", mount_proc=False)
+    await runner.run_code(tmp_path, "print(1)")
+    [(argv, [existed])] = runner.seen
+    i, _host, sandbox = _bind_of(argv)
+    assert existed
+    command = argv.index(sys.executable)
+    assert i < command and argv[i + 2] == sandbox
+    assert argv[command:command + 6] == [sys.executable, "-u", "-c", "PRELUDE", "--", "-u"]
+    # the kernel's bind, then the host's mount, then the command
+    assert i < argv.index("/workspace/.store") < command
+    assert "PYTHONPATH" in argv
+
+
+async def test_concurrent_run_code_calls_bind_their_own_scripts(tmp_path):
+    """One runner serves every call of a run. The pending script travels by
+    ContextVar, so two calls in flight at once each mount their own file."""
+    runner = _Capturing(sys.executable, backend="bwrap")
+    await asyncio.gather(runner.run_code(tmp_path, "print('A')"),
+                         runner.run_code(tmp_path, "print('B')"))
+    binds = [_bind_of(argv) for argv, _existed in runner.seen]
+    hosts = {host for _i, host, _sandbox in binds}
+    assert len(hosts) == 2
+    assert len({sandbox for _i, _host, sandbox in binds}) == 2
+    assert all(os.path.basename(host) == os.path.basename(sandbox)
+               for _i, host, sandbox in binds)
+    assert not any(_exists(host) for host in hosts)
 
 
 async def test_register_code_tools_dispatch(tmp_path):
