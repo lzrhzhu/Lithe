@@ -531,26 +531,37 @@ def test_the_preset_s_address_is_the_frontend_s():
 
 def test_the_entries_are_what_the_documentation_says_of_each_model():
     """条目读自 2026-12-13 的官方文档，没有向端点问过：四个不在一周内下线的模型 ID
-    各一条；minimal 端点不认，说成 low；K3.1 Pro 关不掉思考，没有 off；上下文长度取
-    能调用该模型的档位都有的那一个；不写输出上限。"""
+    各一条；effort 表四档写全：minimal 端点不认，说成 low，medium 要的是 high；K3.1 Pro
+    关不掉思考，off 写 never；上下文长度取能调用该模型的档位都有的那一个；不写输出上限。"""
     def entry(model):
         return LLMConfig(**apply_preset("kimi_code_cn", model=model, api_key="k"))
 
-    assert effort_levels("kimi_code_cn", "k3.1-pro") == ("minimal",)
+    assert effort_levels("kimi_code_cn", "k3.1-pro") == (
+        "high", "low", "max", "medium", "minimal", "xhigh")
     for model in ("k3.1-pro", "k3.1-pro-highspeed"):
         assert entry(model).context_window == 262144 and entry(model).max_tokens is None
-        said = apply_preset("kimi_code_cn", model=model, api_key="k", reasoning_effort="minimal")
-        assert said["reasoning_effort"] == "low" and "extra_body" not in said
-        # thinking cannot be switched off on this pair: no row, the host's word as given
-        off = apply_preset("kimi_code_cn", model=model, api_key="k", reasoning_effort="off")
-        assert off["reasoning_effort"] == "off"
+        for asked, said in (("minimal", "low"), ("low", "low"), ("medium", "high"),
+                            ("high", "high"), ("max", "max"), ("xhigh", "max")):
+            word = apply_preset("kimi_code_cn", model=model, api_key="k",
+                                reasoning_effort=asked)
+            assert word["reasoning_effort"] == said and "extra_body" not in word, (model, asked)
+        # thinking cannot be switched off on this pair: refused here, naming the model
+        with pytest.raises(ValueError, match=model):
+            apply_preset("kimi_code_cn", model=model, api_key="k", reasoning_effort="off")
     coding = entry("kimi-for-coding")
     assert coding.context_window == 1048576 and coding.max_tokens is None
-    assert effort_levels("kimi_code_cn", "kimi-for-coding") == ("minimal", "off")
+    assert effort_levels("kimi_code_cn", "kimi-for-coding") == (
+        "high", "low", "max", "medium", "minimal", "off", "xhigh")
     off = apply_preset("kimi_code_cn", model="kimi-for-coding", api_key="k", reasoning_effort="off")
     assert off["reasoning_effort"] == "none" and "max_tokens" not in off
     fast = entry("kimi-for-coding-highspeed")
-    assert fast.context_window == 262144 and effort_levels("kimi_code_cn", "kimi-for-coding-highspeed") == ("off",)
+    assert fast.context_window == 262144
+    # "does not support adjustable thinking effort": only off gives a host something to ask
+    assert effort_levels("kimi_code_cn", "kimi-for-coding-highspeed") == ("off",)
+    for asked in ("low", "medium", "high"):
+        nothing = apply_preset("kimi_code_cn", model="kimi-for-coding-highspeed",
+                               api_key="k", reasoning_effort=asked)
+        assert "reasoning_effort" not in nothing and "extra_body" not in nothing, asked
     # the pair that retires on 2026-12-18, and a mistyped id: the platform's fields alone
     for model in ("k3", "k3-256k", "k3.1pro"):
         bare = apply_preset("kimi_code_cn", model=model, api_key="k")
@@ -561,8 +572,9 @@ def test_the_entries_are_what_the_documentation_says_of_each_model():
 
 @BOTH
 async def test_through_the_runtime_the_preset_s_entries_reach_the_wire(stream):
-    """条目经预设到达线路：minimal 说成模型自己的 low，kimi-for-coding 的 off 说成
-    reasoning_effort: none，K3.1 Pro 的 off 原样发出（端点会拒绝，在它自己的话里）。"""
+    """条目经预设到达线路：minimal 说成模型自己的 low，medium 要的是 high，kimi-for-coding
+    的 off 说成 reasoning_effort: none；K3.1 Pro 的 off 写 never，宿主要它时 apply_preset
+    报错，到不了线路。"""
     seen: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -574,7 +586,7 @@ async def test_through_the_runtime_the_preset_s_entries_reach_the_wire(stream):
             message["reasoning_content"] = "a chain"
         return _streamed(message) if body.get("stream") else _plain(message)
 
-    for model, effort, expected in (("k3.1-pro", "minimal", "low"), ("k3.1-pro", "off", "off"),
+    for model, effort, expected in (("k3.1-pro", "minimal", "low"), ("k3.1-pro", "medium", "high"),
                                     ("kimi-for-coding", "minimal", "low"),
                                     ("kimi-for-coding", "off", "none"), ("kimi-for-coding", None, None)):
         kwargs = apply_preset("kimi_code_cn", model=model, api_key="k", stream=stream,
@@ -591,3 +603,5 @@ async def test_through_the_runtime_the_preset_s_entries_reach_the_wire(stream):
         request = seen[-1]
         assert request["model"] == model and request.get("reasoning_effort") == expected, (model, effort)
         assert "max_tokens" not in request
+    with pytest.raises(ValueError, match="k3.1-pro"):
+        apply_preset("kimi_code_cn", model="k3.1-pro", api_key="k", reasoning_effort="off")

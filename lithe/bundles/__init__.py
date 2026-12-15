@@ -29,7 +29,8 @@ from lithe.bundles.patch import (  # noqa: F401
     register_apply_patch_tool,
 )
 from lithe.bundles.providers import (  # noqa: F401
-    PRESETS, apply_preset, effort_levels, get_preset, known_providers,
+    EFFORT_KNOBS, EFFORT_TIERS, OFF_NEVER, PRESETS, apply_preset, effort_levels,
+    get_preset, known_providers,
 )
 from lithe.bundles.sandbox import CodeRunner, register_code_tools  # noqa: F401
 from lithe.bundles.skills import (  # noqa: F401
@@ -51,8 +52,9 @@ from lithe.bundles.workspace import Workspace, register_file_tools  # noqa: F401
 
 __all__ = [
     "AgentHost", "BlobStore", "CodeRunner", "CommandRunner", "ConversationStore",
-    "DictToolAdapter", "JsonTodoStore", "JsonlRunStore", "MCPManager",
-    "MCPServerConfig", "PRESETS", "RunStore",
+    "DictToolAdapter", "EFFORT_KNOBS", "EFFORT_TIERS", "JsonTodoStore",
+    "JsonlRunStore", "MCPManager",
+    "MCPServerConfig", "OFF_NEVER", "PRESETS", "RunStore",
     "PACKAGE_FILE", "ROOT_PACKAGE", "SKILL_MAIN", "RemoteSkillSource",
     "SkillLibrary", "SkillPackages", "StoreSink", "StoredAction",
     "StoredMessage", "StoredRun",

@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.4.4 (2026-12-15)
+
+The effort table of a model entry, made one layer. An entry's `thinking`
+table used to map each effort level to the fields that ask for it — a dict
+per level, spelled by hand — and named only the levels that had been asked
+of the endpoint: of 0.4.3's 123 entries, 60 named `off` alone and 47 named
+nothing, so `effort_levels`, the function a host's selector reads, offered
+most models nothing but `off` and lithe-cli's selector could not be built
+on it. A level the table did not name went out as given, with nothing said.
+An entry now carries `effort` instead: `knob` — the field the model's
+thinking controls are spelled in on its platform — and one cell per kernel
+tier, `EFFORT_TIERS` = `off` / `low` / `medium` / `high` (with the
+`minimal` / `xhigh` / `max` a platform carries past them), holding the
+value the model takes for it. Every table names all four tiers
+(`_table_problems` refuses one that does not, at import), a fold is data
+(a platform with no `medium` writes the word its `medium` asks for), and
+`effort_levels` returns what a host may ask for.
+
+- **`EFFORT_KNOBS`** (`bundles.providers`): five shapes, each one a live
+  endpoint answered with. `reasoning_effort` — the word, top-level (a
+  Responses path's frontend spells it `reasoning.effort` itself), `off`
+  being the model's own `none`; `reasoning` — `reasoning: {"effort": ...}`,
+  OpenRouter's object (documented; asked of no endpoint by this module
+  yet); `adaptive` — the Messages protocol's adaptive mode beside
+  `output_config.effort`; `thinking` — `reasoning_effort` words for the
+  levels and a `thinking.type` word for `off`; `enable_thinking` — the
+  bare switch. `apply_preset` writes the cell through the knob as the
+  `LLMConfig` fields it always wrote; no transport moved, and on the
+  model's own route the wire is what 0.4.3 sent.
+- **`OFF_NEVER`**: the `off` cell's third state, after a value and `None`
+  (nothing to send — the model does not think unless asked). Written for
+  the models that thought through every spelling asked of them: glm-5.4,
+  minimax-m3.1-flash, minimax-m4, grok-4.7 and subq-savant-1.4-free on
+  OpenCode Go; eight on Model Studio's Beijing endpoint (glm-5.3,
+  glm-5.3-prime, glm-5.4, kimi-k2.7-code, qwen3.8-2.4t-a95b,
+  qwen3.7-max-preview and its 2026-05-17 snapshot, MiniMax-M2.5); the
+  `kimi-k2.7-code` pair on Moonshot and the K3.1 Pro pair on Kimi Code.
+  `apply_preset` now raises there, naming the model, where 0.4.3 sent the
+  host's `off` for the endpoint's 400 to explain; `effort_levels` leaves
+  the tier out.
+- **Folds, written from what each platform had already said.** Kimi K3 on
+  Moonshot names `low` / `high` / `max` and no `medium` (a value it does
+  not name is a 200 with thinking still on), so `medium` asks for `high`;
+  glm-5.3 on Model Studio names the same three in its 400, the same fold.
+  Kimi Code maps `minimal` to `low` and `xhigh` to `max` as its
+  documentation does. `kimi-k2.6` and `kimi-for-coding-highspeed` take no
+  intensity: every level of theirs sends nothing, and `effort_levels`
+  leaves the levels out.
+- **`lithe.bundles`** re-exports `EFFORT_KNOBS`, `EFFORT_TIERS` and
+  `OFF_NEVER`. `examples/verify_vendors.py` asks every tier a host may ask
+  for (`check_preset_rows` reads `effort_levels`), which is more requests
+  than before where only `off` had been asked — the way to verify the
+  rest, which this change did not do: on most models `low` / `medium` /
+  `high` are still the kernel's own words, sent as given.
+
+**For hosts.** `PRESETS[...]["models"][id]["thinking"]` is gone: read
+`["effort"]` (`knob` and one cell per tier) or `effort_levels`. An `off`
+asked of a model that cannot be switched off is a `ValueError` from
+`apply_preset`, no longer a 400 from the endpoint. One entry is one route:
+the same model through another path is another entry in the table, not a
+second layer of this one. The suite is offline and goes 1536 → 1539
+passed, 2 skipped.
+
 ## 0.4.3 (2026-12-14)
 
 Four tests that could not pass everywhere CI runs, and nothing else. The

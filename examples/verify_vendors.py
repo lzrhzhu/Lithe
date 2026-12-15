@@ -49,13 +49,14 @@ Three kinds of check, per vendor:
   For OpenCode Go, on 2026-12-10, the same was asked of every model the
   catalog lists and the account could call, and written into the preset's
   model entries (``lithe.bundles.providers``); the checks hold each entry
-  and each row to it:
+  and each tier of its effort table to it:
 
   - every entry is a runnable configuration — asked through the runtime,
     the model answers on the path its entry names, with the catalog's
     output limit as the request's limit;
-  - every row of an entry is answered in the model's own spelling, and an
-    ``off`` row leaves no reasoning in the reply;
+  - every tier a host may ask for (``effort_levels``) is answered in the
+    model's own spelling, and an ``off`` tier leaves no reasoning in the
+    reply;
   - the release gate on each entry that sends a model down a path the
     frontend's own table would not (the catalog's native path);
   - a document and an image through the perception bundles on each path,
@@ -127,7 +128,7 @@ from lithe import (  # noqa: E402
 )
 from lithe.bundles.documents import register_document_tools  # noqa: E402
 from lithe.bundles.images import register_image_tools  # noqa: E402
-from lithe.bundles.providers import PRESETS, apply_preset  # noqa: E402
+from lithe.bundles.providers import PRESETS, apply_preset, effort_levels  # noqa: E402
 from lithe.bundles.workspace import Workspace  # noqa: E402
 
 TIMEOUT = 180.0
@@ -1025,21 +1026,23 @@ async def check_preset_entries(e: Endpoint, rep: Report, provider: str = "openco
 async def check_preset_rows(e: Endpoint, rep: Report, provider: str = "opencode_go", *,
                             run: Callable[..., Awaitable[tuple[RunStats, _UsageTap]]] | None = None,
                             models: Any = None, empty: int = 0) -> None:
-    """Every row of every entry of a vendor preset: asked through the
-    runtime in the model's own spelling, the level is answered — and an
-    ``off`` row leaves no reasoning in the reply: none by the endpoint's
-    count, and no chain in the body (the count is blind to some models'
-    thinking, so both are looked at). *empty* is what the endpoint counts
-    for a chain that came back empty — none where it sends no count with
-    one; Moonshot's mainland-China endpoint counts one on ``kimi-k2.6``,
-    whichever field switches the thinking off (``MS_EMPTY_CHAIN``). *run*
-    and *models* as in :func:`check_preset_entries`."""
+    """Every tier a host may ask for, of every entry of a vendor preset
+    (:func:`effort_levels` names them): asked through the runtime in the
+    model's own spelling, the tier is answered — and an ``off`` tier leaves
+    no reasoning in the reply: none by the endpoint's count, and no chain
+    in the body (the count is blind to some models' thinking, so both are
+    looked at). An ``off`` the table marks ``OFF_NEVER`` is not asked: the
+    endpoint has already refused every spelling. *empty* is what the
+    endpoint counts for a chain that came back empty — none where it sends
+    no count with one; Moonshot's mainland-China endpoint counts one on
+    ``kimi-k2.6``, whichever field switches the thinking off
+    (``MS_EMPTY_CHAIN``). *run* and *models* as in :func:`check_preset_entries`."""
     ask = run or _preset_run
     spent = 0.0
 
     async def one(model: str, entry: dict) -> None:
         nonlocal spent
-        for level in sorted(entry.get("thinking") or {}):
+        for level in effort_levels(provider, model):
             stats, tap = await ask(e, provider, model, reasoning_effort=level)
             spent += tap.allowance
             problems = []

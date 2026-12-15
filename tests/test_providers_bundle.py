@@ -7,8 +7,8 @@ import copy
 import pytest
 
 from lithe.bundles.providers import (
-    PRESETS, _table_problems, apply_preset, effort_levels, get_preset,
-    known_providers,
+    EFFORT_KNOBS, EFFORT_TIERS, OFF_NEVER, PRESETS, _effort_fields, _effort_problems,
+    _table_problems, apply_preset, effort_levels, get_preset, known_providers,
 )
 
 
@@ -103,6 +103,9 @@ def test_anthropic_preset_names_adaptive_thinking_for_the_models_that_take_it():
     assert extra("claude-sonnet-4-5-20250929", "high") is None  # a manual-budget model
     assert extra("claude-sonnet-5", None) is None                # thinking off
     assert extra("claude-sonnet-5", "minimal") is None           # explicitly off
+    # ``off`` on the endpoint's own table: nothing is sent, and nothing is asked
+    off = apply_preset("anthropic", model="claude-sonnet-5", api_key="k", reasoning_effort="off")
+    assert off.get("extra_body") is None and "reasoning_effort" not in off
     # the host's own thinking keys sit under the mode the preset named
     merged = apply_preset("anthropic", model="claude-sonnet-5", api_key="k",
                           reasoning_effort="low",
@@ -189,13 +192,8 @@ def demo():
                 "reasoning_replay": False,
                 "extra_body": {"session": "model", "top_p": 0.9},
                 "input": ("text", "image"),
-                "thinking": {
-                    "off": {"reasoning_effort": "none",
-                            "extra_body": {"enable_thinking": False}},
-                    "medium": {"reasoning_effort": None,
-                               "extra_body": {"thinking": {"type": "adaptive",
-                                                           "budget_tokens": None}}},
-                },
+                "effort": {"knob": "thinking", "off": "disabled",
+                           "low": "low", "medium": "high", "high": "max"},
             },
         },
     }
@@ -226,36 +224,40 @@ def test_the_model_entry_lays_its_fields_over_the_platform_for_its_model_alone(d
                                        "thinking": {"type": "enabled", "budget_tokens": 1024}}
 
 
-def test_an_effort_row_asks_for_the_level_in_the_model_s_own_spelling(demo):
-    """宿主给的是内核的中性档位；写法表把它换成这个模型在这一平台上的写法。
-    写法表里点名了 reasoning_effort 时以它为准：改写（off 说成 none），或去掉
-    （None：这个模型用别的字段表达）。表里没有的档位原样透传。"""
+def test_an_effort_cell_asks_for_the_tier_in_the_model_s_own_spelling(demo):
+    """宿主给的是内核的档位；条目的 effort 表把它换成这个模型在这一平台上的值，经条目的
+    knob 写成 LLMConfig 现有的字段。折叠也是数据：这个模型没有 medium，要的是它自己的
+    high。表里没有的档位原样透传。"""
     off = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="off")
-    assert off["reasoning_effort"] == "none"
-    assert off["extra_body"]["enable_thinking"] is False
+    assert "reasoning_effort" not in off
+    assert off["extra_body"]["thinking"]["type"] == "disabled"
 
     medium = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="medium")
-    assert "reasoning_effort" not in medium
-    # the row's None took the platform's budget off; its type replaced the platform's
-    assert medium["extra_body"]["thinking"] == {"type": "adaptive"}
+    assert medium["reasoning_effort"] == "high"
+    # a level sends the word alone: the platform's thinking object stands as it was
+    assert medium["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert apply_preset(demo, model="m-fixed", api_key="k",
+                        reasoning_effort="high")["reasoning_effort"] == "max"
 
     unknown = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="xhigh")
     assert unknown["reasoning_effort"] == "xhigh"
     assert unknown["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 1024}
-    assert "enable_thinking" not in unknown["extra_body"]
 
 
-def test_the_host_wins_over_the_model_entry_and_its_effort_row(demo):
+def test_the_host_wins_over_the_model_entry_and_its_effort_cell(demo):
     kwargs = apply_preset(demo, model="m-fixed", api_key="k", protocol="chat",
                           context_window=1000, max_tokens=None,
                           reasoning_effort="medium",
-                          extra_body={"thinking": {"type": "enabled"}})
+                          extra_body={"thinking": {"type": "adaptive"}})
     assert kwargs["protocol"] == "chat" and kwargs["context_window"] == 1000
     assert kwargs["max_tokens"] == 8000          # None is "not set"
-    assert kwargs["extra_body"]["thinking"] == {"type": "enabled"}
+    assert kwargs["extra_body"]["thinking"] == {"type": "adaptive", "budget_tokens": 1024}
+    # the cell's word stands over the tier the host asked for
+    assert kwargs["reasoning_effort"] == "high"
     host = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="off",
-                        extra_body={"enable_thinking": True})
-    assert host["extra_body"]["enable_thinking"] is True
+                        extra_body={"thinking": {"type": "enabled"}})
+    assert host["extra_body"]["thinking"]["type"] == "enabled"
+    assert "reasoning_effort" not in host        # the off cell keeps the field off
 
 
 def test_applying_a_preset_writes_into_no_table_and_into_no_argument(demo):
@@ -273,7 +275,7 @@ def test_applying_a_preset_writes_into_no_table_and_into_no_argument(demo):
     again = apply_preset(demo, model="m-fixed", api_key="k", reasoning_effort="off")
     assert again["protocol"] == "messages"
     assert again["extra_body"]["session"] == "model"
-    assert again["extra_body"]["thinking"] == {"type": "enabled", "budget_tokens": 1024}
+    assert again["extra_body"]["thinking"] == {"type": "disabled", "budget_tokens": 1024}
 
 
 def test_nothing_that_is_not_a_config_field_reaches_the_result():
@@ -281,23 +283,34 @@ def test_nothing_that_is_not_a_config_field_reaches_the_result():
         assert "models" not in get_preset(provider), provider
     kwargs = apply_preset("opencode_go", model="deepseek-v4.1-flash", api_key="k",
                           reasoning_effort="off")
-    assert not {"models", "input", "thinking", "notes"} & set(kwargs)
+    assert not {"models", "input", "effort", "knob", "notes"} & set(kwargs)
 
 
 def test_a_misspelt_key_in_the_table_is_named():
     """表里的键只能是这个模块读的那些：拼错的键在导入时就被点名，而不是让
-    某个模型悄悄少了一个默认值。"""
+    某个模型悄悄少了一个默认值。effort 表同样被核对：knob 要是这个模块认识的，档位
+    只能是那几个，四档必须写全，每一格得是它的 knob 发得出的值。"""
+    whole = {"knob": "reasoning_effort", "off": "none",
+             "low": "low", "medium": "medium", "high": "high"}
     assert _table_problems(PRESETS) == []
     assert _table_problems({"good": {"base_url": "u", "models": {
-        "m": {"protocol": "chat", "input": ["text", "pdf"],
-              "thinking": {"low": {"reasoning_effort": "low"}}}}}}) == []
+        "m": {"protocol": "chat", "input": ["text", "pdf"], "effort": whole}}}}) == []
     bad = {"p": {"base_url": "u", "transportt": "chat", "models": {
         "m": {"protcol": "chat", "protocol": "grpc", "input": ["telepathy"],
-              "thinkng": {}, "thinking": {"low": ["low"], "high": {"efort": "high"}}}}}}
+              "thinkng": {},
+              "effort": {"knob": "reasonig_effort", "off": False, "low": "never",
+                         "mediun": "high", "high": "high"}}}}}
     joined = " ".join(_table_problems(bad))
     for named in ("transportt", "protcol", "protocol='grpc'", "input=['telepathy']",
-                  "thinkng", "thinking['low']", "thinking['high']", "efort"):
+                  "thinkng", "effort.knob='reasonig_effort'", "effort: ['mediun']",
+                  "effort lacks ['medium']", "only 'off' may be 'never'",
+                  "effort['off']: expected a word, got False"):
         assert named in joined, named
+    switch = {"knob": "enable_thinking", "off": None, "low": True, "medium": 1, "high": True}
+    assert _effort_problems(switch) == ["effort['medium']: expected true / false, got 1"]
+    for broken in ("rows", 7, ["off"]):
+        assert _effort_problems(broken) == ["effort"]
+    assert _effort_problems(None) == []
 
 
 def test_the_protocol_reaches_llmconfig_and_a_wrong_one_is_refused():
@@ -349,8 +362,8 @@ def test_every_opencode_go_entry_is_the_catalog_s_line_plus_what_was_asked():
             "protocol": protocol, "context_window": window, "max_tokens": output,
             "input": modalities}, model
         assert not set(entry) - {"protocol", "context_window", "max_tokens", "input",
-                                 "thinking", "document_format"}, model
-        assert not (set(entry) & {"thinking", "document_format"}) - set(
+                                 "effort", "document_format"}, model
+        assert not (set(entry) & {"effort", "document_format"}) - set(
             _GO_CHECKED.get(model) or {}), model
         # every entry is a runnable configuration
         cfg = LLMConfig(**apply_preset("opencode_go", model=model, api_key="k"))
@@ -366,9 +379,10 @@ def test_the_output_limit_is_the_default_and_the_host_s_still_wins():
                             max_tokens=512)["max_tokens"] == 512, model
 
 
-def test_an_off_row_is_written_where_thinking_was_switched_off():
-    """off 一档只写在实测关掉了思考的模型上，按路径是两种写法；关不了的、默认就
-    不思考的没有这一档，宿主的 off 原样交给端点自己去说。"""
+def test_the_off_cell_says_what_each_model_can_do():
+    """off 一格三种状态，Go 的 26 个条目各占其一：实测关掉了的模型是一个值，按路径是两种
+    写法；默认不思考的模型什么都不发；关不了的写 never，宿主要 off 时在配置期报错并点名
+    模型——不再把宿主的词发给端点、由它的 400 来解释。"""
     models = PRESETS["opencode_go"]["models"]
     switched_off = {
         "claude-haiku-5-5", "qwen3.8-flash", "qwen3.8-max", "qwen3.7-plus", "qwen4-max",
@@ -376,7 +390,16 @@ def test_an_off_row_is_written_where_thinking_was_switched_off():
         "glm-5.3", "glm-5.3-flash", "kimi-k3", "kimi-k3.1-pro", "mimo-v2.6-pro",
         "hy4", "hy4-flash", "step-5", "longcat-2.5", "gemini-4-argon",
     }
-    assert {m for m in models if "off" in (models[m].get("thinking") or {})} == switched_off
+    thinks_only = {"glm-5.4", "minimax-m3.1-flash", "minimax-m4", "grok-4.7",
+                   "subq-savant-1.4-free"}
+    off_by_default = {"mimo-v2.6-flash", "minimax-m3"}
+
+    def off_cell(model):
+        return models[model]["effort"]["off"]
+
+    assert {m for m in models if off_cell(m) not in (None, OFF_NEVER)} == switched_off
+    assert {m for m in models if off_cell(m) == OFF_NEVER} == thinks_only
+    assert {m for m in models if off_cell(m) is None} == off_by_default
     for model in switched_off:
         row = apply_preset("opencode_go", model=model, api_key="k", reasoning_effort="off")
         if models[model]["protocol"] == "messages" or model in (
@@ -386,10 +409,17 @@ def test_an_off_row_is_written_where_thinking_was_switched_off():
         else:
             assert row["reasoning_effort"] == "none", model
             assert "thinking" not in row.get("extra_body", {}), model
-    for model in set(models) - switched_off:
-        asked = apply_preset("opencode_go", model=model, api_key="k",
-                             reasoning_effort="off")
-        assert asked["reasoning_effort"] == "off", model
+        assert "off" in effort_levels("opencode_go", model), model
+    for model in off_by_default:
+        quiet = apply_preset("opencode_go", model=model, api_key="k", reasoning_effort="off")
+        assert not {"reasoning_effort", "extra_body"} & set(quiet), model
+        assert "off" in effort_levels("opencode_go", model), model
+    for model in thinks_only:
+        with pytest.raises(ValueError, match=model):
+            apply_preset("opencode_go", model=model, api_key="k", reasoning_effort="off")
+        assert "off" not in effort_levels("opencode_go", model), model
+    # every entry carries a table, so the three groups are the whole catalog
+    assert switched_off | thinks_only | off_by_default == set(models)
 
 
 def test_a_pdf_is_named_only_where_one_was_read():
@@ -436,8 +466,8 @@ def test_the_catalog_reader_makes_the_table_s_lines():
 
 def test_the_dashscope_entries_are_what_the_endpoint_was_asked():
     """百炼的条目是两张表读在一起：能应答 chat 的 88 个模型各一行（输出上限是端点自己
-    说的，上下文有来源才写，图像只在读出来过时声明），核对过的行是思考的写法。端点只有
-    chat 一条路径，条目不写协议；只能思考的模型没有 off。"""
+    说的，上下文有来源才写，图像只在读出来过时声明），核对过的是每个模型的 effort 表。端点
+    只有 chat 一条路径，条目不写协议；只能思考的模型 off 写 never。"""
     from lithe.bundles.providers import _DASHSCOPE_BEIJING_CATALOG, _DASHSCOPE_BEIJING_CHECKED
 
     models = PRESETS["dashscope_beijing"]["models"]
@@ -462,10 +492,18 @@ def test_the_dashscope_entries_are_what_the_endpoint_was_asked():
                        reasoning_effort="off")
     assert "reasoning_effort" not in off
     assert off["extra_body"] == {"thinking": {"type": "disabled"}}
-    # thinking-only models: no row, and the host's word passes as given
+    # thinking-only models: off is never — refused here, the model named
     for model in ("glm-5.3", "glm-5.4", "kimi-k2.7-code", "qwen3.8-2.4t-a95b",
                   "qwen3.7-max-preview", "qwen3.7-max-2026-05-17"):
-        assert "thinking" not in models[model], model
+        assert models[model]["effort"]["off"] == OFF_NEVER, model
+        with pytest.raises(ValueError, match=model):
+            apply_preset("dashscope_beijing", model=model, api_key="k",
+                         reasoning_effort="off")
+        assert "off" not in effort_levels("dashscope_beijing", model), model
+    # glm-5.3 names low / high / max in its 400 and no medium
+    said = apply_preset("dashscope_beijing", model="glm-5.3", api_key="k",
+                        reasoning_effort="medium")
+    assert said["reasoning_effort"] == "high"
     # qwen-plus thinks only when asked and reads no effort field
     for level in ("minimal", "low", "medium", "high", "xhigh", "max"):
         asked_for = apply_preset("dashscope_beijing", model="qwen-plus", api_key="k",
@@ -474,9 +512,9 @@ def test_the_dashscope_entries_are_what_the_endpoint_was_asked():
         assert asked_for["extra_body"] == {"enable_thinking": True}, level
     plain = apply_preset("dashscope_beijing", model="qwen-plus", api_key="k")
     assert "extra_body" not in plain and plain["document_format"] == "none"
-    assert effort_levels("dashscope_beijing", "qwen3.8-flash") == ("off",)
+    assert effort_levels("dashscope_beijing", "qwen3.8-flash") == ("high", "low", "medium", "off")
     assert effort_levels("dashscope_beijing", "qwen-plus") == (
-        "high", "low", "max", "medium", "minimal", "xhigh")
+        "high", "low", "max", "medium", "minimal", "off", "xhigh")
 
 
 def test_the_deepseek_entries_are_the_catalog_s_line_plus_what_was_asked():
@@ -497,7 +535,7 @@ def test_the_deepseek_entries_are_the_catalog_s_line_plus_what_was_asked():
         "deepseek-flash": ("text", "image"), "deepseek-v4-pro": ("text",)}
     for model, (window, output, modalities) in _DEEPSEEK_CATALOG.items():
         entry = models[model]
-        assert not set(entry) - {"context_window", "max_tokens", "input", "thinking"}, model
+        assert not set(entry) - {"context_window", "max_tokens", "input", "effort"}, model
         assert entry["input"] == modalities and "text" in modalities, model
         assert "protocol" not in entry and "document_format" not in entry, model
         cfg = LLMConfig(**apply_preset("deepseek", model=model, api_key="k"))
@@ -512,7 +550,7 @@ def test_the_deepseek_entries_are_the_catalog_s_line_plus_what_was_asked():
         off = apply_preset("deepseek", model=model, api_key="k", reasoning_effort="off")
         assert off["reasoning_effort"] == "none" and "extra_body" not in off, model
         assert off["max_tokens"] == 393216, model
-        assert effort_levels("deepseek", model) == ("off",), model
+        assert effort_levels("deepseek", model) == ("high", "low", "medium", "off"), model
     # a level no row names is the host's word, passed as given
     assert apply_preset("deepseek", model="deepseek-flash", api_key="k",
                         reasoning_effort="xhigh")["reasoning_effort"] == "xhigh"
@@ -533,8 +571,9 @@ def test_the_moonshot_cn_entries_are_the_catalog_s_line_plus_what_was_asked():
     取目录；输出上限不写（端点自己不说上限：默认 131072、不校验，设小了会被思考用完）；
     输入模态取文档——五个模型都收文本、图像、视频，与 12-10 在线核对的目录旗标
     （supports_image_in / supports_video_in）一致，没有给模型发过图像。
-    off 一档只写在关得掉的三个模型上，是模型自己的 reasoning_effort: none；
-    kimi-k2.7-code 两个关不掉，宿主的 off 原样交给端点。"""
+    effort 表四档写全：off 一格只写在关得掉的三个模型上，是模型自己的 reasoning_effort: none；
+    K3 两个目录给 low/high/max、没有 medium，medium 要的是 high；kimi-k2.7-code 两个关不掉，
+    off 写 never。"""
     from lithe import LLMConfig
     from lithe.bundles.providers import _MOONSHOT_CN_CATALOG, _MOONSHOT_CN_CHECKED
 
@@ -547,7 +586,7 @@ def test_the_moonshot_cn_entries_are_the_catalog_s_line_plus_what_was_asked():
         "kimi-k2.7-code-highspeed": (262144, None)}
     for model, (window, output, modalities) in _MOONSHOT_CN_CATALOG.items():
         entry = models[model]
-        assert not set(entry) - {"context_window", "input", "thinking"}, model
+        assert not set(entry) - {"context_window", "input", "effort"}, model
         assert entry["input"] == modalities == ("text", "image", "video"), model
         assert "protocol" not in entry and "document_format" not in entry, model
         cfg = LLMConfig(**apply_preset("moonshot_cn", model=model, api_key="k"))
@@ -555,16 +594,20 @@ def test_the_moonshot_cn_entries_are_the_catalog_s_line_plus_what_was_asked():
         assert cfg.max_tokens is None and cfg.transport == "moonshot_cn", model
         assert cfg.document_format == "none", model
     switched_off = {"kimi-k3", "kimi-k3.1-pro", "kimi-k2.6"}
-    assert {m for m in models if "off" in (models[m].get("thinking") or {})} == switched_off
+    assert {m for m in models if models[m]["effort"]["off"] == "none"} == switched_off
     for model in switched_off:
         off = apply_preset("moonshot_cn", model=model, api_key="k", reasoning_effort="off")
         assert off["reasoning_effort"] == "none" and "extra_body" not in off, model
         assert "max_tokens" not in off, model
-        assert effort_levels("moonshot_cn", model) == ("off",), model
+    # the K3 pair names low / high / max and no medium: the tier between asks for high
+    assert effort_levels("moonshot_cn", "kimi-k3") == ("high", "low", "max", "medium", "off")
+    assert effort_levels("moonshot_cn", "kimi-k3.1-pro") == ("high", "low", "max", "medium", "off")
+    # kimi-k2.6 takes the field for its none alone: every level sends nothing
+    assert effort_levels("moonshot_cn", "kimi-k2.6") == ("off",)
     for model in ("kimi-k2.7-code", "kimi-k2.7-code-highspeed"):
-        assert "thinking" not in models[model], model
-        assert apply_preset("moonshot_cn", model=model, api_key="k",
-                            reasoning_effort="off")["reasoning_effort"] == "off", model
+        assert models[model]["effort"]["off"] == OFF_NEVER, model
+        with pytest.raises(ValueError, match=model):
+            apply_preset("moonshot_cn", model=model, api_key="k", reasoning_effort="off")
     # the older preset is not this platform's table: an entry is never shared
     assert "models" not in PRESETS["moonshot"]
     assert "262144" in PRESETS["moonshot_cn"]["notes"]
@@ -587,21 +630,85 @@ def test_the_shared_rows_are_never_written_through():
 
 
 def test_effort_levels_names_what_a_host_may_ask_for(demo):
-    """宿主问"这个模型能要哪几档"：写法表的键。没有条目也没有族规则的模型是空的，
-    它接受什么由端点自己说。"""
-    assert effort_levels(demo, "m-fixed") == ("medium", "off")
-    assert effort_levels("opencode_go", "deepseek-v4.1-flash") == ("off",)
+    """宿主问"这个模型能要哪几档"：effort 表里有东西可发的档位。四档写全之后，选择器
+    照它列出的不再只剩 off。关不掉的模型没有 off；除 off 外各档什么都不发的模型也只有
+    off。没有条目也没有族规则的模型是空的，它接受什么由端点自己说。"""
+    assert effort_levels(demo, "m-fixed") == ("high", "low", "medium", "off")
+    assert effort_levels("opencode_go", "deepseek-v4.1-flash") == ("high", "low", "medium", "off")
     assert effort_levels("opencode_go", "claude-haiku-5-5") == (
         "high", "low", "max", "medium", "off", "xhigh")
-    # thinks only when asked: every level, no off to write
+    # thinks only when asked: every level, and off by sending nothing
     assert effort_levels("opencode_go", "minimax-m3") == (
-        "high", "low", "max", "medium", "xhigh")
+        "high", "low", "max", "medium", "off", "xhigh")
     # levels taken as the kernel spells them, and no way found to switch off
-    assert effort_levels("opencode_go", "glm-5.4") == ()
+    assert effort_levels("opencode_go", "glm-5.4") == ("high", "low", "medium")
     assert effort_levels("opencode_go", "a-model-no-entry-names") == ()
     assert effort_levels("zai", "glm-4.6") == ()
     # a family the preset lists as taking the adaptive mode only: that mode's levels
     assert effort_levels("anthropic", "claude-sonnet-5-20260115") == (
-        "high", "low", "max", "medium", "xhigh")
+        "high", "low", "max", "medium", "off", "xhigh")
+    assert effort_levels("anthropic", "claude-3-5-haiku-20241022") == ()  # a manual-budget model
     with pytest.raises(ValueError, match="openai"):
         effort_levels("nonexistent", "m")
+
+
+def test_every_effort_table_is_one_layer_and_names_all_four_tiers():
+    """单层表：每个条目一个 knob 加四档各一格，off/low/medium/high 必须写全，多出来的档位
+    只能是平台带的那几个；一格是一个值——词、开关，或 None（不发明文）。"""
+    assert EFFORT_TIERS == ("off", "low", "medium", "high")
+    assert EFFORT_KNOBS == ("reasoning_effort", "reasoning", "adaptive", "thinking",
+                            "enable_thinking")
+    tables = [entry["effort"] for preset in PRESETS.values()
+              for entry in (preset.get("models") or {}).values() if "effort" in entry]
+    assert len(tables) >= 90
+    for table in tables:
+        assert table["knob"] in EFFORT_KNOBS
+        assert set(EFFORT_TIERS) <= set(table) <= {"knob", *EFFORT_TIERS, "minimal", "xhigh", "max"}
+        assert all(cell is None or isinstance(cell, (str, bool))
+                   for tier, cell in table.items() if tier != "knob")
+    # no entry still carries the field dicts the rows used to be
+    assert not any("thinking" in entry for preset in PRESETS.values()
+                   for entry in (preset.get("models") or {}).values())
+
+
+def test_each_knob_writes_its_cells_as_llmconfig_fields():
+    """五种 knob 各是一种实测过的写法：apply_preset 把格子里的值经它写成 LLMConfig 现有的
+    字段，传输层不用知道条目。None 一律是不发明文。"""
+    word = {"reasoning_effort": "x"}
+    assert _effort_fields("reasoning_effort", "high", "x") == word
+    assert _effort_fields("reasoning", "high", "x") == {
+        "reasoning_effort": None, "extra_body": {"reasoning": {"effort": "x"}}}
+    assert _effort_fields("reasoning", "off", "none") == {
+        "reasoning_effort": None, "extra_body": {"reasoning": {"effort": "none"}}}
+    assert _effort_fields("adaptive", "high", "x") == {
+        "reasoning_effort": "x", "extra_body": {"thinking": {"type": "adaptive"}}}
+    off = {"reasoning_effort": None, "extra_body": {"thinking": {"type": "disabled"}}}
+    assert _effort_fields("adaptive", "off", "disabled") == off
+    assert _effort_fields("thinking", "off", "disabled") == off
+    assert _effort_fields("thinking", "high", "x") == word
+    assert _effort_fields("enable_thinking", "high", True) == {
+        "reasoning_effort": None, "extra_body": {"enable_thinking": True}}
+    assert _effort_fields("enable_thinking", "off", False) == {
+        "reasoning_effort": None, "extra_body": {"enable_thinking": False}}
+    for knob in EFFORT_KNOBS:
+        assert _effort_fields(knob, "off", None) == _effort_fields(knob, "low", None) == {
+            "reasoning_effort": None}
+
+
+def test_a_host_s_own_preset_is_one_flat_table_per_model():
+    """宿主自己写的预设（比如一个中转）同样只用平表：knob 选 reasoning，档位是要的词，
+    off 是模型自己的词；换一条路由就是表里的另一个条目。"""
+    PRESETS["relay"] = {
+        "base_url": "https://relay.example/api/v1", "transport": "chat",
+        "models": {"m-relay": {"effort": {"knob": "reasoning", "off": "none",
+                                          "low": "low", "medium": "medium", "high": "high"}}},
+    }
+    try:
+        for tier, said in (("off", "none"), ("low", "low"), ("medium", "medium"),
+                           ("high", "high")):
+            kwargs = apply_preset("relay", model="m-relay", api_key="k", reasoning_effort=tier)
+            assert kwargs["extra_body"] == {"reasoning": {"effort": said}}, tier
+            assert "reasoning_effort" not in kwargs, tier
+        assert effort_levels("relay", "m-relay") == ("high", "low", "medium", "off")
+    finally:
+        del PRESETS["relay"]

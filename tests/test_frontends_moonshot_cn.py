@@ -621,8 +621,9 @@ def test_the_preset_names_the_frontend_and_the_verified_platform():
 @BOTH
 async def test_through_the_runtime_the_preset_s_entry_reaches_the_wire(stream):
     """条目经预设到达线路：输出上限不写，线路上就没有 max_completion_tokens；off 一档
-    说成模型自己的 reasoning_effort: none。关不掉的 kimi-k2.7-code 没有这一档，宿主的
-    off 原样发出，由端点自己回答。"""
+    说成模型自己的 reasoning_effort: none；目录没有的 medium 要的是 high；kimi-k2.6 除
+    off 外各档什么都不发。关不掉的 kimi-k2.7-code 的 off 写 never，宿主要它时
+    apply_preset 报错，到不了线路。"""
     seen: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -636,8 +637,9 @@ async def test_through_the_runtime_the_preset_s_entry_reaches_the_wire(stream):
 
     # (the model, the effort asked for, what goes out)
     for model, effort, expected in ((K3, None, None), (K3, "off", "none"),
+                                    (K3, "medium", "high"), (K3, "high", "high"),
                                     ("kimi-k2.6", "off", "none"),
-                                    ("kimi-k2.7-code", "off", "off")):
+                                    ("kimi-k2.6", "low", None)):
         kwargs = apply_preset("moonshot_cn", model=model, api_key="k",
                               stream=stream, reasoning_effort=effort)
         assert "max_tokens" not in kwargs, (model, effort)
@@ -654,6 +656,9 @@ async def test_through_the_runtime_the_preset_s_entry_reaches_the_wire(stream):
         assert request["model"] == model, (model, effort)
         assert not {"max_tokens", "max_completion_tokens"} & set(request), (model, effort)
         assert request.get("reasoning_effort") == expected, (model, effort)
+    with pytest.raises(ValueError, match="kimi-k2.7-code"):
+        apply_preset("moonshot_cn", model="kimi-k2.7-code", api_key="k",
+                     reasoning_effort="off")
 
 
 def test_the_older_preset_is_left_as_it_was():
