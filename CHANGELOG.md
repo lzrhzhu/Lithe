@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.4.5 (2026-12-16)
+
+A preset for the maintainer's own relay (`tinytips_relay`): one address and
+one key in front of DashScope, OpenCode Go and CommandCode, three entries
+behind them. Asked of it on 2026-12-15 — raw requests, and the workspace
+kernel through the runtime — before a line was written.
+
+- **Only `/responses` carries a thinking control through.**
+  `reasoning: {"effort": <word>}` reaches every upstream (`none` to `max`,
+  each of the seven answered by both models that had credits, an invented
+  one refused with the seven named; `none` leaves no reasoning item and no
+  reasoning token). `/chat/completions` switches the DashScope model off by
+  `enable_thinking: false` and takes no level, and moves the OpenCode Go
+  model not at all; `/messages` moves neither. So the preset is that entry
+  alone (`transport="responses"`, the full endpoint as its `base_url`), and
+  one effort table serves every entry: each tier the relay's own word.
+- **The entries.** `Qwen3.8 Flash` and `qwen3.8-flash(OC)`: the catalog's
+  modalities with an image and a receipt page read through the entry
+  (`document_format: "inline-file"` — the relay turns the page into image
+  tokens), the upstream's own limits (1,000,000 and 131,072, asked of
+  neither through the relay: it refuses no `max_output_tokens`), and the
+  effort table. `GPT-6 Luna latest(CC)`: the catalog's modalities alone —
+  its upstream had no credits, so no control was asked of it. `Claude
+  Haiku 5.5 (CC)` and `Qwen 3.8 Flash(CC)`: no entry; the relay refuses
+  both on `/responses` in its own words.
+- **What else was asked.** A real tool loop through the runtime, plain and
+  streamed, its second request carrying the reasoning item back; no session
+  header sent and none needed (the relay puts `x-opencode-session` on an
+  OpenCode Go model's request itself); the cost a reply reports — present
+  on a plain one, absent on a streamed one from the DashScope model, which
+  the notes say to cover with `pricing` where a host needs it.
+- **`examples/verify_vendors.py tinytips_relay`** (`TINYTIPS_API_KEY`,
+  `TINYTIPS_ROOT`): the catalog against the table, the entries and every
+  tier, a tool loop on each model with a table, the vocabulary and the two
+  refusals; `_preset_path` and `_preset_config` now read a preset on the
+  `responses` transport. Run against the relay on 2026-12-15: 30 passed, 1
+  failed — the failed one `GPT-6 Luna latest(CC)`'s credits.
+
+The suite is offline and goes 1539 → 1553 passed, 2 skipped.
+
 ## 0.4.4 (2026-12-15)
 
 The effort table of a model entry, made one layer. An entry's `thinking`

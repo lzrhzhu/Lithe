@@ -28,6 +28,8 @@ whose key is not set is reported as not checked rather than passed over:
     python examples/verify_vendors.py moonshot_cn --model kimi-k3 --skip cache
     python examples/verify_vendors.py moonshot_cn --only presets  # the entries, paced
     python examples/verify_vendors.py moonshot_cn --record tests/samples_moonshot_cn.json
+    export TINYTIPS_API_KEY=...                              # the maintainer's relay
+    python examples/verify_vendors.py tinytips_relay        # its preset, on its /responses entry
 
 Three kinds of check, per vendor:
 
@@ -128,7 +130,9 @@ from lithe import (  # noqa: E402
 )
 from lithe.bundles.documents import register_document_tools  # noqa: E402
 from lithe.bundles.images import register_image_tools  # noqa: E402
-from lithe.bundles.providers import PRESETS, apply_preset, effort_levels  # noqa: E402
+from lithe.bundles.providers import (  # noqa: E402
+    PRESETS, apply_preset, effort_levels, get_preset,
+)
 from lithe.bundles.workspace import Workspace  # noqa: E402
 
 TIMEOUT = 180.0
@@ -926,15 +930,22 @@ class _UsageTap(_Tap):
             content=response.content)
 
 
-def _preset_path(entry: dict) -> str:
+def _preset_path(provider: str, entry: dict) -> str:
     """The path an entry's requests take under the vendor's root: its
-    protocol's where the entry names one (a gateway that serves several),
-    the chat endpoint's where it names none."""
-    return OC_PATHS[entry["protocol"]] if "protocol" in entry else "/chat/completions"
+    protocol's where the entry names one (a gateway that serves several);
+    the ``responses`` endpoint for a preset on that transport; else the
+    chat endpoint's."""
+    if "protocol" in entry:
+        return OC_PATHS[entry["protocol"]]
+    return "/responses" if get_preset(provider)["transport"] == "responses" else "/chat/completions"
 
 
 def _preset_config(e: Endpoint, provider: str, model: str, **more: Any) -> LLMConfig:
-    """What a host gets from a provider preset for *model*."""
+    """What a host gets from a provider preset for *model*, asked of the
+    endpoint at *e*: a preset on the ``responses`` transport carries the
+    full endpoint address, so the root asked stands in for it."""
+    if "base_url" not in more and get_preset(provider)["transport"] == "responses":
+        more["base_url"] = e.root + "/responses"
     return LLMConfig(**apply_preset(
         provider, model=model, api_key=e.key, timeout=TIMEOUT, attempts=2,
         sleep_429=5.0, sleep_err=1.0, **more))
@@ -1005,7 +1016,7 @@ async def check_preset_entries(e: Endpoint, rep: Report, provider: str = "openco
         problems = []
         if stats.status != "done":
             problems.append(f"status {stats.status}: {e.red(str(stats.error))[:160]}")
-        if paths != [under + _preset_path(entry)]:
+        if paths != [under + _preset_path(provider, entry)]:
             problems.append(f"requests went to {paths}")
         if provider == "opencode_go" and (len(sessions) != 1 or None in sessions):
             problems.append(f"session headers {sessions}")
@@ -4123,6 +4134,170 @@ def _write_pack(pack: dict, path: str) -> None:
         handle.write(json.dumps(pack, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
 
 
+# -- the maintainer's relay: its preset on the one entry that takes a thinking control
+
+
+# One address and one key in front of DashScope, OpenCode Go and
+# CommandCode, three entries behind them. The preset is the relay's
+# ``/responses`` entry alone — the only one that carries a thinking control
+# through to an upstream — so what is checked is what that entry answers, on
+# every model its table names.
+TINYTIPS_ENV = "TINYTIPS_API_KEY"
+TINYTIPS_RELAY = "https://models.tinytips.me/api/v1"
+RELAY_PROVIDER = "tinytips_relay"
+# What the relay said on 2026-12-15, refusing two of its models on
+# ``/responses``: they belong to another entry, and to no table yet.
+RELAY_REFUSED = {
+    "Claude Haiku 5.5 (CC)": "must be called via /provider/v1/messages",
+    "Qwen 3.8 Flash(CC)": "Call it on /provider/v1/chat/completions instead",
+}
+RELAY_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+RELAY_CHECK_NAMES = ("catalog", "entries", "rows", "gate", "vocabulary")
+
+
+async def relay_check_catalog(e: Endpoint, rep: Report) -> None:
+    """The relay's catalog names every entered model and lists each modality
+    its entry declares (a document is none of its modalities: that was read
+    through the entry); the two the entry refuses are still listed; a listed
+    model no entry and no refusal names is one to ask of it."""
+    _, data = await e.get("/models", auth="bearer")
+    listed = ({m.get("id"): m for m in (data.get("data") or []) if isinstance(m, dict)}
+              if isinstance(data, dict) else {})
+    (rep.ok if listed else rep.fail)(
+        "relay catalog", f"{len(listed)} models listed" if listed else "no catalog")
+    for model, entry in sorted(PRESETS[RELAY_PROVIDER]["models"].items()):
+        line = listed.get(model)
+        if line is None:
+            rep.fail(f"relay catalog: {model}", "no longer listed by the relay")
+            continue
+        said = tuple(sorted((line.get("features") or {}).get("input_modalities") or []))
+        declared = tuple(sorted(entry.get("input") or []))
+        within = set(declared) - {"pdf"} <= set(said)
+        (rep.ok if within else rep.fail)(
+            f"relay catalog: {model}",
+            f"owned_by {line.get('owned_by')}, lists {said}, entry declares {declared}")
+    for model in RELAY_REFUSED:
+        (rep.info if model in listed else rep.fail)(
+            f"relay catalog: {model}",
+            "listed, no entry: refused on /responses" if model in listed else "no longer listed")
+    unasked = sorted(set(listed) - set(PRESETS[RELAY_PROVIDER]["models"]) - set(RELAY_REFUSED))
+    (rep.fail if unasked else rep.ok)(
+        "relay catalog: entered",
+        f"listed with no entry: {unasked}" if unasked
+        else "every listed model is entered or known to be refused")
+
+
+async def relay_check_vocabulary(e: Endpoint, rep: Report) -> None:
+    """An invented ``reasoning.effort`` is refused with the seven named, on
+    every model its table gives an effort table; the two the entry refuses
+    are refused in the relay's own words; an id nobody knows is a 404."""
+
+    async def named(model: str) -> None:
+        status, _, text = await e.post("/responses", {
+            "model": model, "input": PRESET_ASK, "max_output_tokens": 64,
+            "reasoning": {"effort": "bogus"}})
+        got = status == 400 and all(level in text for level in RELAY_EFFORTS)
+        (rep.ok if got else rep.fail)(f"relay vocabulary: {model}", f"HTTP {status} {_brief(text, 170)}")
+
+    await asyncio.gather(*(named(model) for model, entry in sorted(PRESETS[RELAY_PROVIDER]["models"].items())
+                           if "effort" in entry))
+    for model, words in RELAY_REFUSED.items():
+        status, _, text = await e.post("/responses", {
+            "model": model, "input": PRESET_ASK, "max_output_tokens": 64})
+        (rep.ok if status == 400 and words in text else rep.fail)(
+            f"relay refuses on /responses: {model}", f"HTTP {status} {_brief(text, 170)}")
+    status, _, text = await e.post("/responses", {
+        "model": "lithe-verify-no-such-model", "input": PRESET_ASK, "max_output_tokens": 16})
+    rep.expect("relay: an id nobody knows", status, 404, _brief(text, 90))
+
+
+async def _relay_loop(e: Endpoint, model: str, *, stream: bool) -> tuple[RunStats, list[dict], list[str]]:
+    """The probe set's tool loop through :class:`AgentRuntime`, on the
+    preset's configuration for *model*: the stats, the requests, the event
+    types."""
+    tap, stats, types, registry = _Tap(), RunStats(), [], _registry()
+    config = _preset_config(e, RELAY_PROVIDER, model, stream=stream)
+    async with httpx.AsyncClient(transport=tap) as client:
+        runtime = AgentRuntime(registry, config, http_client=client)
+        context = AgentContext(run_id=f"verify-{uuid.uuid4().hex[:12]}", user_id="verify")
+        async for event in runtime.run(context, [_user("chat", ASK)], registry.specs_for_mode(),
+                                       stats=stats):
+            types.append(event["type"])
+    return stats, tap.requests, types
+
+
+async def relay_check_gate(e: Endpoint, rep: Report) -> None:
+    """A real tool loop through the runtime on the preset's configuration,
+    plain and streamed, on every model its table gives an effort table: two
+    requests to the ``/responses`` entry, each with the Bearer and without a
+    session header (the relay puts its own on an OpenCode Go model's
+    request)."""
+
+    async def one(model: str, stream: bool) -> None:
+        stats, requests, types = await _relay_loop(e, model, stream=stream)
+        under = httpx.URL(e.root).path.rstrip("/")
+        problems = []
+        if stats.status != "done":
+            problems.append(f"status {stats.status}: {e.red(str(stats.error))[:160]}")
+        if types.count("tool_call") != 1:
+            problems.append(f"{types.count('tool_call')} tool calls")
+        if not stats.final_text:
+            problems.append("no final text")
+        if [r["path"] for r in requests] != [under + "/responses"] * 2:
+            problems.append(f"requests went to {[r['path'] for r in requests]}")
+        if not all(r["bearer"] for r in requests):
+            problems.append("a request without the Bearer")
+        if requests and any(r["stream"] != stream for r in requests):
+            problems.append("the stream flag off")
+        if any(r["session"] is not None for r in requests):
+            problems.append("a session header sent")
+        (rep.fail if problems else rep.ok)(
+            f"relay gate: {model}, {'stream' if stream else 'plain'}",
+            "; ".join(problems) or (
+                f"status=done, 1 tool call, 2 requests to /responses, "
+                f"answer: {_brief(stats.final_text, 60)}"))
+
+    live = [model for model, entry in sorted(PRESETS[RELAY_PROVIDER]["models"].items())
+            if "effort" in entry]
+    await asyncio.gather(*(one(model, stream) for model in live for stream in (False, True)))
+
+
+async def verify_tinytips_relay(root: str, key: str, models: list[str], *, skip: frozenset[str],
+                                only: frozenset[str], rep: Report) -> int:
+    """The relay's checks: its catalog against the table, and the preset's
+    entries, tiers and tool loops on its ``/responses`` entry."""
+    e = Endpoint(root, key)
+    provider = RELAY_PROVIDER
+
+    async def entries(_: Endpoint) -> None:
+        await check_preset_entries(e, rep, provider=provider, models=models)
+
+    async def rows(_: Endpoint) -> None:
+        await check_preset_rows(e, rep, provider=provider, models=models)
+
+    checks: dict[str, Callable[[Endpoint], Awaitable[None]]] = {
+        "catalog": lambda e: relay_check_catalog(e, rep),
+        "entries": entries,
+        "rows": rows,
+        "gate": lambda e: relay_check_gate(e, rep),
+        "vocabulary": lambda e: relay_check_vocabulary(e, rep),
+    }
+    try:
+        async def guarded(name: str, check: Awaitable) -> None:
+            try:
+                await check
+            except Exception as exc:  # noqa: BLE001 — one check's crash must not hide the rest
+                rep.fail(name, f"{type(exc).__name__}: {e.red(str(exc))[:200]}")
+
+        names = [name for name in RELAY_CHECK_NAMES
+                 if name not in skip and (not only or name in only)]
+        await asyncio.gather(*(guarded(name, checks[name](e)) for name in names))
+    finally:
+        await e.close()
+    print(f"\n{rep.passed} passed, {rep.failed} failed; root {e.root}", flush=True)
+    return 1 if rep.failed else 0
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -4131,19 +4306,21 @@ def main() -> int:
         description="Online verification for vendor frontends (spends real tokens).")
     parser.add_argument("vendor", nargs="?",
                         choices=["opencode_go", "deepseek", "dashscope_beijing", "moonshot_cn",
-                                 *PENDING, *UNASKED])
+                                 "tinytips_relay", *PENDING, *UNASKED])
     parser.add_argument("--skip", action="append", default=[], metavar="CHECK",
                         help=f"leave a check out (OpenCode Go: {', '.join(CHECK_NAMES)}; "
                              f"deepseek: {', '.join(DS_CHECK_NAMES)}; "
                              f"dashscope_beijing: {', '.join(DASH_CHECK_NAMES)}; "
-                             f"moonshot_cn: {', '.join(MS_CHECK_NAMES)}); a cache check "
+                             f"moonshot_cn: {', '.join(MS_CHECK_NAMES)}; "
+                             f"tinytips_relay: {', '.join(RELAY_CHECK_NAMES)}); a cache check "
                              "sends a long prefix more than once")
     parser.add_argument("--only", action="append", default=[], metavar="CHECK",
                         help="run just these checks")
     parser.add_argument("--record", metavar="PATH",
                         help="record the conformance sample pack to PATH instead of checking")
     parser.add_argument("--model", action="append", default=[], metavar="MODEL",
-                        help="deepseek, moonshot_cn: ask of these models (default: the ones each lists)")
+                        help="deepseek, moonshot_cn, tinytips_relay: ask of these models "
+                             "(default: the ones each lists)")
     args = parser.parse_args()
 
     if args.vendor is None:
@@ -4159,12 +4336,15 @@ def main() -> int:
         ms_key = os.environ.get(MS_ENV)
         print(f"  moonshot_cn {'MOONSHOT_API_KEY is set' if ms_key else 'set MOONSHOT_API_KEY to check it'}"
               f" (root: {os.environ.get('MOONSHOT_ROOT') or MS_ROOT})")
+        relay_key = os.environ.get(TINYTIPS_ENV)
+        print(f"  tinytips_relay {'TINYTIPS_API_KEY is set' if relay_key else 'set TINYTIPS_API_KEY to check it'}"
+              f" (root: {os.environ.get('TINYTIPS_ROOT') or TINYTIPS_RELAY})")
         for name, (env, _) in PENDING.items():
             print(f"  {name:10}  no frontend yet; its checks wait for {env}")
         for name, env in UNASKED.items():
             print(f"  {name:10}  a frontend read of its documentation, asked of no endpoint;"
                   f" no check is scripted (it takes a tool loop by hand, with {env})")
-        return 0 if oc_key or ds_key or dash_key or ms_key else 2
+        return 0 if oc_key or ds_key or dash_key or ms_key or relay_key else 2
     if args.vendor in PENDING:
         env, items = PENDING[args.vendor]
         sys.exit(f"{args.vendor}: no checks are written yet — nothing about this endpoint has been "
@@ -4177,6 +4357,27 @@ def main() -> int:
             f"{UNASKED[args.vendor]} and run one tool loop through it — a tool call answered, "
             f"then the reply to the tool's result, which is the request that must carry the "
             f"chain — and put what the endpoint answered into the frontend's file.")
+
+    if args.vendor == RELAY_PROVIDER:
+        unknown = sorted((set(args.skip) | set(args.only)) - set(RELAY_CHECK_NAMES))
+        if unknown:
+            parser.error(f"no {RELAY_PROVIDER} check named {unknown}; the checks are {list(RELAY_CHECK_NAMES)}")
+        key = os.environ.get(TINYTIPS_ENV)
+        if not key:
+            sys.exit(f"set {TINYTIPS_ENV} (the key is read from the environment and never written anywhere)")
+        root = os.environ.get("TINYTIPS_ROOT") or TINYTIPS_RELAY
+        entered = list(PRESETS[RELAY_PROVIDER]["models"])
+        models = args.model or entered
+        unknown = sorted(set(models) - set(entered))
+        if unknown:
+            parser.error(f"no model named {unknown}; the preset enters {entered}")
+        print(f"== the maintainer's relay: root {root}")
+        print(f"   its catalog against the table; the preset's entries and every tier a host may "
+              f"ask for asked of {models}; a tool loop, plain and streamed, on each that has an "
+              f"effort table; the effort vocabulary, the two models the /responses entry refuses, "
+              f"and an unknown id")
+        return asyncio.run(verify_tinytips_relay(root, key, models, skip=frozenset(args.skip),
+                                                 only=frozenset(args.only), rep=Report()))
 
     if args.vendor == "moonshot_cn":
         unknown = sorted((set(args.skip) | set(args.only)) - set(MS_CHECK_NAMES))
