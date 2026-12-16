@@ -30,7 +30,7 @@ from lithe.bundles.patch import (  # noqa: F401
 )
 from lithe.bundles.providers import (  # noqa: F401
     EFFORT_KNOBS, EFFORT_TIERS, OFF_NEVER, PRESETS, apply_preset, effort_levels,
-    get_preset, known_providers,
+    get_preset, known_providers, register_preset,
 )
 from lithe.bundles.sandbox import CodeRunner, register_code_tools  # noqa: F401
 from lithe.bundles.skills import (  # noqa: F401
@@ -67,7 +67,7 @@ __all__ = [
     "register_code_tools", "register_command_tools", "register_download_tools",
     "register_delegate_tool", "register_delegate_tools", "register_document_tools",
     "register_file_tools",
-    "register_image_tools", "register_skill_tool", "register_todo_tools",
+    "register_image_tools", "register_preset", "register_skill_tool", "register_todo_tools",
     "tool_categories",
     "todos_block", "undo_run",
 ]

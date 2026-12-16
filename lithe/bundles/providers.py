@@ -8,6 +8,12 @@ for every host: each preset is a plain dict of ``LLMConfig`` constructor
 kwargs (endpoint credentials excluded), maintained as community knowledge
 that can expire — presets are **defaults under overrides, never truth**.
 
+:data:`PRESETS` names public vendors alone. An endpoint only one host
+knows — a relay it runs, a proxy of its own — has no place in a public
+table: the host writes that preset itself and hands it to
+:func:`register_preset`, which reads it the way this module reads a
+built-in one.
+
 What a preset deliberately does and does not carry:
 
 - ``base_url`` — the vendor's usual chat-completions root (the kernel
@@ -85,10 +91,6 @@ is the catalog's limits per model — DeepSeek's says its output limit too
   endpoint: an image was sent to no model of either. Kimi Code's are the
   one table read of a documentation alone — the subscription's API, asked
   of no endpoint when it was written on 2026-12-13 — and its tables say so.
-  The relay's (:data:`_TINYTIPS_RELAY_MODELS`) is the maintainer's own: one
-  entry per model its ``/responses`` entry serves, the limits the
-  upstream's own, and one effort table for the one spelling the relay
-  carries through to every upstream.
 - ``max_tokens_by_model`` / ``context_window_by_model`` — the two knobs
   that are per-model by nature (and ``max_tokens`` is mandatory on one
   protocol), by model *family*: the fallback for an id a relay decorates
@@ -111,6 +113,17 @@ Usage::
     # of an effort level
     kwargs = apply_preset("opencode_go", model="claude-haiku-5-5", api_key=KEY,
                           reasoning_effort="low")
+
+    # an endpoint only the host knows is the host's to register, and is
+    # read like a built-in preset from then on
+    from lithe.bundles.providers import register_preset
+
+    register_preset("my_relay", {
+        "base_url": "https://relay.example/v1/responses", "transport": "responses",
+        "models": {"m": {"effort": {"knob": "reasoning_effort", "off": "none",
+                                    "low": "low", "medium": "medium", "high": "high"}}},
+    })
+    kwargs = apply_preset("my_relay", model="m", api_key=KEY, reasoning_effort="medium")
 """
 from __future__ import annotations
 
@@ -247,11 +260,6 @@ _LOW_HIGH_MAX = {"knob": "reasoning_effort", "off": "none",
 # default once it is on.
 _OFF_ALONE = {"knob": "reasoning_effort", "off": "none",
               "low": None, "medium": None, "high": None}
-# A platform that names every level the kernel does, and the two past them,
-# in the kernel's own words: a tier keeps its name, ``off`` is ``none``.
-_ALL_LEVELS = {"knob": "reasoning_effort", "off": "none",
-               "minimal": "minimal", "low": "low", "medium": "medium",
-               "high": "high", "xhigh": "xhigh", "max": "max"}
 
 # What OpenCode Go's catalog (``GET {root}/v1/models``, no auth) said on
 # 2026-12-10 of each text model an account could call there, as
@@ -644,64 +652,6 @@ _KIMI_CODE_CN_ROWS: dict[str, dict[str, Any]] = {
     "kimi-for-coding-highspeed": {"effort": _OFF_ALONE},
 }
 
-# The maintainer's own relay — ``https://models.tinytips.me/api/v1``, one
-# key in front of DashScope, OpenCode Go and CommandCode, a model's
-# upstream named by its id's suffix (``(OC)``, ``(CC)``) and by
-# ``owned_by`` in ``GET {root}/models``. Asked of it on 2026-12-15, with
-# the workspace kernel and raw requests alike:
-#
-# - **Three entries, one spelling.** ``/chat/completions``, ``/responses``
-#   and ``/messages`` all answer (Bearer on each; ``/messages`` takes
-#   ``x-api-key`` too), and only ``/responses`` carries a thinking control
-#   through to an upstream: ``reasoning: {"effort": <word>}``, the word
-#   from ``none`` to ``max``, each of the seven answered by both models
-#   that had credits, ``none`` leaving no reasoning item and no reasoning
-#   token, an invented one refused with the seven named. On
-#   ``/chat/completions`` the DashScope model is switched off by
-#   ``enable_thinking: false`` or ``thinking.type: disabled`` and takes no
-#   level (``reasoning_effort`` is ignored there, an invented one a 200),
-#   and ``qwen3.8-flash(OC)`` answers every spelling still thinking; on
-#   ``/messages`` no spelling moved either. So the preset is the
-#   ``/responses`` entry alone, and a model through another entry would be
-#   another table.
-# - **The catalog states no limit.** Its ``features`` give the input
-#   modalities, ``can_use_responses`` and ``inject_session_header``; prices
-#   per model too. The limits written here are the upstream's own line in
-#   this module (DashScope's and Go's ``qwen3.8-flash``), asked of neither
-#   through the relay: the relay refuses no ``max_output_tokens`` (131072,
-#   131073 and 400000 were all taken).
-# - **What was read.** A solid red square through ``input_image`` and a
-#   one-page receipt through ``input_file`` (the inline-file dialect; the
-#   relay turns the page into image tokens), on both models. A real tool
-#   loop through the runtime, plain and streamed, its second request
-#   carrying the reasoning item back. No session header is sent by the
-#   Responses frontend and none is needed: the relay puts
-#   ``x-opencode-session`` on an OpenCode Go model's request itself when
-#   the client sends none.
-# - **Not asked.** ``GPT-6 Luna latest(CC)`` is routed on ``/responses``
-#   but its upstream had no credits that day: its modalities are the
-#   catalog's alone. ``Claude Haiku 5.5 (CC)`` and ``Qwen 3.8 Flash(CC)``
-#   are refused on ``/responses`` by the relay's own 400 (the first "must
-#   be called via /provider/v1/messages", the second "Call it on
-#   /provider/v1/chat/completions instead"), so no entry names them.
-_TINYTIPS_RELAY_MODELS: dict[str, dict[str, Any]] = {
-    "Qwen3.8 Flash": {
-        "context_window": _DASHSCOPE_BEIJING_CATALOG["qwen3.8-flash"][0],
-        "max_tokens": _DASHSCOPE_BEIJING_CATALOG["qwen3.8-flash"][1],
-        "document_format": "inline-file",
-        "input": ("text", "image", "pdf"),
-        "effort": _ALL_LEVELS,
-    },
-    "qwen3.8-flash(OC)": {
-        "context_window": _GO_CATALOG["qwen3.8-flash"][1],
-        "max_tokens": _GO_CATALOG["qwen3.8-flash"][2],
-        "document_format": "inline-file",
-        "input": ("text", "image", "pdf"),
-        "effort": _ALL_LEVELS,
-    },
-    "GPT-6 Luna latest(CC)": {"input": ("text", "image")},
-}
-
 
 def _copied(value: Any) -> Any:
     """The value, sharing no dict with the preset it was read from."""
@@ -1006,48 +956,13 @@ PRESETS: dict[str, dict[str, Any]] = {
                  "的批量任务。文档在 kimi.com/code/docs。"
                  "**本预设和前端读自 2026-12-13 的官方文档，没有向端点问过任何一件事**"
                  "（当时没有 Kimi Code 密钥，订阅也不允许脚本调用）；第一次实际跑"
-                  "工具循环就是核对，结果应记回前端的文件说明。",
-    },
-    "tinytips_relay": {
-        "base_url": "https://models.tinytips.me/api/v1/responses",
-        "transport": "responses",
-        "document_format": "none",
-        "models": _TINYTIPS_RELAY_MODELS,
-        "notes": "维护者自建的中转，根地址 https://models.tinytips.me/api/v1：一把密钥"
-                  "后面是 DashScope、OpenCode Go、CommandCode 三个上游，模型 id 用后缀"
-                  "区分（(OC)、(CC)），GET /models 按模型给出 owned_by、features"
-                  "（entry_formats、can_use_responses、inject_session_header、输入模态）"
-                  "和单价，不给出任何上限。三个入口 /chat/completions、/responses、"
-                  "/messages 都收 Bearer（/messages 也收 x-api-key）。**本预设只走 "
-                  "/responses**：它是唯一把思考开关翻译到各上游的入口——"
-                  "reasoning.effort 取 none/minimal/low/medium/high/xhigh/max，七个值在"
-                  "两个有额度的模型上逐个问过，乱填的值 400 并点名词表，none 关掉思考"
-                  "（回复里没有推理项、推理 token 为 0）。/chat/completions 上只有 "
-                  "Qwen3.8 Flash 认 enable_thinking: false 和 thinking.type: disabled，"
-                  "分不出档位（reasoning_effort 被无视，乱填也是 200）；"
-                  "qwen3.8-flash(OC) 在 /chat/completions 上任何写法都不起作用；"
-                  "/messages 上两个模型的思考开关都无效。同一个模型换入口是另一张表。"
-                  "条目（2026-12-15）：输入模态取中转的目录，图像和一页 PDF 都实读出过，"
-                  "文档块按 inline-file 方言发（中转把 PDF 转成图像 token）；上下文和"
-                  "输出上限取上游平台自己的那一行（DashScope 和 Go 的 qwen3.8-flash："
-                  "1000000 / 131072），没有向中转眼证，中转对 max_output_tokens 不做"
-                  "校验（131072、131073、400000 都收）。GPT-6 Luna latest(CC) 只有目录"
-                  "里的模态：它的上游当天额度不足，思考开关没有问过，没有 effort 表。"
-                  "Claude Haiku 5.5 (CC) 和 Qwen 3.8 Flash(CC) 没有条目，中转在 "
-                  "/responses 上拒绝它们（前者 must be called via /provider/v1/messages，"
-                  "后者 Call it on /provider/v1/chat/completions instead）。会话头："
-                  "OpenCode Go 的模型由中转自己补 x-opencode-session（目录的 "
-                  "inject_session_header），Responses 前端不发它，宿主不用设置，客户端"
-                  "带了就透传。提示缓存：同一前缀重复发送会命中（/chat/completions 上 "
-                  "DashScope 模型第二次命中 3072；qwen3.8-flash(OC) 在 /chat/completions "
-                  "上没有命中），跨请求共享的那一段在 /responses 上也命中过（2048）。"
-                  "工具循环（第二个请求带回推理项）、流式、图像和文档都经内核在 "
-                  "/responses 上跑通。用量：非流式回复带 cost，DashScope 模型的流式"
-                  "回复不带——要在流式运行里算费用，按 /models 的单价在档案里设 pricing"
-                  "（input_token_price / output_token_price / cache_hit_token_price，"
-                  "每百万 token，美元）。",
+                   "工具循环就是核对，结果应记回前端的文件说明。",
     },
 }
+
+# The presets this module ships. A host's own (:func:`register_preset`) are
+# laid beside them, under any name but one of these.
+_BUILT_IN = frozenset(PRESETS)
 
 
 def known_providers() -> list[str]:
@@ -1070,6 +985,36 @@ def get_preset(name: str) -> dict:
     """The preset for *name* (config keys only, ``notes`` stripped)."""
     preset = _raw_preset(name)
     return {k: v for k, v in preset.items() if k in _PRESET_CONFIG_KEYS}
+
+
+def register_preset(name: str, preset: dict[str, Any]) -> None:
+    """A host's own endpoint as a preset, under *name*, in :data:`PRESETS`.
+
+    The built-in table names public vendors alone. An endpoint only the
+    host knows — a relay it runs, a proxy of its own — is written by the
+    host and handed here, to be read by every function of this module as a
+    built-in one is: :func:`apply_preset`, :func:`effort_levels` and
+    :func:`known_providers` name it from then on. *preset* is held to what
+    the built-in ones are — the keys this module reads, every effort table
+    whole — and a misspelt key is refused here, rather than letting a
+    model run without a default nobody noticed being dropped. It is kept
+    as a copy: what the host does with its dict afterwards changes nothing
+    registered. A name of the host's own, registered again, replaces that
+    preset; a built-in's name is never replaced.
+
+    Nothing registered here reaches a release but the host's: the table
+    ships with the host, and its endpoint is asked of by the host.
+    """
+    key = (name or "").strip().lower()
+    if not key:
+        raise ValueError("provider 预设需要一个名字")
+    if key in _BUILT_IN:
+        raise ValueError(
+            f"内置的 provider 预设不能替换：{name!r}（宿主自己的预设另起一个名字）")
+    problems = _table_problems({key: preset})
+    if problems:
+        raise ValueError("provider 预设里有这个模块不读的键：" + "; ".join(problems))
+    PRESETS[key] = _copied(preset)
 
 
 def _merge(base: dict, over: dict, *, effort_row: bool = False) -> dict:
@@ -1334,4 +1279,4 @@ _check_tables()
 
 
 __all__ = ["EFFORT_KNOBS", "EFFORT_TIERS", "OFF_NEVER", "PRESETS", "apply_preset",
-           "effort_levels", "get_preset", "known_providers"]
+           "effort_levels", "get_preset", "known_providers", "register_preset"]
