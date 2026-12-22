@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.7 (2026-12-21)
+## 0.4.7 (2026-12-22)
 
 Three rounds in one release: the effort tables completed from the
 platforms' documentation, the brakes and the context of a long turn, and
