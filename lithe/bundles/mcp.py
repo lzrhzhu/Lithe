@@ -85,6 +85,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit, urlunsplit
 import httpx
 
 from lithe import __version__
+from lithe.bundles.command import _spawn
 from lithe.tools import ToolCategory, ToolRegistry, ToolResult, ToolSpec
 
 log = logging.getLogger("lithe.mcp")
@@ -1131,7 +1132,7 @@ class _StdioSession:
             raise RuntimeError(
                 f"MCP 服务器 {self.cfg.name} 缺少 command（stdio 传输必填）")
         if os.name == "nt":
-            self.proc = await asyncio.create_subprocess_exec(
+            self.proc = await _spawn(
                 *argv, env=env, cwd=self.cfg.cwd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -1139,7 +1140,7 @@ class _StdioSession:
                 creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
             )
         else:
-            self.proc = await asyncio.create_subprocess_exec(
+            self.proc = await _spawn(
                 *argv, env=env, cwd=self.cfg.cwd,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
@@ -1343,7 +1344,7 @@ class _StdioSession:
             taskkill = shutil.which("taskkill")
             if taskkill:
                 try:
-                    killer = await asyncio.create_subprocess_exec(
+                    killer = await _spawn(
                         taskkill, "/PID", str(proc.pid), "/T", "/F",
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,

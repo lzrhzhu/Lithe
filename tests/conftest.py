@@ -7,7 +7,24 @@ per-run transport instance; tests share fake base_urls and model names, so
 each one starts from and leaves a clean memory."""
 from __future__ import annotations
 
+import asyncio
+
 import pytest
+
+
+@pytest.fixture
+def slow_spawn(monkeypatch):
+    """Stretch every process start to ~0.3 s, so that a cancel can be made
+    to land inside the start itself — the window in which a cancelled
+    creation used to wait forever on Windows with Python 3.11 and later
+    (``lithe.bundles.command._spawn`` says why)."""
+    real = asyncio.create_subprocess_exec
+
+    async def slow(*argv, **options):
+        await asyncio.sleep(0.3)
+        return await real(*argv, **options)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow)
 
 
 @pytest.fixture(autouse=True)

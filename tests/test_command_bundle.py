@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import os
 import sys
@@ -345,3 +346,17 @@ async def test_run_command_external_cwd_approval_flow(tmp_path, tmp_path_factory
     assert allowed.ok
     assert "ext" in allowed.content
     assert str(outside) in allowed.content
+
+
+async def test_a_command_cancelled_while_its_process_is_starting_ends_cleanly(
+        tmp_path, slow_spawn):
+    """The cancel lands inside the process start. On Windows with Python 3.11
+    and later that used to wait forever inside asyncio's own startup, so the
+    cancelled run never returned. The start lands, the process is ended at
+    once, and the run stays cancelled."""
+    command = "Start-Sleep 30" if sys.platform == "win32" else "sleep 30"
+    run = asyncio.create_task(_runner().run(tmp_path, command))
+    await asyncio.sleep(0.05)
+    run.cancel()
+    done, _ = await asyncio.wait({run}, timeout=10)
+    assert run in done and run.cancelled()

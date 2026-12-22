@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import locale
 import os
 import re
@@ -9,8 +10,9 @@ import shutil
 import signal
 import subprocess
 import time
-from pathlib import Path
 from collections.abc import Awaitable, Callable, Mapping
+from pathlib import Path
+from typing import Any
 
 from lithe.context import AgentContext
 from lithe.tools import ToolCategory, ToolRegistry, ToolResult, ToolSpec
@@ -351,24 +353,75 @@ async def _write_stdin(stream, value: str | None) -> None:
         stream.close()
 
 
+class _Uncancellable(asyncio.Task):
+    """A task ``cancel()`` cannot stop: what it does, once begun, has to
+    land. For starting a process and for nothing else (see :func:`_spawn`)."""
+
+    def cancel(self, msg: str | None = None) -> bool:
+        return False
+
+
+async def _spawn(*argv: str, **options: Any) -> asyncio.subprocess.Process:
+    """``asyncio.create_subprocess_exec`` that cancellation cannot catch
+    mid-creation.
+
+    A cancel that arrives while the process is being started is delivered
+    only once the process exists, and by then the process is gone. Let into
+    asyncio's own startup instead, the cancel lands in a place that cannot
+    finish: on Windows with Python 3.11 and later, a subprocess transport
+    cancelled there never completes its closing, because its waiters are
+    woken only once every pipe has disconnected and the task connecting the
+    pipes was cancelled along with everything else — the cancelled run waits
+    forever, and a loop being closed with such a run on it never closes.
+    Python 3.10 wakes the waiters on the process exit alone.
+
+    A job cancelled right after ``start_job``, a run cancelled as its
+    process starts, a second Ctrl+C while a timed-out run is being killed:
+    each of them went through that startup.
+    """
+    loop = asyncio.get_running_loop()
+    creating: asyncio.Task[asyncio.subprocess.Process] = _Uncancellable(
+        asyncio.create_subprocess_exec(*argv, **options), loop=loop)
+    try:
+        return await asyncio.shield(creating)
+    except asyncio.CancelledError:
+        await asyncio.shield(asyncio.ensure_future(_reap(creating)))
+        raise
+
+
+async def _reap(creating: asyncio.Task) -> None:
+    """End the process a cancelled creation went on to make."""
+    try:
+        proc = await creating
+    except (OSError, ValueError, asyncio.CancelledError):
+        return  # nothing was made
+    await _stop_process(proc)
+    with contextlib.suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    transport = getattr(proc, "_transport", None)
+    if transport is not None:
+        transport.close()
+
+
 async def _stop_process(proc: asyncio.subprocess.Process) -> None:
+    """End *proc* and its tree; on Windows also when cancelled while taskkill
+    is starting: the tree may survive that, the process itself does not."""
     if os.name == "nt":
         taskkill = shutil.which("taskkill")
-        if taskkill:
-            try:
-                killer = await asyncio.create_subprocess_exec(
+        try:
+            if taskkill:
+                killer = await _spawn(
                     taskkill, "/PID", str(proc.pid), "/T", "/F",
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 await asyncio.wait_for(killer.wait(), timeout=3)
-            except (OSError, asyncio.TimeoutError):
-                pass
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+        except (OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
         return
     # POSIX-only APIs (Windows returns above); resolved dynamically so this
     # module type-checks on a Windows typeshed.
@@ -439,7 +492,7 @@ class CommandRunner:
         started = time.monotonic()
         try:
             if os.name == "nt":
-                proc = await asyncio.create_subprocess_exec(
+                proc = await _spawn(
                     *argv,
                     cwd=cwd,
                     env=_command_env(self.extra_env),
@@ -449,7 +502,7 @@ class CommandRunner:
                     creationflags=creationflags,
                 )
             else:
-                proc = await asyncio.create_subprocess_exec(
+                proc = await _spawn(
                     *argv,
                     cwd=cwd,
                     env=_command_env(self.extra_env),

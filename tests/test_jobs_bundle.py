@@ -394,6 +394,41 @@ async def test_a_job_cancelled_before_its_process_starts_leaves_no_script(tmp_pa
     assert _stray_scripts() == before
 
 
+async def test_a_job_cancelled_while_its_process_is_starting_ends_and_leaves_nothing_behind(
+        tmp_path, slow_spawn):
+    """The cancel lands inside the process start. On Windows with Python 3.11
+    and later that used to wait forever inside asyncio's own startup, so the
+    cancel never returned and a loop closed over such a job never closed. The
+    start lands, the process is ended at once, and the cancel is delivered —
+    through the tool, and through the bare cancel a closing loop makes."""
+    before = _stray_scripts()
+    reg, board = _reg(tmp_path)
+    (tmp_path / "late.py").write_text(
+        "import os, time\nopen('pid.txt', 'w').write(str(os.getpid()))\ntime.sleep(30)\n")
+    pid_file = tmp_path / "pid.txt"
+
+    def ended() -> bool:
+        pids = _pids_in(pid_file)
+        return not pids or not _alive(pids[0])
+
+    started = await reg.dispatch("start_job", {"path": "late.py"}, _ctx())
+    t0 = time.monotonic()
+    cancelled = await asyncio.wait_for(
+        reg.dispatch("cancel_job", {"id": _id_of(started)}, _ctx()), timeout=10)
+    assert cancelled.ok and cancelled.summary == "作业已取消"
+    assert time.monotonic() - t0 < 5
+    assert board.get(_id_of(started), "u").status == JobStatus.CANCELLED
+    await _until(ended)                # ended as it was made: it may never have written
+
+    started = await reg.dispatch("start_job", {"path": "late.py"}, _ctx())
+    task = board._tasks[_id_of(started)]
+    task.cancel()                      # all a closing loop does, then it waits
+    done, _ = await asyncio.wait({task}, timeout=10)
+    assert task in done and task.cancelled()
+    await _until(ended)
+    assert _stray_scripts() == before
+
+
 async def test_another_user_cannot_see_wait_for_or_cancel_a_job(tmp_path):
     before = _stray_scripts()
     reg, board = _reg(tmp_path)

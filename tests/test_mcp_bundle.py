@@ -54,6 +54,23 @@ async def test_attach_registers_prefixed_tools_with_categories():
         await mgr.close()
 
 
+async def test_attach_cancelled_while_the_server_is_starting_leaves_no_server(slow_spawn):
+    """The cancel lands inside the server's process start. On Windows with
+    Python 3.11 and later that used to wait forever inside asyncio's own
+    startup, so the cancelled attach never returned. The start lands, the
+    process is ended at once, and no session is left behind."""
+    mgr = MCPManager([_cfg()])
+    try:
+        attach = asyncio.create_task(mgr.attach(ToolRegistry()))
+        await asyncio.sleep(0.05)
+        attach.cancel()
+        done, _ = await asyncio.wait({attach}, timeout=10)
+        assert attach in done and attach.cancelled()
+        assert not [s for s in mgr.status().values() if s["alive"]]
+    finally:
+        await mgr.close()
+
+
 async def test_dispatch_ok_iserror_and_env_passthrough(tmp_path):
     log = tmp_path / "log"
     mgr = MCPManager([_cfg(env={"FAKE_SECRET": "s3cret", "FAKE_MCP_LOG": str(log)})])

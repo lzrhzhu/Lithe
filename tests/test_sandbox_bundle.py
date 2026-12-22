@@ -619,3 +619,20 @@ async def test_run_file_ordinary_paths_unaffected(tmp_path):
     (tmp_path / "downloads_old" / "x.py").write_text("print('old')")
     res = await reg.dispatch("run_file", {"path": "downloads_old/x.py"}, ctx)
     assert res.ok and "old" in res.content
+
+
+async def test_a_run_cancelled_while_its_process_is_starting_ends_cleanly(tmp_path, slow_spawn):
+    """The cancel lands inside the process start. On Windows with Python 3.11
+    and later that used to wait forever inside asyncio's own startup, so the
+    cancelled run never returned. The start lands, the process is ended at
+    once, the run stays cancelled, and an inline script leaves nothing."""
+    before = _stray_scripts()
+    (tmp_path / "late.py").write_text("import time; time.sleep(30)")
+    runner = _runner()
+    for run in (asyncio.create_task(runner.run_file(str(tmp_path), "late.py")),
+                asyncio.create_task(runner.run_code(str(tmp_path), "import time; time.sleep(30)"))):
+        await asyncio.sleep(0.05)
+        run.cancel()
+        done, _ = await asyncio.wait({run}, timeout=10)
+        assert run in done and run.cancelled()
+    assert _stray_scripts() == before

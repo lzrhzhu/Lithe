@@ -277,6 +277,28 @@ authorization specification.
   `License-Expression: MIT` and the LICENSE file (metadata version 2.4);
   `check_release.py` passes and the wheel installs and imports from a
   clean directory.
+- **A run cancelled while its process is starting ends the process**
+  (`bundles.sandbox`, `bundles.command`, `bundles.mcp`; 12-22, found
+  before the release by running the suite on Python 3.11, where it never
+  finished). A cancel that arrives while a subprocess is being created used
+  to land inside asyncio's own startup, and on Windows with Python 3.11 and
+  later that wait never ends: the transport's waiters are woken only once
+  every pipe has disconnected, and the task connecting the pipes was
+  cancelled along with everything else. A job cancelled right after
+  `start_job`, a run cancelled as its process starts, a second Ctrl+C while
+  a timed-out run is being killed — each left the cancelling coroutine
+  waiting for good, and a loop closed over such a job never closed. Python
+  3.10 is not affected: there the waiters are woken by the process exit
+  alone. Every process start now goes through `command._spawn`: the creation
+  itself cannot be cancelled, so it lands; a cancel received meanwhile ends
+  what it made — the tree, the process, its pipes — and is handed on. The
+  taskkill a Windows kill starts is created the same way, and the process is
+  killed outright even when that start is what a cancel hits. Four tests
+  hold it, under a fixture that stretches every process start so a cancel
+  can be made to land inside it: a job through `cancel_job` and through the
+  bare cancel a closing loop makes, `run_file` and `run_code`, `run_command`,
+  an MCP server starting. The suite is 1805 passed, 2 skipped on Python
+  3.10, 3.11, 3.12 and 3.14 on Windows.
 
 ## 0.4.6 (2026-12-16)
 

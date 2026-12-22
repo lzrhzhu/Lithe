@@ -39,7 +39,7 @@ from pathlib import Path
 from collections.abc import Awaitable, Callable
 
 from lithe.context import AgentContext
-from lithe.bundles.command import _decode_output, _write_stdin
+from lithe.bundles.command import _decode_output, _spawn, _write_stdin
 from lithe.memory import truncate_tool_result
 from lithe.tools import ToolCategory, ToolRegistry, ToolResult, ToolSpec
 
@@ -200,21 +200,20 @@ async def _kill_tree(proc) -> None:
     groups (and no os.killpg) — taskkill /T /F walks the tree instead."""
     if os.name == "nt":
         taskkill = shutil.which("taskkill")
-        if taskkill:
-            try:
-                killer = await asyncio.create_subprocess_exec(
+        try:
+            if taskkill:
+                killer = await _spawn(
                     taskkill, "/PID", str(proc.pid), "/T", "/F",
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 await asyncio.wait_for(killer.wait(), timeout=3)
-            except (OSError, asyncio.TimeoutError):
-                pass
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+        except (OSError, asyncio.TimeoutError):
+            pass
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
         return
     # os.killpg/getpgid/SIGKILL are POSIX-only (Windows returns above);
     # resolved dynamically so this module type-checks on a Windows typeshed.
@@ -357,7 +356,7 @@ class CodeRunner:
             else {"start_new_session": True}
         )
         try:
-            proc = await asyncio.create_subprocess_exec(
+            proc = await _spawn(
                 *full,
                 cwd=cwd,
                 stdin=asyncio.subprocess.PIPE,
