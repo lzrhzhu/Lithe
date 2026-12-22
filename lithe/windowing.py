@@ -32,6 +32,21 @@ _KEEP_RECENT_EXCHANGES = 2
 _OMITTED_TURNS_NOTE = ("（系统注：为控制上下文长度，此前若干轮工具调用过程已从"
                        "上下文中移除；这些步骤的结论已体现在其后的对话内容中，"
                        "无需重复执行。）")
+# The head of the recap a summarizer writes in the omission note's place
+# (AgentRuntime ``summarizer``): what tells a later trim the message is a
+# recap to carry forward, and the model that these are not its own words.
+_RECAP_HEAD = "【此前若干轮工具调用的摘要（已压缩，仅作记忆，无需重复执行）】"
+
+
+def _is_omission_note(m: dict) -> bool:
+    return (m.get("role") == "assistant" and not m.get("tool_calls")
+            and m.get("content") == _OMITTED_TURNS_NOTE)
+
+
+def _is_recap(m: dict) -> bool:
+    content = m.get("content")
+    return (m.get("role") == "assistant" and not m.get("tool_calls")
+            and isinstance(content, str) and content.startswith(_RECAP_HEAD))
 
 
 def _message_size(m: dict) -> int:
@@ -100,7 +115,8 @@ def _exchange_units(messages: list[dict]) -> list[tuple[int, int]]:
 
 
 def _trim_context(messages: list[dict], *, budget: int,
-                  keep_recent: int = _KEEP_RECENT_TOOL_MSGS) -> int:
+                   keep_recent: int = _KEEP_RECENT_TOOL_MSGS,
+                   dropped: list[dict] | None = None) -> int:
     """Best-effort mid-run context compaction, in two tiers.
 
     Tier 1 shrinks old tool-result contents (head+tail, like memory replay)
@@ -120,6 +136,11 @@ def _trim_context(messages: list[dict], *, budget: int,
     exchanges are protected, and — to avoid losing history for nothing —
     drops are committed only when they actually reach the budget; if even
     dropping every droppable exchange would stay over, nothing is dropped.
+
+    ``dropped``, when given, receives the messages tier 2 removed — the
+    exchanges themselves, oldest first, as they were just before leaving —
+    so a caller can summarize what the model is about to stop seeing
+    (:meth:`lithe.runtime.AgentRuntime` does, see its ``summarizer``).
 
     Returns the conversation's size in chars afterwards (also when no trim
     was needed), so callers can keep a running total without rescanning.
@@ -170,16 +191,35 @@ def _trim_context(messages: list[dict], *, budget: int,
         return total  # hopeless: overage lives in undroppable content
     first_drop = drop_ranges[0][0]
     drop_idxs = {i for start, end in drop_ranges for i in range(start, end)}
-    # stale omission notes from an earlier pass carry no state; remove them
-    # so the fresh note below stays unique
-    drop_idxs.update(i for i, m in enumerate(messages)
-                     if m.get("role") == "assistant" and not m.get("tool_calls")
-                     and m.get("content") == _OMITTED_TURNS_NOTE)
+    # Stale notes from an earlier pass — its omission note, or the recap a
+    # summarizer wrote in its place — are removed with the drop so the fresh
+    # note below stays unique. A recap is not stale information, though: it
+    # goes to ``dropped`` first, so the summarizer writing the new recap
+    # carries what it said forward instead of the run forgetting it.
+    stale_notes = [i for i, m in enumerate(messages)
+                   if _is_omission_note(m) or _is_recap(m)]
+    drop_idxs.update(stale_notes)
+    if dropped is not None:
+        dropped.extend(messages[i] for i in stale_notes if _is_recap(messages[i]))
+        dropped.extend(messages[i] for start, end in drop_ranges
+                       for i in range(start, end))
     kept_before = sum(1 for i in range(first_drop) if i not in drop_idxs)
     new_messages = [m for i, m in enumerate(messages) if i not in drop_idxs]
     new_messages.insert(kept_before,
                         {"role": "assistant", "content": _OMITTED_TURNS_NOTE})
     messages[:] = new_messages
+    return _context_size(messages)
+
+
+def _replace_omission_note(messages: list[dict], text: str) -> int:
+    """Put ``text`` where the omission note stands — the recap of the
+    exchanges a trim just dropped, written by a summarizer — and return
+    the list's size afterwards. Without a note (nothing was dropped)
+    nothing changes."""
+    for i, m in enumerate(messages):
+        if _is_omission_note(m):
+            messages[i] = {"role": "assistant", "content": text}
+            break
     return _context_size(messages)
 
 

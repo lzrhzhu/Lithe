@@ -24,13 +24,16 @@ import logging
 import re
 import threading
 import time
-from typing import Any
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from dataclasses import dataclass
+from typing import Any, Literal, TypedDict, cast
+from collections.abc import (
+    AsyncGenerator, AsyncIterator, Awaitable, Callable, Collection,
+)
 
 import httpx
 
 from lithe.context import AgentContext
-from lithe.events import Event, EventSink, EventType
+from lithe.events import EVENTS_VERSION, Event, EventSink, EventType
 from lithe.memory import (
     DEFAULT_TOOL_RESULT_CAP, reasoning_summary_text, truncate_tool_result,
 )
@@ -39,17 +42,18 @@ from lithe.runtime.accounting import (
     as_int as _as_int,
     call_cost as _call_cost,
 )
-from lithe.runtime.config import LLMConfig, RunStats
+from lithe.runtime.config import LLMConfig, RunBudget, RunStats
 from lithe.runtime.protocol import (
     drain_inbox as _drain_inbox,
     normalize_assistant as _normalize_assistant,
     parse_args as _parse_args,
     stop_triggered as _stop_triggered,
 )
-from lithe.tools import ToolRegistry, ToolResult
-from lithe.transports import make_transport, norm_usage
+from lithe.tools import ToolRegistry, ToolResult, validate_args
+from lithe.transports import LLMTransport, make_transport, norm_usage
 from lithe.windowing import (
-    DEFAULT_CONTEXT_BUDGET, _context_size, _message_size, _trim_context,
+    DEFAULT_CONTEXT_BUDGET, _RECAP_HEAD, _context_size, _is_recap, _message_size,
+    _replace_omission_note, _trim_context,
 )
 
 log = logging.getLogger("lithe.runtime")
@@ -139,6 +143,116 @@ def _advertised_names(tools_spec: list[dict] | None) -> frozenset[str]:
 # becomes the run's final text so the frontend can show why it stopped.
 _BUDGET_FALLBACK = ("（已达到本次运行的成本或 token 预算，运行提前结束。"
                     "已完成的步骤仍然有效；如需继续，请提高预算后重新提问。）")
+_TIME_BUDGET_FALLBACK = ("（已达到本次运行的时间预算，运行提前结束。"
+                         "已完成的步骤仍然有效；如需继续，请提高预算后重新提问。）")
+
+
+def _budget_notice(budget: RunBudget) -> str:
+    """The final text for a run a budget ended: the time budget has its own
+    notice, so the user raises the right one."""
+    return _TIME_BUDGET_FALLBACK if budget == "duration" else _BUDGET_FALLBACK
+
+
+# The recap of dropped exchanges — who writes it. ``None`` (the default)
+# keeps the fixed omission note; ``"model"`` has the run's own model write
+# it, through the transport every loop call of the run takes; an async
+# ``(ctx, transcript) -> str | None`` is a host's own (another model,
+# another language), ``None`` keeping the note for that pass.
+ContextSummarizer = Callable[[AgentContext, str], Awaitable[str | None]]
+
+
+class ModelCall(TypedDict):
+    """One model call as the runtime's hooks see it (``AgentRuntime(
+    before_model_call=`` / ``after_model_call=``).
+
+    ``purpose`` says which call it is: ``"loop"`` — the step's own call,
+    the only kind most hooks care about —, ``"compaction"`` — the recap of
+    dropped exchanges — or ``"structured"`` (:meth:`AgentRuntime.ask_structured`).
+    ``messages`` is the very list the runtime keeps: read it, never mutate
+    it; a hook that wants another list returns one. ``tools`` and
+    ``tool_choice`` are what the call offers (``None`` / ``"none"`` on a
+    call that offers nothing).
+    """
+
+    purpose: str
+    step: int
+    model: str
+    stream: bool
+    messages: list[dict]
+    tools: list[dict] | None
+    tool_choice: Any
+    max_tokens: int | None
+    temperature: float | None
+    reasoning_effort: str | None
+    extra_body: dict | None
+
+
+# What a before-hook may send back instead: the parts of a call that go on
+# the wire. Which step, model or purpose the call has is the run's to say.
+_CALL_OVERRIDES = frozenset({
+    "messages", "tools", "tool_choice", "max_tokens", "temperature",
+    "reasoning_effort", "extra_body",
+})
+
+# Hooks around every model call the runtime makes. ``before_model_call``
+# returns ``None`` to let the call go as built, or a dict of the keys above
+# to put in their place; ``after_model_call`` returns ``None`` to keep the
+# transport's result, or a result dict of the same shape in its place.
+BeforeModelCall = Callable[[AgentContext, ModelCall], Awaitable[dict | None]]
+AfterModelCall = Callable[[AgentContext, ModelCall, dict], Awaitable[dict | None]]
+
+_SUMMARIZE_PROMPT = (
+    "You are compacting the context of a tool-using agent run. The messages "
+    "below are earlier steps of that run, about to leave the model's "
+    "context. Write a compact recap in plain text (no preamble, at most "
+    "about 400 words) that lets the run continue without redoing them: what "
+    "was read or tried and what it showed, files created or edited and how, "
+    "decisions made and why, errors hit and their causes, and anything left "
+    "unfinished. Keep exact paths, identifiers and numbers. Write in the "
+    "language of the messages. Add nothing that is not in them.")
+# Bounds on a recap: what a summarizer is shown of the dropped exchanges
+# (each item, and the whole — its most recent part kept) and what of the
+# recap re-enters the context. A recap longer than the note it replaces
+# would defeat the trim that asked for it.
+_TRANSCRIPT_ITEM_CAP = 1_500
+_TRANSCRIPT_CAP = 24_000
+_RECAP_CAP = 4_000
+
+
+def _clip(text: str, cap: int) -> str:
+    return text if len(text) <= cap else text[:cap] + "…"
+
+
+def _transcript(dropped: list[dict]) -> str:
+    """The dropped exchanges as plain text for a summarizer: one line per
+    message — its text, the tool it called and with what arguments, what the
+    tool answered — most of each item kept and the whole bounded to its most
+    recent part. A recap an earlier trim left leads the list, so the new one
+    can carry it forward. Reasoning items are left out: the encrypted items
+    mean nothing to a reader, and their digests were display-only."""
+    lines: list[str] = []
+    for m in dropped:
+        role = m.get("role")
+        if _is_recap(m):
+            lines.append(f"[earlier recap] {_clip(str(m.get('content')), _TRANSCRIPT_ITEM_CAP)}")
+        elif role == "assistant":
+            text = str(m.get("content") or "").strip()
+            if text:
+                lines.append(f"[assistant] {_clip(text, _TRANSCRIPT_ITEM_CAP)}")
+            for call in m.get("tool_calls") or []:
+                fn = call.get("function") or {}
+                args = _clip(str(fn.get("arguments") or ""), 300)
+                lines.append(f"[tool call] {fn.get('name')}({args})")
+        elif role == "tool":
+            text = _clip(str(m.get("content") or ""), _TRANSCRIPT_ITEM_CAP)
+            lines.append(f"[tool result] {text}")
+        else:
+            text = _clip(str(m.get("content") or ""), _TRANSCRIPT_ITEM_CAP)
+            lines.append(f"[{role}] {text}")
+    text = "\n".join(lines)
+    if len(text) > _TRANSCRIPT_CAP:
+        text = "（更早的部分已略）\n" + text[-_TRANSCRIPT_CAP:]
+    return text
 
 # Nudge appended to a tool result when the *identical* (tool, args) call is
 # issued more than this many times with no mutating (WRITE/META) tool in
@@ -149,12 +263,106 @@ _BUDGET_FALLBACK = ("（已达到本次运行的成本或 token 预算，运行�
 DEFAULT_REPEAT_CALL_LIMIT = 3
 
 
+# Asking for an answer of a given shape (AgentRuntime.ask_structured) ---------
+#
+# The schema travels in the prompt and the answer is checked here, on every
+# frontend alike. A wire field for it (a response format, a forced tool)
+# would be each protocol's own spelling, and this kernel sends on the wire
+# only what was asked of the endpoint that takes it; a host whose endpoint
+# is known to take one puts it in LLMConfig.extra_body. The price is one
+# repair call when the model wraps its JSON in prose or gets a value wrong,
+# and the check is the tool-argument one, nested values included.
+_STRUCTURED_HEAD = (
+    "Answer with one JSON value and nothing else — no prose before or after "
+    "it, no code fence. The value must satisfy this JSON Schema:\n")
+_STRUCTURED_REPAIR = (
+    "That answer could not be used: {problem}. Answer again with one JSON "
+    "value that satisfies the schema, and nothing else.")
+_FENCE = re.compile(r"```[a-zA-Z]*\s*|\s*```")
+
+
+@dataclass
+class StructuredAnswer:
+    """What :meth:`AgentRuntime.ask_structured` got.
+
+    ``ok`` — ``data`` was read out of the answer and satisfies the schema.
+    ``raw`` is the model's last answer as it came. ``error`` says what was
+    wrong with it when ``ok`` is false. ``repairs`` is how many further
+    calls that took, each spending tokens like any call.
+    """
+
+    data: Any = None
+    raw: str = ""
+    ok: bool = False
+    error: str | None = None
+    repairs: int = 0
+
+
+def _parse_json_value(text: str) -> tuple[Any, str | None]:
+    """The first JSON value in *text*, and why there is none: the whole
+    text when it is one value, the same inside a code fence, else the
+    first ``{`` / ``[`` that starts a value the decoder reads to its end.
+    A model told to answer with JSON alone still opens with a sentence
+    often enough that refusing every such answer would cost a repair."""
+    text = text.strip()
+    if not text:
+        return None, "the model answered nothing"
+    for candidate in (text, _FENCE.sub("", text).strip()):
+        if not candidate:
+            continue
+        try:
+            return json.loads(candidate), None
+        except ValueError:
+            pass
+    decoder = json.JSONDecoder()
+    for i, ch in enumerate(text):
+        if ch in "{[":
+            try:
+                value, _end = decoder.raw_decode(text, i)
+            except ValueError:
+                continue
+            return value, None
+    return None, "no JSON value in the answer"
+
+
+def _check_schema(data: Any, schema: Any) -> str | None:
+    """Why ``data`` does not satisfy ``schema``, or ``None`` when it does.
+
+    The tool-argument check — required, types, enums, unions, nested
+    values — run on the answer under a one-property wrapper, so the same
+    code covers an object, an array or a scalar; the wrapper's name is
+    taken out of what it reports. A schema that is not an object (a bare
+    type name, ``true``) checks nothing, as it does for a tool.
+    """
+    if not isinstance(schema, dict):
+        return None
+    problem = validate_args(
+        {"type": "object", "properties": {"value": schema},
+         "required": ["value"]},
+        {"value": data})
+    if problem is None:
+        return None
+    return problem.replace("参数 value ", "").replace("value.", "")
+
+
+# HTTP statuses a call falls back on (AgentRuntime(fallbacks=)): the primary
+# cannot serve it now — overloaded, out of quota, too slow, or no longer
+# carrying the model — and the next endpoint may. A 400 is not among them:
+# the request itself is wrong there and the next endpoint would say so too
+# (a context rejection has its own recovery, the trim). Nor 401 / 403: a
+# key the primary refuses is a misconfiguration to show the host, not to
+# route around — unless the host lists them (``fallback_on``).
+_FALLBACK_STATUSES = frozenset({404, 408, 429, 500, 502, 503, 504, 529})
+
+
 class AgentRuntime:
     """Drives one ReAct run, yielding display events and feeding sinks.
 
     Construct once (with a registry, an :class:`LLMConfig`, optional sinks, a
-    step cap, and optional run budgets ``max_cost`` / ``max_total_tokens``
-    that end a runaway run with ``status="budget_exceeded"``); call :meth:`run`
+    step cap — ``max_steps=None`` is no cap, the loop then ending only by the
+    model's answer, an error, the stop handle or a budget — and optional run
+    budgets ``max_cost`` / ``max_total_tokens`` / ``max_duration`` that end a
+    runaway run with ``status="budget_exceeded"``); call :meth:`run`
     per task. ``repeat_call_limit`` (default 3) nudges the model when it
     issues the *identical* (tool, args) call yet again with no WRITE/META
     tool in between (a mutating tool resets the counters — reads after
@@ -162,6 +370,36 @@ class AgentRuntime:
     the tool result, invisible to display events. Pass ``run`` a ``stats`` to
     read the final status / cost / step count after the generator is
     exhausted.
+
+    ``before_model_call`` / ``after_model_call`` are hooks around every
+    model call the runtime makes — a step's own, the recap of dropped
+    exchanges, :meth:`ask_structured` — each handed the call
+    (:class:`ModelCall`: what goes to the model, and which kind of call it
+    is) and, after it, the transport's result. A hook that returns
+    ``None`` changes nothing; one that wants another request returns the
+    keys to put in place of :class:`ModelCall`'s (``messages``, ``tools``,
+    ``tool_choice``, ``max_tokens``, ``temperature``, ``reasoning_effort``,
+    ``extra_body``), one that wants another result returns a result of the
+    same shape. This is where a host redacts what leaves for a third party,
+    logs or meters every call, or turns the effort down on late steps. A
+    hook that raises fails that call like a transport error does (an
+    ``error`` event, the run ``failed`` with its message): a guard that is
+    silently skipped guards nothing.
+
+    ``fallbacks`` are other endpoints, in order, for a call the primary
+    cannot serve — it answered 404 / 408 / 429 / a 5xx, or the connection
+    failed or timed out (``fallback_on`` adds statuses; 400 and a context
+    rejection never qualify, they are the request's own). The failed call
+    is made again at once on the next endpoint and the run stays there: a
+    primary that is down would fail every later call the same way, and each
+    would cost its latency first. Each move is announced in a
+    ``model_fallback`` event and named in ``RunStats.fallbacks``; a new run
+    starts at the primary again. Every fallback is priced, limited and
+    spoken to by its own config.
+
+    :meth:`ask_structured` is a call for one answer of a given JSON shape,
+    outside the tool loop: the schema in the prompt, the answer read and
+    checked here, one repair call when it fails.
     """
 
     def __init__(
@@ -170,16 +408,43 @@ class AgentRuntime:
         llm_config: LLMConfig,
         *,
         sinks: list[EventSink] | None = None,
-        max_steps: int = 35,
+        # Steps a run may take. None is no cap (see the class docstring); a
+        # count ends the run at its last step with a forced toolless wrap-up.
+        max_steps: int | None = 35,
         context_budget: int | None = DEFAULT_CONTEXT_BUDGET,
         context_token_threshold: float | None = 0.8,
         strict_records: bool = False,
         max_cost: float | None = None,
         max_total_tokens: int | None = None,
+        # Wall-clock seconds a run may take from its first step. Like the
+        # other budgets it is checked before a model call and again before
+        # the tools of the call that crossed it run — so a run may overrun
+        # by the one call and tool round in flight, never by a whole step.
+        max_duration: float | None = None,
         repeat_call_limit: int | None = DEFAULT_REPEAT_CALL_LIMIT,
         http_client: httpx.AsyncClient | None = None,
         emit_envelope: bool = False,
+        # Who writes the recap of exchanges a trim drops (see
+        # ContextSummarizer): None keeps the fixed omission note.
+        summarizer: ContextSummarizer | Literal["model"] | None = None,
+        # Hooks around every model call the runtime makes (ModelCall): see
+        # the class docstring.
+        before_model_call: BeforeModelCall | None = None,
+        after_model_call: AfterModelCall | None = None,
+        # Other endpoints, in order, for a call the primary cannot serve.
+        fallbacks: list[LLMConfig] | None = None,
+        # Further HTTP statuses to fall back on (the defaults are the
+        # transient ones, _FALLBACK_STATUSES).
+        fallback_on: Collection[int] | None = None,
     ):
+        if (isinstance(summarizer, str) and summarizer != "model"):
+            raise ValueError(
+                f"summarizer must be None, 'model' or an async callable, "
+                f"got {summarizer!r}")
+        self.summarizer = summarizer
+        self.before_model_call = before_model_call
+        self.after_model_call = after_model_call
+        self.fallback_on = frozenset(_FALLBACK_STATUSES) | frozenset(fallback_on or ())
         self.registry = registry
         self.llm_config = llm_config
         self.sinks = sinks or []
@@ -195,6 +460,7 @@ class AgentRuntime:
         self.strict_records = strict_records
         self.max_cost = max_cost
         self.max_total_tokens = max_total_tokens
+        self.max_duration = max_duration
         self.repeat_call_limit = repeat_call_limit
         # Host-injected HTTP client: when set it is REUSED across runs and
         # never closed here (the host owns its lifetime) — a long-lived
@@ -208,6 +474,21 @@ class AgentRuntime:
         # Off by default so AgentHost-based hosts never see duplicates.
         self.emit_envelope = emit_envelope
         self.transport = make_transport(llm_config.transport)
+        # The endpoints of a run, in the order a call may take them: the
+        # host's, then its fallbacks, each through the frontend its own
+        # config names. A run starts at the first and moves down only when
+        # a call fails on one it falls back for, and stays there (see
+        # _failover). Built here, so a fallback naming an unknown transport
+        # is refused at construction like the primary's, not mid-run.
+        self._chain: list[tuple[LLMConfig, LLMTransport]] = [
+            (llm_config, self.transport)]
+        for fallback in fallbacks or ():
+            if not isinstance(fallback, LLMConfig):
+                raise TypeError(
+                    "fallbacks must be LLMConfig instances, got "
+                    f"{type(fallback).__name__}")
+            self._chain.append(
+                (fallback, make_transport(fallback.transport)))
         # Per-run monotonic event counters, keyed by the running context and
         # reset at each run() start (see _emit): consumers multiplexing runs
         # over one channel get stable ordering and gap detection without
@@ -215,12 +496,13 @@ class AgentRuntime:
         # overlapping runs on one runtime duplicate, non-monotonic seqs.
         self._seqs: dict[int, itertools.count] = {}
 
-    def _side_usage_event(self, ctx: AgentContext, stats: RunStats,
-                          cfg: LLMConfig, tool_name: str, usage: dict) -> Event:
-        """Fold a tool's own model call into the run's accounting and return
-        the ``usage`` event for it: tokens, cost (priced like any call) and
-        the orchestrator's published spend — so a side call (a vision or
-        document analysis) counts toward the budget and the ``done`` totals
+    def _fold_usage(self, ctx: AgentContext, stats: RunStats, cfg: LLMConfig,
+                    usage: dict) -> dict:
+        """Fold one side call's usage into the run's accounting — tokens,
+        cost priced like any call, the orchestrator's published spend — and
+        return the ``usage`` event's numeric fields. A call the runtime
+        makes beside the loop (a tool's own model call, the recap of dropped
+        exchanges) then counts toward the budget and the ``done`` totals
         exactly like a loop call, instead of being invisible to both."""
         prompt = _as_int(usage.get("prompt_tokens"))
         completion = _as_int(usage.get("completion_tokens"))
@@ -238,29 +520,29 @@ class AgentRuntime:
             ctx.shared["_runtime_spend"] = {"cost": stats.total_cost,
                                             "tokens": stats.total_tokens}
         return {
-            "type": EventType.USAGE, "source": "tool", "tool": tool_name,
-            "step": stats.last_step,
             "prompt_tokens": prompt, "completion_tokens": completion,
             "cached_tokens": cached, "cache_write_tokens": cache_written,
             "total_tokens": total, "cost": call_cost,
         }
 
-    def _over_budget(self, ctx: AgentContext, stats: RunStats) -> bool:
-        """True when cumulative cost / token accounting has crossed the
-        configured budget caps. Checked after each model call (before any
-        further tool execution) and before the next call — the latter matters
-        when a host seeds ``stats`` with prior-conversation totals to budget
-        across runs.
+    def _side_usage_event(self, ctx: AgentContext, stats: RunStats,
+                          cfg: LLMConfig, tool_name: str, usage: dict) -> Event:
+        """Fold a tool's own model call into the run's accounting and return
+        the ``usage`` event for it: tokens, cost (priced like any call) and
+        the orchestrator's published spend — so a side call (a vision or
+        document analysis) counts toward the budget and the ``done`` totals
+        exactly like a loop call, instead of being invisible to both."""
+        return {
+            "type": EventType.USAGE, "source": "tool", "tool": tool_name,
+            "step": stats.last_step,
+            **self._fold_usage(ctx, stats, cfg, usage),
+        }
 
-        Parallel-delegation visibility: when the context carries in-flight
-        sibling usage (``ctx.shared["_inflight_sub_usage"]``, maintained by
-        lithe.bundles.subagents), a subagent runtime counts its concurrently
-        running siblings' live spend against its own cap — N parallel
-        workers each capped at ``max_cost`` can no longer burn N × max_cost
-        together before any check fires. Completed (sequential) delegations
-        stay outside this check; their spend folds into the run-wide
-        accounting accumulator at delegation end, as before.
-        """
+    def _spend_with_siblings(self, ctx: AgentContext,
+                             stats: RunStats) -> tuple[float, int]:
+        """The run's cost and token spend, plus the live spend of the
+        context's in-flight sibling delegations (``ctx.shared[
+        "_inflight_sub_usage"]``, maintained by lithe.bundles.subagents)."""
         cost = stats.total_cost
         tokens = stats.total_tokens
         inflight = ctx.shared.get("_inflight_sub_usage")
@@ -270,10 +552,46 @@ class AgentRuntime:
                 if slot != me:
                     cost += usage.get("cost", 0.0)
                     tokens += usage.get("tokens", 0)
+        return cost, tokens
+
+    def _over_budget(self, ctx: AgentContext, stats: RunStats) -> bool:
+        """True when cumulative cost / token accounting has crossed the
+        configured budget caps. Checked after each model call (before any
+        further tool execution) and before the next call — the latter matters
+        when a host seeds ``stats`` with prior-conversation totals to budget
+        across runs.
+
+        Parallel-delegation visibility: when the context carries in-flight
+        sibling usage, a subagent runtime counts its concurrently running
+        siblings' live spend against its own cap — N parallel workers each
+        capped at ``max_cost`` can no longer burn N × max_cost together
+        before any check fires. Completed (sequential) delegations stay
+        outside this check; their spend folds into the run-wide accounting
+        accumulator at delegation end, as before.
+        """
+        cost, tokens = self._spend_with_siblings(ctx, stats)
         return (
             (self.max_cost is not None and cost > self.max_cost)
             or (self.max_total_tokens is not None and tokens > self.max_total_tokens)
         )
+
+    def _exceeded_budget(self, ctx: AgentContext, stats: RunStats,
+                         size_state: dict) -> RunBudget | None:
+        """Which run budget the run has crossed — ``"cost"``, ``"tokens"`` or
+        ``"duration"`` — or ``None`` when none has. Checked where
+        :meth:`_over_budget` always was (the step's start, and after the
+        model call before its tools run); the time budget is the run's
+        deadline (``size_state["deadline"]``, set when the run starts)
+        against the clock."""
+        cost, tokens = self._spend_with_siblings(ctx, stats)
+        if self.max_cost is not None and cost > self.max_cost:
+            return "cost"
+        if self.max_total_tokens is not None and tokens > self.max_total_tokens:
+            return "tokens"
+        deadline = size_state.get("deadline")
+        if deadline is not None and time.perf_counter() > deadline:
+            return "duration"
+        return None
 
     def _effective_char_budget(self, cfg: LLMConfig, size_state: dict) -> int | None:
         """Char budget for mid-run trimming, token-calibrated when possible.
@@ -329,6 +647,18 @@ class AgentRuntime:
                                  "tool_calls": None})
         return await self._emit(ctx, {"type": EventType.ASSISTANT, "text": text})
 
+    async def _budget_cut(self, ctx: AgentContext, messages: list[dict],
+                          size_state: dict, stats: RunStats,
+                          crossed: RunBudget) -> list[Event]:
+        """End the run on the budget ``crossed`` before any model call of
+        this step: the notice for that budget becomes the final text (and
+        is recorded like any final answer). Returns the events to yield."""
+        stats.status = "budget_exceeded"
+        stats.budget = crossed
+        stats.final_text = _budget_notice(crossed)
+        return [await self._synth_end(ctx, messages, size_state,
+                                      stats.final_text)]
+
     async def _emit(self, ctx: AgentContext, event: Event) -> Event:
         """Publish to sinks and return the event for the caller to yield.
 
@@ -364,6 +694,11 @@ class AgentRuntime:
         # perf_counter everywhere a span is measured: on Windows monotonic()
         # ticks every ~15 ms, so a short run's duration rounded to 0.0.
         started = time.perf_counter()
+        if ctx.subagent is None:
+            # The run's start, published for the delegation engine: a
+            # delegation's time budget is what is left of the run's
+            # (SubagentEngine._remaining_time), measured from here.
+            ctx.shared["_runtime_started"] = started
         try:
             async with contextlib.aclosing(self._run_steps(
                     ctx, messages, tools_spec, stats=stats, stop=stop,
@@ -394,6 +729,7 @@ class AgentRuntime:
             # the worker on its first check).
             ctx.shared.pop("_runtime_stop", None)
             ctx.shared.pop("_runtime_inbox", None)
+            ctx.shared.pop("_runtime_started", None)
 
     def _overflow_budget(self, overflow: tuple[int | None, int | None],
                          size_state: dict) -> int:
@@ -410,29 +746,330 @@ class AgentRuntime:
             return int(limit * min(max(threshold, 0.1), 0.9) * cpt)
         return int(size_state["chars"]) // 2
 
-    async def _trim_for_overflow(self, ctx: AgentContext, messages: list[dict],
-                                 size_state: dict, step: int,
-                                 overflow: tuple[int | None, int | None]) -> Event:
-        """Shrink the live context after the gateway refused its size (old
-        tool outputs first, whole old exchanges if need be — pairing stays
-        valid, see :func:`~lithe.windowing._trim_context`), and say so.
+    async def _before_call(
+        self, ctx: AgentContext, *, purpose: str, step: int, cfg: LLMConfig,
+        messages: list[dict], tools: list[dict] | None, tool_choice: Any,
+        session_id: str | None,
+    ) -> tuple[ModelCall, dict[str, Any]]:
+        """What goes to the transport for one model call, after the
+        before-hook: the :class:`ModelCall` the hook was shown (updated to
+        what it sent back) and the transport's keyword arguments.
+
+        ``session_id``, ``attempts`` and the other keys of the call that
+        are the config's, not the hook's, are read off ``cfg`` here once,
+        so every call the runtime makes is built the same way.
+        """
+        stream = purpose == "loop" and cfg.stream
+        call: ModelCall = {
+            "purpose": purpose, "step": step, "model": cfg.model,
+            "stream": stream, "messages": messages, "tools": tools,
+            "tool_choice": tool_choice, "max_tokens": cfg.max_tokens,
+            "temperature": cfg.temperature,
+            "reasoning_effort": cfg.reasoning_effort, "extra_body": cfg.extra_body,
+        }
+        req: dict[str, Any] = {
+            "base_url": cfg.base_url, "api_key": cfg.api_key, "model": cfg.model,
+            "messages": messages,
+            "attempts": cfg.attempts, "sleep_429": cfg.sleep_429,
+            "sleep_err": cfg.sleep_err, "extra_body": cfg.extra_body,
+            "extra_headers": cfg.default_headers, "session_id": session_id,
+            "protocol": cfg.protocol,
+        }
+        if purpose == "loop":
+            # What only a step's call carries: the tools, the sampling and
+            # the reasoning pass-back. A call beside the loop sends none of
+            # them, not even as None — that is how a test's stand-in tells
+            # a recap from a forced toolless wrap-up, which sends None.
+            req.update({
+                "tools": tools, "tool_choice": tool_choice,
+                "max_tokens": cfg.max_tokens, "temperature": cfg.temperature,
+                "include_reasoning": cfg.reasoning_replay,
+                "reasoning_scope": cfg.reasoning_scope,
+                "reasoning_effort": cfg.reasoning_effort,
+            })
+        if self.before_model_call is not None:
+            overrides = await self.before_model_call(ctx, call)
+            if overrides is not None:
+                if not isinstance(overrides, dict):
+                    raise TypeError(
+                        "before_model_call must return None or a dict, got "
+                        f"{type(overrides).__name__}")
+                outside = sorted(set(overrides) - _CALL_OVERRIDES)
+                if outside:
+                    raise ValueError(
+                        "before_model_call may override only "
+                        f"{sorted(_CALL_OVERRIDES)}, got {outside}")
+                call = cast(ModelCall, {**call, **overrides})
+                req.update(overrides)
+        return call, req
+
+    async def _after_call(self, ctx: AgentContext, call: ModelCall,
+                          result: dict) -> dict:
+        """The transport's result of one model call, after the after-hook:
+        the hook's replacement when it sent one, the result otherwise."""
+        if self.after_model_call is None:
+            return result
+        replaced = await self.after_model_call(ctx, call, result)
+        if replaced is None:
+            return result
+        if not isinstance(replaced, dict):
+            raise TypeError(
+                "after_model_call must return None or a result dict, got "
+                f"{type(replaced).__name__}")
+        return replaced
+
+    async def _side_call(
+        self, ctx: AgentContext, *, purpose: str, step: int, cfg: LLMConfig,
+        transport: LLMTransport, client: Any, session_id: str | None,
+        messages: list[dict],
+    ) -> dict:
+        """One model call beside the loop — the recap of dropped exchanges,
+        a structured answer — through the same hooks a step's call passes
+        and the same transport contract, with no tools offered. The caller
+        accounts for its usage."""
+        call, req = await self._before_call(
+            ctx, purpose=purpose, step=step, cfg=cfg, messages=messages,
+            tools=None, tool_choice=None, session_id=session_id)
+        result = await transport.complete(client, **req)
+        return await self._after_call(ctx, call, result)
+
+    def _failover(self, active: dict, exc: BaseException) -> str | None:
+        """Move a run to the next endpoint of its fallback chain when
+        *exc* is one this runtime falls back on, and return the moved-to
+        model's name; ``None`` when the call was not such a failure or no
+        endpoint is left, and the run keeps the one it has.
+
+        ``active`` is the run's place in the chain (``_run_steps``): the
+        config and transport in use, and the index of them. The move is
+        for the rest of the run — the index only ever grows — so a primary
+        that is down is not asked again at every step, each time at the
+        cost of its latency.
+        """
+        if not self._falls_back(exc):
+            return None
+        index: int = active["index"] + 1
+        if index >= len(self._chain):
+            return None
+        cfg, transport = self._chain[index]
+        active["index"] = index
+        active["cfg"], active["transport"] = cfg, transport
+        moved: str = cfg.model
+        return moved
+
+    def _falls_back(self, exc: BaseException) -> bool:
+        """Whether a failed call may be made on the next endpoint: an HTTP
+        status in the fallback set, or the connection itself failing or
+        timing out. Anything else — a 400, a refused key, a hook's own
+        error — is the request's or the host's, and the next endpoint
+        would answer it the same."""
+        if isinstance(exc, httpx.HTTPStatusError):
+            return exc.response.status_code in self.fallback_on
+        return isinstance(exc, (httpx.TransportError, httpx.TimeoutException))
+
+    def _moved(self, active: dict, client: Any, stats: RunStats) -> LLMConfig:
+        """The config of the endpoint a run was just moved to, with what
+        follows a move applied: the run reports that endpoint's context
+        window, and the HTTP client takes its timeout where the runtime
+        owns the client (a host's own keeps the one its host set). Every
+        move is on the record (``stats.fallbacks``)."""
+        cfg: LLMConfig = active["cfg"]
+        stats.context_window = cfg.context_window
+        if active["owns_client"] and client is not None:
+            client.timeout = cfg.timeout
+        stats.fallbacks.append(cfg.model)
+        return cfg
+
+    async def ask_structured(
+        self, ctx: AgentContext, task: str, schema: Any, *,
+        system: str | None = None, repairs: int = 1,
+        stats: RunStats | None = None,
+    ) -> StructuredAnswer:
+        """Ask for one answer of the shape ``schema`` describes — outside
+        the tool loop, no tools offered.
+
+        ``schema`` is JSON Schema of any shape (an object, an array, a
+        scalar). It is put in the prompt and the answer is read and
+        checked here on every frontend alike (``_STRUCTURED_HEAD`` says why
+        not on the wire): the tool-argument check, nested values included.
+        An answer that is not JSON or fails the check is asked for again,
+        up to ``repairs`` times, each time told what was wrong with the
+        last one; ``StructuredAnswer`` says what came of it. A call cut
+        short by the output limit is not retried for that reason alone.
+
+        Each call spends tokens like any call: its usage is folded into
+        ``stats`` (the run's, when the host passes it) and announced to the
+        runtime's sinks in a ``usage`` event with ``source="structured"``.
+        The call passes the before- and after-hooks like a step's own, with
+        ``purpose="structured"``, and is made on the host's primary
+        endpoint. A hook that raises raises here.
+        """
+        cfg = self.llm_config
+        stats = stats if stats is not None else RunStats()
+        if self.http_client is not None:
+            return await self._ask_structured(
+                ctx, self.http_client, cfg, task, schema, system, repairs, stats)
+        async with httpx.AsyncClient(timeout=cfg.timeout) as client:
+            return await self._ask_structured(
+                ctx, client, cfg, task, schema, system, repairs, stats)
+
+    async def _ask_structured(
+        self, ctx: AgentContext, client: Any, cfg: LLMConfig, task: str,
+        schema: Any, system: str | None, repairs: int, stats: RunStats,
+    ) -> StructuredAnswer:
+        head = (f"{system}\n\n" if system else "") + _STRUCTURED_HEAD \
+            + json.dumps(schema, ensure_ascii=False)
+        messages: list[dict] = [{"role": "system", "content": head},
+                                {"role": "user", "content": task}]
+        session_id = cfg.session_id or ctx.run_id or None
+        answer = StructuredAnswer()
+        # Outside a run the context has no event counter yet; one made
+        # here goes with the call, as a run's goes with the run.
+        fresh = id(ctx) not in self._seqs
+        try:
+            for attempt in range(max(0, repairs) + 1):
+                result = await self._side_call(
+                    ctx, purpose="structured", step=stats.last_step, cfg=cfg,
+                    transport=self.transport, client=client,
+                    session_id=session_id, messages=messages)
+                usage = norm_usage(result.get("usage") or {})
+                if _as_int(usage.get("total_tokens")):
+                    await self._emit(ctx, {
+                        "type": EventType.USAGE, "source": "structured",
+                        "step": stats.last_step,
+                        **self._fold_usage(ctx, stats, cfg, usage)})
+                raw = str(result.get("content") or "")
+                answer.raw, answer.repairs = raw, attempt
+                data, problem = _parse_json_value(raw)
+                if problem is None:
+                    problem = _check_schema(data, schema)
+                if problem is None:
+                    answer.data, answer.ok = data, True
+                    return answer
+                answer.error = problem[:_ERROR_DETAIL_CAP]
+                if attempt >= repairs:
+                    break
+                messages = messages + [
+                    {"role": "assistant", "content": raw},
+                    {"role": "user", "content": _STRUCTURED_REPAIR.format(
+                        problem=problem)}]
+        finally:
+            if fresh:
+                self._seqs.pop(id(ctx), None)
+        return answer
+
+    async def _model_recap(self, ctx: AgentContext, cfg: LLMConfig,
+                           stats: RunStats, transport: LLMTransport,
+                           client: Any, session_id: str | None,
+                           transcript: str) -> tuple[str, list[Event]]:
+        """``summarizer="model"``: the run's own model writes the recap. One
+        call through the transport every loop call of this run takes, with
+        nothing only a loop needs (tools, streaming, reasoning and its
+        replay, the output limit) — the shape of a perception call. Its
+        usage is folded into the run's accounting and announced like a
+        tool's side call, under ``source="compaction"``."""
+        result = await self._side_call(
+            ctx, purpose="compaction", step=stats.last_step, cfg=cfg,
+            transport=transport, client=client, session_id=session_id,
+            messages=[{"role": "system", "content": _SUMMARIZE_PROMPT},
+                      {"role": "user", "content": transcript}])
+        events: list[Event] = []
+        usage = norm_usage(result.get("usage") or {})
+        if _as_int(usage.get("total_tokens")):
+            events.append(await self._emit(ctx, {
+                "type": EventType.USAGE, "source": "compaction",
+                "step": stats.last_step,
+                **self._fold_usage(ctx, stats, cfg, usage)}))
+        return str(result.get("content") or ""), events
+
+    async def _summarize(self, ctx: AgentContext, cfg: LLMConfig,
+                         stats: RunStats, transport: LLMTransport,
+                         client: Any, session_id: str | None,
+                         dropped: list[dict]) -> tuple[str | None, list[Event]]:
+        """The recap that takes the omission note's place for ``dropped``,
+        under its head — or ``None`` to keep the note: no summarizer is set,
+        or the one that is failed or answered nothing. Second, the events
+        to yield first (the recap call's usage). The trim itself is already
+        committed, so a summarizer that fails never costs the run more than
+        the note it would have had."""
+        if self.summarizer is None or not dropped:
+            return None, []
+        transcript = _transcript(dropped)
+        events: list[Event] = []
+        text: str | None
+        try:
+            if self.summarizer == "model":
+                text, events = await self._model_recap(
+                    ctx, cfg, stats, transport, client, session_id, transcript)
+            else:
+                text = await self.summarizer(ctx, transcript)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("dropped-exchange summarizer failed "
+                        "(omission note kept): %s", exc)
+            return None, events
+        text = (text or "").strip()
+        if not text:
+            return None, events
+        return f"{_RECAP_HEAD}\n{_clip(text, _RECAP_CAP)}", events
+
+    async def _trim_live_context(
+        self, ctx: AgentContext, messages: list[dict], size_state: dict,
+        stats: RunStats, step: int, budget: int, *,         reason: str,
+        client: Any = None, session_id: str | None = None,
+        overflow: tuple[int | None, int | None] | None = None,
+        cfg: LLMConfig | None = None, transport: LLMTransport | None = None,
+    ) -> list[Event]:
+        """Shrink the live context to ``budget`` chars — old tool outputs
+        first, whole old exchanges if need be, the pairing staying valid
+        (:func:`~lithe.windowing._trim_context`) — have the dropped
+        exchanges recapped when a ``summarizer`` is set, and say so.
         Dropped turns stay recorded with the sinks; only the model's view
         of them shrinks. The rewrite also ends the prompt-cache prefix at
-        the first changed block: a cost of recovering, not a choice."""
+        the first changed block: a cost of recovering, not a choice.
+
+        Returns the events to yield: the recap call's usage first (when a
+        recap was asked for), then ``context_trimmed`` — naming the reason
+        (``budget``: the trim before a call; ``overflow``: the recovery
+        after the gateway refused the request), what went, and how many
+        whole exchanges. A ``budget`` trim that changed nothing announces
+        nothing; an ``overflow`` recovery always does, even when nothing
+        could be shed."""
         before = size_state["chars"]
-        size_state["chars"] = _trim_context(
-            messages, budget=self._overflow_budget(overflow, size_state))
-        sent, limit = overflow
-        log.warning(
-            "context window exceeded on step %d (sent=%s limit=%s tokens); "
-            "trimmed %d -> %d chars and retrying once",
-            step, sent, limit, before, size_state["chars"])
-        return await self._emit(ctx, {
-            "type": EventType.CONTEXT_TRIMMED, "step": step, "reason": "overflow",
+        dropped: list[dict] = []
+        size_state["chars"] = _trim_context(messages, budget=budget,
+                                            dropped=dropped)
+        if reason == "budget" and size_state["chars"] >= before:
+            return []
+        if dropped:
+            # The endpoint in use when the trim comes — the run may have
+            # moved to a fallback since it started.
+            recap, events = await self._summarize(
+                ctx, cfg if cfg is not None else self.llm_config, stats,
+                transport if transport is not None else self.transport,
+                client, session_id, dropped)
+            if recap is not None:
+                size_state["chars"] = _replace_omission_note(messages, recap)
+        else:
+            recap, events = None, []
+        event: Event = {
+            "type": EventType.CONTEXT_TRIMMED, "step": step, "reason": reason,
             "removed_chars": before - size_state["chars"],
             "context_chars": size_state["chars"],
-            "sent_tokens": sent, "limit_tokens": limit,
-        })
+            "dropped_exchanges": sum(
+                1 for m in dropped if m.get("role") == "assistant"
+                and m.get("tool_calls")),
+        }
+        if recap is not None:
+            event["summarized"] = True
+        if overflow is not None:
+            sent, limit = overflow
+            log.warning(
+                "context window exceeded on step %d (sent=%s limit=%s tokens); "
+                "trimmed %d -> %d chars and retrying once",
+                step, sent, limit, before, size_state["chars"])
+            event["sent_tokens"] = sent
+            event["limit_tokens"] = limit
+        events.append(await self._emit(ctx, event))
+        return events
 
     async def _run_steps(
         self,
@@ -480,6 +1117,13 @@ class AgentRuntime:
         stats.context_window = cfg.context_window
         started = time.perf_counter()
         self._seqs[id(ctx)] = itertools.count()
+        # Where the run is on the host's chain of endpoints (see _failover):
+        # the config and transport in use, the index of them, and whether
+        # the runtime owns the HTTP client (a fallback's timeout is then
+        # the client's; a host's client keeps the timeout its host set).
+        active: dict[str, Any] = {
+            "cfg": cfg, "transport": self.transport, "index": 0,
+            "owns_client": self.http_client is None}
         # Publish the stop handle into the run's shared state so derived
         # runtimes (subagents) can propagate cancellation. Always set (even
         # to None) so a reused context never inherits a previous run's handle.
@@ -492,10 +1136,14 @@ class AgentRuntime:
             yield await self._emit(ctx, {"type": EventType.RUN_START,
                                          "run_id": ctx.run_id,
                                          "model": cfg.model,
-                                         "max_steps": self.max_steps})
+                                         "max_steps": self.max_steps,
+                                         "events_version": EVENTS_VERSION})
         # Running conversation size (chars), maintained incrementally so the
         # per-step context-fullness report doesn't rescan/serialize everything.
-        size_state = {"chars": _context_size(messages)}
+        # The time budget's deadline rides here too (None: no such budget).
+        size_state: dict = {"chars": _context_size(messages)}
+        if self.max_duration is not None:
+            size_state["deadline"] = time.perf_counter() + self.max_duration
         # Per-run identical-repeat state, feeding the stuck-model nudge:
         # ``counts`` maps (tool name, canonical args) → (invocations, epoch);
         # ``epoch`` bumps whenever a WRITE/META tool dispatches, which resets
@@ -513,14 +1161,14 @@ class AgentRuntime:
                     == httpx.Timeout(5.0)):
                 self.http_client.timeout = cfg.timeout
             async for event in self._drive(ctx, messages, tools_spec,
-                                           self.http_client, cfg, stats,
+                                           self.http_client, active, stats,
                                            size_state, repeat_state, stop,
                                            inbox):
                 yield event
         else:
             async with httpx.AsyncClient(timeout=cfg.timeout) as client:
                 async for event in self._drive(ctx, messages, tools_spec,
-                                               client, cfg, stats,
+                                               client, active, stats,
                                                size_state, repeat_state, stop,
                                                inbox):
                     yield event
@@ -535,11 +1183,20 @@ class AgentRuntime:
 
     async def _drive(
         self, ctx: AgentContext, messages: list[dict], tools_spec: list[dict],
-        client: httpx.AsyncClient, cfg: LLMConfig, stats: RunStats,
+        client: httpx.AsyncClient, active: dict, stats: RunStats,
         size_state: dict, repeat_state: dict, stop=None, inbox=None,
     ) -> AsyncIterator[Event]:
-        """The step loop over an established HTTP client (see :meth:`run`)."""
-        for step in range(1, self.max_steps + 1):
+        """The step loop over an established HTTP client (see :meth:`run`).
+        ``active`` is the run's place on the endpoint chain (``_run_steps``).
+
+        ``max_steps=None`` is no cap: the loop is left only by a step that
+        finishes the run (the model's answer, an error, the stop handle, a
+        budget), so the forced wrap-up below never comes and ``stats.status``
+        is never ``max_steps``.
+        """
+        for step in itertools.count(1):
+            if self.max_steps is not None and step > self.max_steps:
+                break
             stats.last_step = step
             # The last step of a multi-step budget is a forced wrap-up:
             # tools are withheld (tool_choice="none") so the model must
@@ -547,7 +1204,8 @@ class AgentRuntime:
             # it cannot finish. Single-step budgets (max_steps=1) behave
             # like a normal call — withholding tools there would mean the
             # host's tools never work at all.
-            wrap_up = step == self.max_steps and step > 1
+            wrap_up = (self.max_steps is not None
+                       and step == self.max_steps and step > 1)
             if wrap_up:
                 stats.status = "max_steps"  # honest marker; errors overwrite
             state: dict = {"finished": False}
@@ -555,7 +1213,7 @@ class AgentRuntime:
             # step generator is closed deterministically instead of waiting
             # for the GC's asyncgen finalizer.
             async with contextlib.aclosing(self._loop_step(
-                    ctx, messages, tools_spec, client, cfg, stats, step,
+                    ctx, messages, tools_spec, client, active, stats, step,
                     state, size_state, repeat_state, stop, wrap_up=wrap_up,
                     inbox=inbox)) as step_stream:
                 async for event in step_stream:
@@ -568,7 +1226,7 @@ class AgentRuntime:
 
     async def _loop_step(
         self, ctx: AgentContext, messages: list[dict], tools_spec: list[dict],
-        client: httpx.AsyncClient, cfg: LLMConfig, stats: RunStats, step: int,
+        client: httpx.AsyncClient, active: dict, stats: RunStats, step: int,
         state: dict, size_state: dict, repeat_state: dict, stop=None,
         wrap_up: bool = False, inbox=None,
     ) -> AsyncGenerator[Event, None]:
@@ -583,23 +1241,28 @@ class AgentRuntime:
         summary of a run that exhausted its step budget. Mutates ``messages``
         and ``stats``. A model call the gateway rejects for exceeding the
         context window gets one trim-and-retry (``context_trimmed`` event,
-        then the call again over the shortened context).
+        then the call again over the shortened context); one that fails on
+        an endpoint the runtime falls back for is made again at the next of
+        the chain (``active``, see :meth:`_failover`).
         """
+        # The endpoint this step starts on; a failover below moves it.
+        cfg: LLMConfig = active["cfg"]
         if _stop_triggered(stop):
             stats.status = "cancelled"
             state["finished"] = True
             yield await self._emit(ctx, {"type": EventType.CANCELLED, "step": step})
             return
-        if self._over_budget(ctx, stats):
-            # Budget guard before spending another model call. Unreachable in
-            # the normal loop (the post-call guard below cuts first), but real
-            # for a host seeding `stats` with prior-conversation totals to
-            # budget across runs.
-            stats.status = "budget_exceeded"
-            stats.final_text = _BUDGET_FALLBACK
+        crossed = self._exceeded_budget(ctx, stats, size_state)
+        if crossed:
+            # Budget guard before spending another model call. For cost and
+            # tokens the post-call guard below cuts first, so this one is for
+            # a host seeding `stats` with prior-conversation totals to budget
+            # across runs; the time budget can also run out under a slow tool
+            # round, which this guard catches before another call.
             state["finished"] = True
-            yield await self._synth_end(ctx, messages, size_state,
-                                        stats.final_text)
+            for event in await self._budget_cut(ctx, messages, size_state,
+                                                stats, crossed):
+                yield event
             return
         yield await self._emit(ctx, {"type": EventType.STEP, "step": step})
 
@@ -620,9 +1283,17 @@ class AgentRuntime:
                     ctx, {"type": EventType.USER_INJECTED, "step": step,
                           "text": text})
 
+        # The conversation identifier a frontend may put on the wire (an
+        # endpoint that keys its prompt cache by session keeps its cache
+        # hits from one value across a run's steps): the host's, else this
+        # run's id — every step of one run shares one value with zero host
+        # setup. What it is used for, if anything, is the frontend's
+        # decision; the runtime only carries it.
+        session_id = cfg.session_id or ctx.run_id or None
+
         if self.context_budget is not None or (
                 self.context_token_threshold and cfg.context_window):
-            # Safety valve for long runs: without it a 35-step run of fat tool
+            # Safety valve for long runs: without it a long run of fat tool
             # results grows past the model's context window mid-run and the
             # API hard-fails the run. Old tool outputs shrink head+tail; the
             # structure (tool_call ↔ tool_result pairing) stays valid. The
@@ -633,7 +1304,21 @@ class AgentRuntime:
             # overflowing the window.
             budget = self._effective_char_budget(cfg, size_state)
             if budget is not None:
-                size_state["chars"] = _trim_context(messages, budget=budget)
+                for event in await self._trim_live_context(
+                        ctx, messages, size_state, stats, step, budget,
+                        reason="budget", client=client,
+                        session_id=session_id, cfg=cfg,
+                        transport=active["transport"]):
+                    yield event
+                # A recap is a model call like any other: when it used up a
+                # budget, this step's own call is the one not to make.
+                crossed = self._exceeded_budget(ctx, stats, size_state)
+                if crossed:
+                    state["finished"] = True
+                    for event in await self._budget_cut(
+                            ctx, messages, size_state, stats, crossed):
+                        yield event
+                    return
                 if (size_state["chars"] > budget
                         and not size_state.get("over_budget_logged")):
                     size_state["over_budget_logged"] = True
@@ -655,40 +1340,28 @@ class AgentRuntime:
         # prior turn's history, to a write tool in a read-only run used to be
         # dispatched all the same.
         advertised = _advertised_names(eff_tools)
-        # The conversation identifier a frontend may put on the wire (an
-        # endpoint that keys its prompt cache by session keeps its cache
-        # hits from one value across a run's steps): the host's, else this
-        # run's id — every step of one run shares one value with zero host
-        # setup. What it is used for, if anything, is the frontend's
-        # decision; the runtime only carries it.
-        session_id = cfg.session_id or ctx.run_id or None
-        # Two retries, each available once per step: an empty response (no
-        # text, no tool calls — a transient gateway hiccup that previously
-        # ended the run "successfully" with an empty final answer), and a
+        # Retries, each available once per step: an empty response (no text,
+        # no tool calls — a transient gateway hiccup that previously ended
+        # the run "successfully" with an empty final answer), a
         # context-window rejection (the live context is trimmed, then the
         # call is resent — previously the run just failed, whatever the
-        # trim policy could have saved).
+        # trim policy could have saved), and a failover to each next
+        # endpoint of the chain.
         overflow_retried = False
-        for _attempt in range(3):
+        for _attempt in range(3 + len(self._chain) - 1):
             result = None
             call_t0 = time.perf_counter()
             ttft_ms: int | None = None  # first streamed delta of this call
+            call: ModelCall
             try:
-                stream_fn = getattr(self.transport, "complete_stream", None)
-                if cfg.stream and stream_fn is not None:
-                    stream = stream_fn(
-                        client, base_url=cfg.base_url, api_key=cfg.api_key,
-                        model=cfg.model, messages=messages,
-                        tools=eff_tools, tool_choice=tool_choice,
-                        max_tokens=cfg.max_tokens, temperature=cfg.temperature,
-                        attempts=cfg.attempts, sleep_429=cfg.sleep_429,
-                        sleep_err=cfg.sleep_err,
-                        include_reasoning=cfg.reasoning_replay,
-                        reasoning_scope=cfg.reasoning_scope,
-                        reasoning_effort=cfg.reasoning_effort,
-                        extra_body=cfg.extra_body,
-                        extra_headers=cfg.default_headers,
-                        session_id=session_id, protocol=cfg.protocol)
+                # What goes to the transport, through the before-hook.
+                call, req = await self._before_call(
+                    ctx, purpose="loop", step=step, cfg=cfg, messages=messages,
+                    tools=eff_tools, tool_choice=tool_choice,
+                    session_id=session_id)
+                stream_fn = getattr(active["transport"], "complete_stream", None)
+                if call["stream"] and stream_fn is not None:
+                    stream = stream_fn(client, **req)
                     # aclosing: a cancellation (or a mid-stream failure) must
                     # close the transport stream — and drop the underlying
                     # HTTP response — instead of leaving it to the GC.
@@ -721,28 +1394,30 @@ class AgentRuntime:
                             elif "result" in part:
                                 result = part["result"]
                 else:
-                    result = await self.transport.complete(
-                        client, base_url=cfg.base_url, api_key=cfg.api_key,
-                        model=cfg.model, messages=messages,
-                        tools=eff_tools, tool_choice=tool_choice,
-                        max_tokens=cfg.max_tokens, temperature=cfg.temperature,
-                        attempts=cfg.attempts, sleep_429=cfg.sleep_429,
-                        sleep_err=cfg.sleep_err,
-                        include_reasoning=cfg.reasoning_replay,
-                        reasoning_scope=cfg.reasoning_scope,
-                        reasoning_effort=cfg.reasoning_effort,
-                        extra_body=cfg.extra_body,
-                        extra_headers=cfg.default_headers,
-                        session_id=session_id,
-                        protocol=cfg.protocol,
-                    )
+                    result = await active["transport"].complete(client, **req)
+                if result is not None:
+                    # What came back, through the after-hook.
+                    result = await self._after_call(ctx, call, result)
             except httpx.HTTPStatusError as exc:
                 overflow = None if overflow_retried else _context_overflow(exc)
                 if overflow is not None:
                     overflow_retried = True
-                    yield await self._trim_for_overflow(
-                        ctx, messages, size_state, step, overflow)
+                    for event in await self._trim_live_context(
+                            ctx, messages, size_state, stats, step,
+                            self._overflow_budget(overflow, size_state),
+                            reason="overflow", client=client,
+                            session_id=session_id, overflow=overflow,
+                            cfg=cfg, transport=active["transport"]):
+                        yield event
                     ctx_chars = size_state["chars"]
+                    continue
+                moved = self._failover(active, exc)
+                if moved is not None:
+                    yield await self._emit(ctx, {
+                        "type": EventType.MODEL_FALLBACK, "step": step,
+                        "model": moved, "previous": cfg.model,
+                        "error": _exc_detail(exc)})
+                    cfg = self._moved(active, client, stats)
                     continue
                 log.warning("agent model error: %s", exc)
                 message = f"模型请求失败（{exc.response.status_code}）"
@@ -765,6 +1440,14 @@ class AgentRuntime:
                 state["finished"] = True
                 return
             except Exception as exc:  # noqa: BLE001
+                moved = self._failover(active, exc)
+                if moved is not None:
+                    yield await self._emit(ctx, {
+                        "type": EventType.MODEL_FALLBACK, "step": step,
+                        "model": moved, "previous": cfg.model,
+                        "error": _exc_detail(exc)})
+                    cfg = self._moved(active, client, stats)
+                    continue
                 log.warning("agent model error: %s", exc)
                 # The exception detail rides the event and stats (not just
                 # the log): a transient gateway / network failure is the
@@ -914,14 +1597,17 @@ class AgentRuntime:
             state["finished"] = True
             return
 
-        if self._over_budget(ctx, stats):
-            # The call that just accounted crossed the budget: execute no
-            # further tool calls (their results would only buy another model
-            # call we refuse to make). The run ends with the model's own text
-            # or the budget notice; its unanswered tool_calls reconcile in
-            # memory replay exactly like a cancellation's.
+        crossed = self._exceeded_budget(ctx, stats, size_state)
+        if crossed:
+            # The call that just accounted crossed the budget (or ran past
+            # the time budget's deadline): execute no further tool calls
+            # (their results would only buy another model call we refuse to
+            # make). The run ends with the model's own text or the budget
+            # notice; its unanswered tool_calls reconcile in memory replay
+            # exactly like a cancellation's.
             stats.status = "budget_exceeded"
-            stats.final_text = content or _BUDGET_FALLBACK
+            stats.budget = crossed
+            stats.final_text = content or _budget_notice(crossed)
             if not content:
                 yield await self._synth_end(ctx, messages, size_state,
                                             stats.final_text)

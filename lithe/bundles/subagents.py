@@ -26,6 +26,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import uuid
 from dataclasses import dataclass, field, replace
 from typing import Any, cast
@@ -38,6 +39,7 @@ from lithe import (
 from lithe.modes import categories_for
 from lithe.bundles.host import AgentHost, StoreSink, llm_config_for_run
 from lithe.bundles.store.protocol import StoredMessage, action_to_row
+from lithe.runtime.config import RunBudget
 
 log = logging.getLogger("lithe.subagents")
 
@@ -330,9 +332,15 @@ class SubagentEngine:
         # while the ``done`` event reported a number above the configured
         # budget.
         max_cost, max_tokens = self._remaining_budget(parent_ctx)
-        if (max_cost is not None and max_cost <= 0) or (
-                max_tokens is not None and max_tokens <= 0):
+        max_duration = self._remaining_time(parent_ctx)
+        left_by_budget: tuple[tuple[RunBudget, float | None], ...] = (
+            ("cost", max_cost), ("tokens", max_tokens), ("duration", max_duration))
+        exhausted: RunBudget | None = next(
+            (name for name, left in left_by_budget if left is not None and left <= 0),
+            None)
+        if exhausted is not None:
             stats.status = "budget_exceeded"
+            stats.budget = exhausted
             stats.error = "the run's budget was exhausted before this delegation started"
             return stats, []
         # ``_llm_for`` carries the host config's own session id over
@@ -347,10 +355,25 @@ class SubagentEngine:
                                max_steps=steps,
                                context_budget=self.host.context_budget,
                                strict_records=self.host.strict_records,
-                               max_cost=max_cost,
-                               max_total_tokens=max_tokens,
-                               repeat_call_limit=self.host.repeat_call_limit,
-                               http_client=self.host.http_client)
+                                max_cost=max_cost,
+                                max_total_tokens=max_tokens,
+                                max_duration=max_duration,
+                                repeat_call_limit=self.host.repeat_call_limit,
+                                http_client=self.host.http_client,
+                                # the host's recap writer, for a worker's
+                                # own context (None on a host-like object
+                                # from before it existed)
+                                summarizer=getattr(self.host, "summarizer", None),
+                                # the host's hooks and fallback endpoints,
+                                # read the same way off a host-like object
+                                # from before they existed
+                                before_model_call=getattr(
+                                    self.host, "before_model_call", None),
+                                after_model_call=getattr(
+                                    self.host, "after_model_call", None),
+                                fallbacks=getattr(self.host, "fallbacks", None),
+                                fallback_on=getattr(
+                                    self.host, "fallback_on", None))
         # Cancellation propagates: the orchestrator's stop handle was stashed
         # in the run's shared state by AgentRuntime.run, so a user cancelling
         # the parent run also ends this subagent's loop (between its model
@@ -442,6 +465,22 @@ class SubagentEngine:
         cap_cost, cap_tokens = self.host.max_cost, self.host.max_total_tokens
         return (None if cap_cost is None else cap_cost - spent_cost,
                 None if cap_tokens is None else cap_tokens - spent_tokens)
+
+    def _remaining_time(self, parent_ctx: AgentContext) -> float | None:
+        """What of the host's time cap (``max_duration``) is left for a
+        delegation starting now: the cap minus the run's wall-clock time so
+        far, counted from the start the orchestrator's runtime published on
+        the run's shared state (``shared["_runtime_started"]``). ``None``
+        when the host set no cap — or is a host-like object from before the
+        cap existed; the whole cap when no orchestrator run is in flight (a
+        direct ``engine.run`` caller)."""
+        cap = getattr(self.host, "max_duration", None)
+        if cap is None:
+            return None
+        started = parent_ctx.shared.get("_runtime_started")
+        if started is None:
+            return float(cap)
+        return float(cap) - (time.perf_counter() - float(started))
 
     def summarize(self, spec: SubagentSpec, stats: RunStats, sub_actions: list) -> str:
         if stats.status == "failed":

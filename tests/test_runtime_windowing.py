@@ -1,12 +1,15 @@
 """Mid-run context windowing: shrinking old tool outputs under a character
 budget, escalating to dropping whole old exchanges under an omission note
-(pairing always valid, system/user never dropped), token-calibrated budgets
+(pairing always valid, system/user never dropped), the trim announcing
+itself, an optional recap of what a drop removed, token-calibrated budgets
 from measured chars/token ratios, message size accounting, and the
 trim-and-retry when the gateway rejects the request for exceeding the
 context window."""
 from __future__ import annotations
 
 import httpx
+
+import pytest
 
 from lithe import (
     AgentContext, AgentRuntime, LLMConfig, RunStats, ToolCategory,
@@ -236,6 +239,357 @@ async def test_context_escalation_drop_reaches_model_context():
     # 最早的一轮确实从后续上下文中消失了
     dropped = transport.snapshots[-1]
     assert not any(m.get("tool_call_id") == "c1" for m in dropped)
+
+
+# --- the trim says so -----------------------------------------------------------
+
+
+async def test_budget_trim_is_announced():
+    """预算触发的压缩发出 ``context_trimmed``（reason=budget）。以前只有网关拒收后的
+    补救才发：模型的上下文悄悄变小，宿主和前端无从得知。"""
+    async def big_echo(ctx, args):
+        return ToolResult(True, "echoed", "x" * 3000)
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), big_echo)
+    rt = AgentRuntime(
+        reg, LLMConfig(model="m", base_url="x", api_key="k",
+                       transport=FakeTransport([
+                           resp(tool_calls=[tc(cid="c1")]),
+                           resp(tool_calls=[tc(cid="c2")]),
+                           resp(tool_calls=[tc(cid="c3")]),
+                           resp("done")])),
+        context_budget=6000)
+    messages = [{"role": "user", "content": "hi"}]
+    events = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                      messages, reg.specs_for_mode())]
+    trims = [e for e in events if e["type"] == "context_trimmed"]
+    assert len(trims) == 1, "只在上下文真的变小那一步发一次"
+    trim = trims[0]
+    assert trim["reason"] == "budget" and trim["step"] == 4
+    assert trim["removed_chars"] > 0 and trim["context_chars"] > 0
+    assert trim["dropped_exchanges"] == 0, "只缩短了旧工具结果，没有整轮丢弃"
+    assert "sent_tokens" not in trim and "summarized" not in trim
+    assert _pairing_valid(messages)
+
+
+async def test_budget_drop_is_announced_with_its_count():
+    """整轮丢弃也算进事件：宿主据此知道模型丢了多少段完整对话。"""
+    big = "x" * 1500
+
+    class _T:
+        def __init__(self):
+            self.n = 0
+
+        async def complete(self, client, **kw):
+            self.n += 1
+            if self.n >= 6:
+                return resp("done")
+            return resp(content=big, tool_calls=[tc(cid=f"c{self.n}")])
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    events = [e async for e in AgentRuntime(
+        reg, LLMConfig(model="m", base_url="x", api_key="k", transport=_T()),
+        context_budget=4500, max_steps=6).run(
+            AgentContext(run_id="r", user_id="u"),
+            [{"role": "user", "content": "hi"}], reg.specs_for_mode())]
+    trims = [e for e in events if e["type"] == "context_trimmed"]
+    assert trims and all(e["reason"] == "budget" for e in trims)
+    assert all(e["dropped_exchanges"] >= 1 for e in trims)
+
+
+async def test_nothing_trimmed_announces_nothing():
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    events = [e async for e in AgentRuntime(
+        reg, LLMConfig(model="m", base_url="x", api_key="k",
+                       transport=FakeTransport([resp(tool_calls=[tc()]), resp("done")])),
+        context_budget=400_000).run(
+            AgentContext(run_id="r", user_id="u"),
+            [{"role": "user", "content": "hi"}], reg.specs_for_mode())]
+    assert not any(e["type"] == "context_trimmed" for e in events)
+
+
+def test_trim_context_hands_over_what_it_dropped():
+    from lithe.runtime import _trim_context
+
+    messages = [{"role": "system", "content": "sys"},
+                {"role": "user", "content": "task"}]
+    for cid, ch in (("c1", "a"), ("c2", "b"), ("c3", "c"), ("c4", "d")):
+        messages += _mk_exchange(cid, ch * 1500)
+    dropped: list[dict] = []
+    _trim_context(messages, budget=4500, dropped=dropped)
+    gone = {m.get("tool_call_id") for m in dropped if m.get("role") == "tool"}
+    assert gone == {"c1", "c2"}, "被丢的两轮，原样交出"
+    assert [m["content"][0] for m in dropped
+            if m.get("role") == "assistant"] == ["a", "b"], "最早的在前"
+    kept = {tc["id"] for m in messages if m.get("role") == "assistant"
+            for tc in (m.get("tool_calls") or [])}
+    assert kept == {"c3", "c4"}
+    # nothing dropped: nothing handed over
+    again: list[dict] = []
+    _trim_context(messages, budget=100_000, dropped=again)
+    assert again == []
+
+
+# --- a recap of what a trim drops -----------------------------------------------
+
+
+def _escalating_transport(big: str, *, recap=None, recap_usage=None):
+    """A six-step run whose assistant prose alone overflows a 4500-char
+    budget. With ``recap`` set the transport also answers the recap call —
+    the one made without tools; ``"down"`` makes that call fail."""
+
+    class _T:
+        def __init__(self):
+            self.calls: list[dict] = []
+            self.snapshots: list[list[dict]] = []
+
+        async def complete(self, client, **kw):
+            self.calls.append(kw)
+            if "tools" not in kw:
+                if recap == "down":
+                    raise httpx.ConnectError("down")
+                return {"content": recap, "usage": recap_usage or {}}
+            self.snapshots.append([dict(m) for m in kw["messages"]])
+            n = len(self.snapshots)
+            if n >= 6:
+                return {"content": "done", "usage": {
+                    "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+            return {"content": big, "tool_calls": [tc(cid=f"c{n}")], "usage": {
+                "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}}
+
+    return _T()
+
+
+def _recaps(messages: list[dict]) -> list[dict]:
+    from lithe.windowing import _is_recap
+
+    return [m for m in messages if _is_recap(m)]
+
+
+async def test_dropped_exchanges_can_be_summarized():
+    """整轮对话被丢弃之后，宿主的 summarizer 写一段摘要顶替那句固定的省略注记：
+    下一次模型调用看到的是「做过什么、结果如何」，而不是一句「结论已体现在后文」。"""
+    from lithe.runtime import _OMITTED_TURNS_NOTE
+    from lithe.windowing import _RECAP_HEAD
+
+    seen: list[str] = []
+
+    async def summarizer(ctx, transcript):
+        seen.append(transcript)
+        return "RECAP: read the config, gave up on the cache"
+
+    big = "x" * 1500
+    transport = _escalating_transport(big)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport),
+                      context_budget=4500, summarizer=summarizer)
+    stats = RunStats()
+    events = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                      [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode(), stats=stats)]
+    assert stats.status == "done" and seen
+    # the summarizer is shown what left: the assistant's words and the calls
+    assert f"[assistant] {big[:100]}" in seen[0]
+    assert "[tool call] echo({})" in seen[0] and "[tool result] {}" in seen[0]
+    # the note's place is taken by the recap, headed so the model knows
+    # these are not its own words
+    last = transport.snapshots[-1]
+    recaps = _recaps(last)
+    assert len(recaps) == 1
+    assert recaps[0]["content"] == (
+        f"{_RECAP_HEAD}\nRECAP: read the config, gave up on the cache")
+    assert not any(m.get("content") == _OMITTED_TURNS_NOTE for m in last)
+    assert _pairing_valid(last)
+    for snap in transport.snapshots:
+        assert len(_recaps(snap)) <= 1, "任何时刻至多一条摘要"
+    trim = [e for e in events if e["type"] == "context_trimmed"][-1]
+    assert trim["summarized"] is True and trim["dropped_exchanges"] >= 1
+
+
+async def test_an_earlier_recap_is_carried_forward_not_stacked():
+    """第二次丢弃时，上一段摘要交给 summarizer 一并写进新摘要：上下文里永远只有
+    一条，而不是越积越多。"""
+    seen: list[str] = []
+
+    async def summarizer(ctx, transcript):
+        seen.append(transcript)
+        return f"RECAP #{len(seen)}"
+
+    transport = _escalating_transport("x" * 1500)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport),
+                      context_budget=4500, summarizer=summarizer)
+    _ = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                 [{"role": "user", "content": "hi"}],
+                                 reg.specs_for_mode())]
+    assert len(seen) >= 2, "六步里至少丢弃两次"
+    assert not seen[0].startswith("[earlier recap]")
+    for i, transcript in enumerate(seen[1:], start=1):
+        assert transcript.startswith("[earlier recap] "), "上一段摘要交给了下一次"
+        assert f"RECAP #{i}" in transcript
+        assert f"RECAP #{i - 1}" not in transcript, "只交上一段，不是越积越多"
+    recaps = _recaps(transport.snapshots[-1])
+    assert len(recaps) == 1 and f"RECAP #{len(seen)}" in recaps[0]["content"]
+
+
+async def test_model_summarizer_writes_the_recap_and_its_usage_is_counted():
+    """``summarizer="model"``：run 自己的模型写摘要——一次不带工具的调用，走 loop
+    调用走的同一个前端；它的 usage 计入本次运行，并发一个 source=compaction 的事件。"""
+    from lithe.runtime.loop import _SUMMARIZE_PROMPT
+
+    transport = _escalating_transport(
+        "x" * 1500, recap="RECAP",
+        recap_usage={"prompt_tokens": 300, "completion_tokens": 50,
+                     "total_tokens": 350})
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport,
+                                     extra_body={"seed": 7},
+                                     default_headers={"X-Title": "t"}),
+                      context_budget=4500, summarizer="model")
+    stats = RunStats()
+    events = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                      [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode(), stats=stats)]
+    assert stats.status == "done"
+    recap_calls = [c for c in transport.calls if "tools" not in c]
+    assert len(recap_calls) >= 1, "每次整轮丢弃之前问一次模型"
+    call = recap_calls[0]
+    assert call["messages"][0] == {"role": "system", "content": _SUMMARIZE_PROMPT}
+    assert call["messages"][1]["role"] == "user"
+    assert "[tool call] echo({})" in call["messages"][1]["content"]
+    assert "tool_choice" not in call and "max_tokens" not in call
+    # the run's endpoint truth goes with it: vendor fields, gateway headers,
+    # the session a frontend may key its cache by
+    assert call["extra_body"] == {"seed": 7}
+    assert call["extra_headers"] == {"X-Title": "t"}
+    assert call["session_id"] == "r"
+    usage = [e for e in events if e["type"] == "usage"
+             and e.get("source") == "compaction"]
+    assert len(usage) == len(recap_calls)
+    assert all(u["total_tokens"] == 350 for u in usage)
+    assert stats.total_tokens == 15 * 6 + 350 * len(recap_calls)
+    assert stats.prompt_tokens == 60 + 300 * len(recap_calls)
+    recaps = _recaps(transport.snapshots[-1])
+    assert len(recaps) == 1 and recaps[0]["content"].endswith("\nRECAP")
+
+
+async def test_a_summarizer_that_fails_or_answers_nothing_keeps_the_note():
+    """摘要写不出来（抛异常、答空、模型调用失败）不影响 run：注记照旧，下一次
+    丢弃时再试。"""
+    from lithe.runtime import _OMITTED_TURNS_NOTE
+
+    async def boom(ctx, transcript):
+        raise RuntimeError("summarizer down")
+
+    async def mute(ctx, transcript):
+        return "   "
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    for summarizer in (boom, mute, "model"):
+        transport = _escalating_transport(
+            "x" * 1500, recap="down" if summarizer == "model" else None)
+        rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                         transport=transport),
+                          context_budget=4500, summarizer=summarizer)
+        stats = RunStats()
+        events = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                          [{"role": "user", "content": "hi"}],
+                                          reg.specs_for_mode(), stats=stats)]
+        assert stats.status == "done", "写不出摘要不等于 run 失败"
+        last = transport.snapshots[-1]
+        assert any(m.get("content") == _OMITTED_TURNS_NOTE for m in last)
+        assert not _recaps(last)
+        assert all("summarized" not in e for e in events
+                   if e["type"] == "context_trimmed")
+
+
+async def test_a_recap_that_spends_the_budget_ends_the_run():
+    """摘要也是一次模型调用：它把预算用完时，这一步自己的模型调用不再发出。"""
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    transport = _escalating_transport(
+        "x" * 1500, recap="RECAP",
+        recap_usage={"prompt_tokens": 300, "completion_tokens": 50,
+                     "total_tokens": 350})
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport),
+                      context_budget=4500, max_total_tokens=100,
+                      summarizer="model")
+    stats = RunStats()
+    _ = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                 [{"role": "user", "content": "hi"}],
+                                 reg.specs_for_mode(), stats=stats)]
+    assert stats.status == "budget_exceeded" and stats.budget == "tokens"
+    assert len(transport.snapshots) == 3, "摘要调用之后不再有 loop 调用"
+    assert "成本或 token 预算" in stats.final_text
+
+
+async def test_a_long_recap_is_clipped():
+    """摘要比它顶替的注记还长就白压缩了：进上下文的部分有上限。"""
+    from lithe.runtime.loop import _RECAP_CAP
+    from lithe.windowing import _RECAP_HEAD
+
+    async def verbose(ctx, transcript):
+        return "y" * 10_000
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    transport = _escalating_transport("x" * 1500)
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport),
+                      context_budget=4500, summarizer=verbose)
+    _ = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                 [{"role": "user", "content": "hi"}],
+                                 reg.specs_for_mode())]
+    recaps = _recaps(transport.snapshots[-1])
+    assert len(recaps) == 1
+    assert recaps[0]["content"] == f"{_RECAP_HEAD}\n" + "y" * _RECAP_CAP + "…"
+
+
+def test_transcript_is_bounded_to_its_most_recent_part():
+    from lithe.runtime.loop import _TRANSCRIPT_CAP, _transcript
+
+    text = _transcript(_mk_exchange("c1", "a" * 5000, "r" * 5000) * 20)
+    assert len(text) <= _TRANSCRIPT_CAP + 40
+    assert text.startswith("（更早的部分已略）")
+    assert text.endswith("…"), "每条也有上限，最新的部分留在最后"
+
+
+def test_an_unknown_summarizer_name_is_refused():
+    with pytest.raises(ValueError, match="summarizer"):
+        AgentRuntime(ToolRegistry(),
+                     LLMConfig(model="m", base_url="x", api_key="k"),
+                     summarizer="other-model")
+
+
+async def test_host_hands_its_summarizer_to_the_run(tmp_path):
+    from lithe.bundles import AgentHost, JsonlRunStore
+
+    seen: list[str] = []
+
+    async def summarizer(ctx, transcript):
+        seen.append(transcript)
+        return "RECAP"
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    host = AgentHost(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                    transport=_escalating_transport("x" * 1500)),
+                     JsonlRunStore(tmp_path), context_budget=4500,
+                     summarizer=summarizer)
+    events = [e async for e in host.run(AgentContext(run_id="r1", user_id="u1"),
+                                        "go")]
+    assert seen and events[-1]["status"] == "done"
 
 
 async def test_token_calibrated_trim_uses_measured_ratio():

@@ -1,5 +1,5 @@
 """Run limits: max-steps forced toolless wrap-up (a stubborn model's calls
-are never executed), cost/token budgets that cut the run short with an
+are never executed), cost/token/time budgets that cut the run short with an
 honest status, finish_reason="length" marking truncated generations, and
 the max-steps fallback text reaching the record channel."""
 from __future__ import annotations
@@ -9,7 +9,7 @@ from lithe import (
     ToolRegistry, ToolResult, ToolSpec,
 )
 
-from _fakes import FakeTransport, KwTransport, Sink, echo, resp, tc
+from _fakes import Clock, ClockTransport, FakeTransport, KwTransport, Sink, echo, resp, tc
 
 
 def _ctx():
@@ -96,6 +96,81 @@ async def test_single_step_budget_still_offers_tools():
     assert transport.calls[0]["tools"], "单步预算仍提供工具"
     assert stats.status == "max_steps" and "最大步数" in stats.final_text
     assert any(e["type"] == "tool_result" for e in events)
+
+
+# --- no step cap ---------------------------------------------------------------
+
+
+async def test_no_step_cap_runs_until_the_model_answers():
+    """``max_steps=None`` 是不限步。以前内核只认整数，宿主只能拿一个到不了的数
+    充数，``run_start`` 里报的也是那个数。不限步的 run 只由模型的回答、错误、
+    取消或预算结束：每一步都照常带工具，永远没有强制收尾。"""
+    reg = ToolRegistry()
+    ran = {"tool": 0}
+
+    async def echo_n(ctx, args):
+        ran["tool"] += 1
+        return ToolResult(True, "echoed", str(args))
+
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo_n)
+    rounds = 60  # well past the old default of 35
+    transport = KwTransport([{"tool_calls": [tc(cid=f"c{i}")]} for i in range(rounds)]
+                            + [{"content": "读完了"}])
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport),
+                      max_steps=None, emit_envelope=True)
+    ctx = AgentContext(run_id="r", user_id="u")
+    stats = RunStats()
+    events = [e async for e in rt.run(ctx, [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode(), stats=stats)]
+    assert len(transport.calls) == rounds + 1
+    assert all(c["tool_choice"] == "auto" and c["tools"] for c in transport.calls)
+    assert ran["tool"] == rounds
+    assert stats.status == "done" and stats.last_step == rounds + 1
+    assert stats.final_text == "读完了"
+    start = next(e for e in events if e["type"] == "run_start")
+    assert start["max_steps"] is None
+    assert not any(e["type"] == "assistant" and "最大步数" in e.get("text", "")
+                   for e in events)
+
+
+async def test_no_step_cap_still_ends_by_budget_and_cancel():
+    """不限步不等于不设防：预算和取消照旧结束 run。"""
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    transport = KwTransport([
+        {"tool_calls": [tc()], "usage": {"total_tokens": 60}},
+        {"tool_calls": [tc(cid="c2")], "usage": {"total_tokens": 60}},
+    ])
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport),
+                      max_steps=None, max_total_tokens=100)
+    stats = RunStats()
+    _ = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                 [{"role": "user", "content": "hi"}],
+                                 reg.specs_for_mode(), stats=stats)]
+    assert len(transport.calls) == 2 and stats.status == "budget_exceeded"
+
+
+async def test_step_cap_of_zero_takes_no_step():
+    """0 与负数照旧一步不走（以前 ``range`` 的语义），有上限时 ``run_start`` 报它。"""
+    reg = ToolRegistry()
+
+    class _Never:
+        async def complete(self, client, **kw):
+            raise AssertionError("0 步预算下模型不应被调用")
+
+    for cap in (0, -3):
+        rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                         transport=_Never()),
+                          max_steps=cap, emit_envelope=True)
+        stats = RunStats()
+        events = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                          [{"role": "user", "content": "hi"}], [],
+                                          stats=stats)]
+        assert stats.status == "max_steps" and stats.last_step == 0
+        assert "最大步数" in stats.final_text
+        assert next(e for e in events if e["type"] == "run_start")["max_steps"] == cap
 
 
 
@@ -190,6 +265,146 @@ async def test_seeded_stats_budget_blocks_first_model_call():
                                       [], stats=stats)]
     assert stats.status == "budget_exceeded"
     assert "预算" in events[-1]["text"]
+
+
+async def test_stats_name_the_budget_that_cut():
+    """哪一种预算截断的 run：``stats.budget`` 说出来（宿主据此提示该提高哪一项）。"""
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    tokens = KwTransport([
+        {"tool_calls": [tc()], "usage": {"total_tokens": 60}},
+        {"tool_calls": [tc(cid="c2")], "usage": {"total_tokens": 60}},
+    ])
+    stats = RunStats()
+    _ = [e async for e in AgentRuntime(reg, LLMConfig(
+        model="m", base_url="x", api_key="k", transport=tokens),
+        max_total_tokens=100).run(
+            AgentContext(run_id="r", user_id="u"),
+            [{"role": "user", "content": "hi"}], reg.specs_for_mode(), stats=stats)]
+    assert stats.status == "budget_exceeded" and stats.budget == "tokens"
+    cost = KwTransport([
+        {"tool_calls": [tc()], "usage": {"cost": 0.8}},
+        {"tool_calls": [tc(cid="c2")], "usage": {"cost": 0.8}},
+    ])
+    stats = RunStats()
+    _ = [e async for e in AgentRuntime(reg, LLMConfig(
+        model="m", base_url="x", api_key="k", transport=cost),
+        max_cost=1.0).run(
+            AgentContext(run_id="r", user_id="u"),
+            [{"role": "user", "content": "hi"}], reg.specs_for_mode(), stats=stats)]
+    assert stats.status == "budget_exceeded" and stats.budget == "cost"
+    # every other ending leaves it unset
+    stats = RunStats()
+    _ = [e async for e in AgentRuntime(reg, LLMConfig(
+        model="m", base_url="x", api_key="k",
+        transport=KwTransport([{"content": "ok"}]))).run(
+            AgentContext(run_id="r", user_id="u"),
+            [{"role": "user", "content": "hi"}], reg.specs_for_mode(), stats=stats)]
+    assert stats.status == "done" and stats.budget is None
+
+
+# --- run budgets: max_duration -------------------------------------------------
+
+
+def _clocked(monkeypatch) -> Clock:
+    """The runtime reads time through ``lithe.runtime.loop.time``; hand it a
+    clock the test moves."""
+    clock = Clock()
+    monkeypatch.setattr("lithe.runtime.loop.time", clock)
+    return clock
+
+
+async def test_max_duration_cuts_run_short(monkeypatch):
+    """时间预算（``max_duration``，秒）：用完之后那一步的工具调用不执行、不再发起
+    模型调用，状态如实为 budget_exceeded，并说明是时间预算。"""
+    clock = _clocked(monkeypatch)
+    ran = {"tool": 0}
+
+    async def echo_t(ctx, args):
+        ran["tool"] += 1
+        return ToolResult(True, "echoed", str(args))
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo_t)
+    transport = ClockTransport(clock, 40.0,
+                               [{"tool_calls": [tc(cid=f"c{i}")]} for i in range(8)]
+                               + [{"content": "never reached"}])
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport),
+                      max_duration=100.0)
+    stats = RunStats()
+    events = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                      [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode(), stats=stats)]
+    # 三次调用各 40 秒：第三次跑过了 100 秒的期限，它的工具调用不执行
+    assert len(transport.calls) == 3, "超时后不再发起模型调用"
+    assert ran["tool"] == 2, "超时那一步的工具调用不执行"
+    assert stats.status == "budget_exceeded" and stats.budget == "duration"
+    assert "时间预算" in stats.final_text and "成本" not in stats.final_text
+    assert stats.duration_s == 120.0
+    assert not any(e["type"] == "assistant" and "never" in e.get("text", "")
+                   for e in events)
+
+
+async def test_max_duration_is_checked_again_after_a_slow_tool_round(monkeypatch):
+    """模型调用都不慢、工具慢：下一步开始前的预算检查把它拦下，不再调用模型。"""
+    clock = _clocked(monkeypatch)
+    ran = {"tool": 0}
+
+    async def slow_echo(ctx, args):
+        ran["tool"] += 1
+        clock.now += 200.0
+        return ToolResult(True, "echoed", str(args))
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), slow_echo)
+    transport = ClockTransport(clock, 5.0, [{"tool_calls": [tc()]},
+                                            {"tool_calls": [tc(cid="c2")]},
+                                            {"content": "never reached"}])
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport),
+                      max_duration=100.0)
+    stats = RunStats()
+    events = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                      [{"role": "user", "content": "hi"}],
+                                      reg.specs_for_mode(), stats=stats)]
+    assert len(transport.calls) == 1, "工具跑过期限后不再发起模型调用"
+    assert ran["tool"] == 1, "在途的那一轮工具照常跑完，不留半途的改动"
+    assert stats.status == "budget_exceeded" and stats.budget == "duration"
+    assert "时间预算" in events[-1]["text"]
+
+
+async def test_time_budget_not_marked_when_model_already_answered(monkeypatch):
+    """模型的最终答案那一步超过时间预算：不算截断，正常收尾（与成本预算一致）。"""
+    clock = _clocked(monkeypatch)
+    transport = ClockTransport(clock, 200.0, [{"content": "答案完成"}])
+    rt = AgentRuntime(ToolRegistry(),
+                      LLMConfig(model="m", base_url="x", api_key="k",
+                                transport=transport),
+                      max_duration=100.0)
+    stats = RunStats()
+    _ = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                 [{"role": "user", "content": "hi"}], [],
+                                 stats=stats)]
+    assert stats.status == "done" and stats.final_text == "答案完成"
+    assert stats.budget is None
+
+
+async def test_no_time_budget_never_cuts(monkeypatch):
+    """不设时间预算（默认）的 run：时钟走多久都不受影响。"""
+    clock = _clocked(monkeypatch)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("echo", "e", category=ToolCategory.READ), echo)
+    transport = ClockTransport(clock, 3600.0, [{"tool_calls": [tc()]},
+                                               {"content": "ok"}])
+    rt = AgentRuntime(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                     transport=transport))
+    stats = RunStats()
+    _ = [e async for e in rt.run(AgentContext(run_id="r", user_id="u"),
+                                 [{"role": "user", "content": "hi"}],
+                                 reg.specs_for_mode(), stats=stats)]
+    assert stats.status == "done" and stats.budget is None
+    assert len(transport.calls) == 2
 
 
 # --- finish_reason="length": truncated generations are marked, not silent ------

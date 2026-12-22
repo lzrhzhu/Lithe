@@ -1,5 +1,283 @@
 # Changelog
 
+## 0.4.7 (2026-12-21)
+
+Three rounds in one release: the effort tables completed from the
+platforms' documentation, the brakes and the context of a long turn, and
+the rest of the kernel's list — hooks around the model call, a typed and
+versioned event vocabulary, a structured answer, a fallback chain, and
+four bundles. Each is opt-in. For a host that sets nothing one thing
+changes: `run_start` carries one more key, `events_version`. Nothing in
+this release was asked of a live endpoint.
+
+The effort tables completed from the platforms' documentation: every
+model of every preset has one, six aside.
+
+- **Read of each platform's documentation on 2026-12-16, and asked of no
+  endpoint for it** — each table saying so where it stands:
+  - Model Studio's Beijing endpoint: the 31 entries that had no table.
+    `kimi-k2.5`, `kimi-k2.6` and `qwen3-vl-plus` read `reasoning_effort`
+    none to max and think only when asked; `qwen3-omni-flash`,
+    `gui-plus-2026-02-26` and the two `qwen3-coder-flash` are switched by
+    `enable_thinking` alone; `deepseek-r1-distill-qwen-1.5b` thinks only;
+    seventeen do not think and send nothing for any tier (the three
+    `qwen-plus` snapshots among them: the endpoint saw no thinking from
+    them even with `enable_thinking: true`, though the guide calls
+    2025-04-28 and later hybrid). Six stay without a table, their pages
+    saying nothing of a thinking mode: `qwen-doc-turbo`, `qwen-vl-ocr` and
+    its 2025-11-20 snapshot, `qwen3.5-ocr`, `tongyi-intent-detect-v3`,
+    `tongyi-xiaomi-analysis-flash`. The levels past the four are added to
+    ten entries, from the endpoint's own list (the 400 an unknown value
+    earns).
+  - `zai`: eighteen GLM models. glm-5.4 and the 5.3 series think always
+    and take `reasoning_effort` of low / high / max alone, so `medium`
+    asks for `high`; glm-5.2 is switched off by `none` and maps low and
+    medium to high; the rest are switched off by `thinking.type:
+    disabled` alone.
+  - `openai`: twelve reasoning models with their effort values alone —
+    none to max on the luna and sol models, no max on gpt-5.5 and
+    gpt-5.4-mini, no `none` on the astra ones.
+  - `anthropic`: a table per model family (`effort_by_family`, which
+    replaces `adaptive_thinking`). Claude 5 and later think by default
+    and take adaptive only, so **`off` is `thinking.type: disabled` on
+    Opus 5, Sonnet 5 and Haiku 5.5 — until now it sent nothing there and
+    thinking stayed on** — and `OFF_NEVER` on Fable 5, Mythos 5, Opus 5.5,
+    Sonnet 5.5 and Mythos Preview. Opus 4.5, Sonnet 4.5, Haiku 4.5 and
+    the models before them get the manual-budget table: the kernel's
+    words, `off` sending nothing.
+  - `openrouter`: a platform table (`effort`) — the gateway's one
+    vocabulary, `reasoning.effort` of none / minimal / low / medium /
+    high / xhigh / max, for every model no entry names.
+  - `qwen` and `moonshot`, the older presets of the endpoints
+    `dashscope_beijing` and `moonshot_cn` name, carry those platforms'
+    tables.
+- **DeepSeek's `medium` asks for `high` now**: the API reference's enum is
+  none / low / high / max, every other word an alias; the raw `medium` was
+  sent until now, and taken.
+- **Two more keys a preset may carry**: `effort_by_family` —
+  `(family, table)` pairs, the longest family name matching an id first —
+  and `effort`, the platform's table. `_effort_table` looks to the entry,
+  then the family, then the platform; both are held, at import and by
+  `register_preset`, to what every effort table is; `get_preset` strips
+  them as it does `models`.
+- No transport moved, and no numeric knob was added: the budgets the
+  documentations describe are either a separate cap (Qwen's
+  `thinking_budget`) or already the transport's (Claude's). What a
+  documentation alone gave is yet to be asked of its endpoint.
+
+The brakes and the context of a long turn — what lithe-cli's defaults
+round (no step cap, the execution tools on) leaned on, and the kernel had
+no native answer for. No transport moved and no preset changed. The time
+budget and the recap are opt-in; two things change for every host: the
+budget trim announces itself, and argument validation reaches nested
+values. Verified offline: `pytest` 1586 passed, 0 failed, 2 skipped (1553
+before); lithe-cli against this source 396 passed, 1 skipped, as against
+PyPI's 0.4.6.
+
+- **`max_steps=None` is no step cap** (`runtime`, `host`, `subagents`).
+  The kernel took an int only, so a host that wanted no cap handed it a
+  count no run reaches and read that count back off `run_start`. `None`
+  ends a run by the model's answer, an error, the stop handle or a budget,
+  never by a step count, so the forced toolless wrap-up never comes, and
+  `run_start` reports `None`. A count keeps its meaning (its last step is
+  the wrap-up; 0 and a negative take no step, as `range` did). A
+  delegation inherits an uncapped host's `None` as it inherits a count —
+  until now the `None` reached the worker's runtime and the delegation
+  crashed on startup.
+- **A time budget, `max_duration`** (`runtime`, `host`, `subagents`). The
+  third run budget beside `max_cost` and `max_total_tokens`: wall-clock
+  seconds from the run's first step, after which no further model call is
+  made and the tools of the step that crossed it do not run — the run ends
+  `budget_exceeded`. It is checked where the other budgets are (before a
+  model call, and after the call before its tools), so a run may overrun by
+  the one call and tool round in flight, never by a whole step; a model
+  call is never cut mid-stream, where its tokens would be spent and go
+  uncounted. A delegation gets what is left of the run's, counted from the
+  start the orchestrator's runtime publishes on the run's shared state
+  (`_runtime_started`), and one with nothing left does not start. The
+  notice names the time budget, so the user raises the right one.
+- **`RunStats.budget` and `done["budget"]` name the cap that cut** —
+  `cost`, `tokens` or `duration` (`runtime`, `host`). A run ended
+  `budget_exceeded` with the model's own text as its final answer read the
+  same whichever cap had tripped. The type is `RunBudget`, exported.
+- **The trim before a call says so** (`runtime`, `windowing`,
+  `events`). `context_trimmed` was emitted for the recovery after a gateway
+  refused a request alone; the budget trim that shrank the context before
+  a call — silently, by whole exchanges at the worst — announced nothing.
+  It emits `context_trimmed` with `reason="budget"` when it changed
+  anything and never otherwise, and every `context_trimmed` carries
+  `dropped_exchanges`.
+- **A recap of what a trim drops — `AgentRuntime(summarizer=...)`**
+  (`runtime`, `host`, `subagents`, `windowing`). The escalation dropped
+  whole exchanges under one fixed sentence — their conclusions show in
+  what follows — which a long turn does not always make true: the model
+  forgot the file it had edited and edited it again. A `summarizer` writes
+  the note in their place: `"model"` has the run's own model do it, in one
+  call through the transport every loop call takes, with nothing only a
+  loop needs (tools, streaming, reasoning and its replay, the output
+  limit — the shape of a perception call), its usage folded into the run's
+  accounting and announced under `usage` with `source="compaction"`; an
+  async `(ctx, transcript) -> str | None` is a host's own. The transcript
+  is the dropped exchanges as text — most of each item, the most recent
+  24 000 chars — led by the recap an earlier trim left, so recaps carry
+  forward instead of stacking: there is never more than one. The recap
+  re-enters the context under a head saying it is a recap (`_RECAP_HEAD`),
+  at most 4 000 chars. A summarizer that fails, answers nothing or is not
+  set leaves the fixed note and the run goes on; a recap that itself
+  spends a budget ends the run before the step's own call;
+  `context_trimmed` says `summarized`. The default is unchanged.
+- **Argument validation follows the structure** (`tools`). It checked the
+  top level alone — required present, types, enums — so a wrong value one
+  level in passed and surfaced as the handler's own `KeyError`. The same
+  checks now run inside nested objects and arrays (`properties` /
+  `required` / `items`, one schema per element or per position), and an
+  `anyOf` / `oneOf` must be fit by at least one branch (`const` read, as
+  the discriminator it usually is). Each problem names its spot
+  (`filters[0].path`). A `oneOf` fitting several branches is let through:
+  a schema written loosely must not disable a tool. Refs, formats and
+  bounds check nothing, as before; descent stops at 32 levels. `true` is
+  not `1` to `enum` and `const`, whatever Python says.
+
+The rest of the kernel's list, in one round — what the 12-21 review put
+after the brakes. One thing changes for every host, by exactly one key:
+`run_start` now says which event vocabulary the stream speaks
+(`events_version`). Everything else is a constructor argument away.
+Verified offline: `pytest` 1801 passed, 0 failed, 2 skipped (1586 before);
+lithe-cli against this source 396 passed, 1 skipped, as against PyPI's
+0.4.6; `ruff check .`, `mypy` (53 source files), `python
+examples/minimal_host.py` and `check_release.py` pass. Nothing here was
+asked of a live endpoint: the OAuth flow was written from the MCP
+authorization specification.
+
+- **After-middleware** (`tools`). A pre-middleware could refuse or
+  confirm a call before it ran; nothing could see what came back, and a
+  tool that echoed a secret sent it to the model and the store as it was.
+  `registry.add_after_middleware(async (ctx, name, args, result))` runs
+  over every result a call returns — the handler's as much as a
+  validation failure, a refusal or a timeout — and a returned
+  `ToolResult` replaces it; a callable may take one more, keyword-only,
+  `elapsed_ms`, the length of the handler phase. One that raises is
+  logged and skipped: the call is over and paid for. A replacement carries
+  the original's `usage`, so a side call's cost never leaves the budget.
+  `after_middlewares` is the chain in run order.
+- **Hooks around every model call** (`runtime`, `host`, `subagents`).
+  `AgentRuntime(before_model_call=, after_model_call=)`. Each call the
+  runtime makes — a step's own, the recap of dropped exchanges,
+  `ask_structured` — is shown to the before-hook as it is about to go
+  (`ModelCall`: `purpose`, `step`, `model`, `messages`, `tools`,
+  `tool_choice`, `max_tokens`, `temperature`, `reasoning_effort`,
+  `extra_body`) and its result to the after-hook. A hook returns `None`
+  to let it pass, or another request in its place — those keys alone,
+  never the step, the model or the purpose — or another result. A hook
+  that raises fails that call the way a transport error does: a guard
+  silently skipped guards nothing. A delegation gets the host's.
+- **Background jobs** (`bundles.jobs`). `run_code` has a hard per-call
+  timeout, and a timeout was the commonest failed `run_code` in one
+  host's logs; one production host had written its own `start_job`.
+  `register_job_tools` registers `start_job` / `check_job` / `list_jobs`
+  / `cancel_job`: inline code, a saved workspace file with `argv`, or —
+  when a `CommandRunner` is given — a shell command, started through a
+  shallow copy of the host's runner whose timeout is the job limit, so a
+  `CodeRunner` subclass of the host's still shapes the command. Behind
+  the same fences as the synchronous tools (the approval for executing a
+  downloaded file, the dangerous-command fence for a command), in the
+  same workspace and isolation. `JobBoard` keeps jobs in memory for the
+  lifetime of the process, scoped to the user, under a capacity that
+  evicts the oldest finished job before refusing; `check_job` long-polls
+  up to a bounded wait; `cancel_all` at shutdown is what ends their
+  processes. A cancelled `run_code` now kills its child's process tree
+  and leaves no inline script behind (it left both).
+- **MCP resources, prompts and OAuth** (`bundles.mcp`). `resources=True`
+  / `prompts=True` on `MCPServerConfig` bridge a server's resources and
+  prompts as READ tools — `list_resources`, `read_resource`,
+  `list_prompts`, `get_prompt` — only when its `initialize` result
+  advertises the capability; off by default, so an existing host's tool
+  list never grows because a server started offering resources.
+  `oauth=True` on a streamable-http server follows the MCP authorization
+  flow on a 401: discovery of the authorization server, dynamic client
+  registration (or a pre-registered client), authorization code with PKCE
+  S256, a refresh before asking the user again, one retry — under one
+  lock per server, the code obtained by an `Authorizer` (the default
+  `LoopbackAuthorizer` opens the browser and listens on `127.0.0.1`), the
+  tokens kept in a `TokenStore` (in memory by default; a host persists
+  its own). A failed authorization is not asked for again for a minute: the
+  calls of that minute fail with its error instead of waiting out the
+  authorizer's timeout each. No token, secret or `Authorization` header
+  reaches a log line or an error. Written from the specification and
+  tested step by step against fakes, not against a live authorization
+  server.
+- **A structured answer — `ask_structured`** (`runtime`, `host`).
+  `AgentRuntime.ask_structured(ctx, task, schema)` and
+  `AgentHost.ask_structured` make one toolless call with the JSON Schema
+  in the prompt, read the first JSON value out of what came back (prose
+  and code fences tolerated), check it with the tool-argument check —
+  nested values included — and ask again, up to `repairs` times, each
+  time saying what was wrong; `StructuredAnswer` has the value, the raw
+  text, the error and how many repairs that took. Each call's usage is
+  folded into `stats` and announced in a `usage` event with
+  `source="structured"`. No wire field: a response format is each
+  protocol's own spelling, and the kernel sends on the wire only what was
+  asked of the endpoint that takes it; a host whose endpoint is known to
+  take one puts it in `LLMConfig.extra_body`.
+- **A fallback chain — `AgentRuntime(fallbacks=)`** (`runtime`, `host`,
+  `subagents`, `events`). A call the primary endpoint cannot serve — it
+  answered 404, 408, 429 or a 5xx (529 included), or the connection
+  failed or timed out — is made again at once on the next endpoint of
+  the chain, and the run stays there: a primary that is down would fail
+  every later call the same way, each at the cost of its latency first.
+  Each endpoint is priced, limited and spoken to by its own config, and
+  its transport is built at construction, so an unknown name is refused
+  there. Each move is a `model_fallback` event (`model`, `previous`,
+  `error`) and a name in `RunStats.fallbacks` and `done["fallbacks"]`; a
+  new run starts at the primary again. `fallback_on` adds statuses; a
+  400, a context rejection (trimmed, then retried on the same endpoint)
+  and a refused key do not qualify unless listed. Where the runtime owns
+  the HTTP client it takes the fallback's timeout.
+- **`SqliteRunStore`** (`bundles.store`). A second backend for the three
+  storage Protocols, on the standard library's `sqlite3`: runs, messages,
+  actions, conversations and blobs in one database file with indices on
+  the user / run / conversation lookups, where the JSONL default scans a
+  file on every read. It subclasses the Protocols explicitly and keeps
+  `JsonlRunStore`'s semantics — run ids globally unique, every read
+  scoped by `user_id`, increasing integer ids, the message rows replay
+  consumes, the blob spill of oversized action values — so a host swaps
+  the class in a constructor call; WAL for a file database, `":memory:"`
+  for an instance-local store, `close()` releases the handle. One
+  behavioural contract in the tests now holds both backends to the same
+  behaviour (`tests/_store_contract.py`).
+- **Typed, versioned events** (`events`). Every event the kernel emits
+  has a declared shape — one TypedDict per tag, their union `RunEvent`,
+  `event_types()` mapping tag to shape — and the vocabulary a version:
+  `EVENTS_VERSION` (1), announced on every `run_start` as
+  `events_version`. Within a version change is additive only — a new key,
+  a new tag; a removed key, a renamed tag or a changed meaning raises it,
+  and from 1.0 on that is a minor version of the package.
+  `validate_event(event)` checks an event against its shape at run time —
+  a required key gone, a key of another type — and lets a host's own
+  tags and keys no shape declares through; a test runs it over every
+  kind of event a run emits.
+- **Replay evaluation** (`bundles.replay`). `RecordingTransport` wraps a
+  host's transport and records each model call as a request fingerprint
+  — the message count, a digest of the last message and one of the whole
+  list, the tool names, `tool_choice`; counts and digests, never the text
+  — beside the response, saved as JSON. `ReplayTransport` answers the
+  same calls through the real `AgentHost`, runtime and tools and raises
+  `ReplayDrift` when a request differs from the recording or the
+  recording runs out; `evaluate` / `evaluate_suite` score a `Case`
+  against expectations on status, final text, tool calls in order
+  (arguments matched as a subset), tool errors and cost. With the model's
+  answers fixed this checks the kernel's behaviour — which tools ran, in
+  what order, with what arguments, what the model was shown next — and
+  says nothing about a live model's.
+- **The license in the build metadata is an SPDX expression**
+  (`pyproject.toml`, in lithe-cli too). `license = "MIT"` with
+  `license-files`, on setuptools 77 or later (PEP 639); the table form
+  and the `License ::` classifier are deprecated for removal on
+  2027-02-18 and warned at every build. The wheel and the sdist now carry
+  `License-Expression: MIT` and the LICENSE file (metadata version 2.4);
+  `check_release.py` passes and the wheel installs and imports from a
+  clean directory.
+
 ## 0.4.6 (2026-12-16)
 
 0.4.5 withdrawn, and a host's own endpoint given a public way in.

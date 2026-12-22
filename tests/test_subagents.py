@@ -178,7 +178,119 @@ async def test_engine_run_tags_and_summarizes(tmp_path):
     orch_msgs = store.messages_for_runs(["r1"], "u1", exclude_subagent=True)
     assert len(all_msgs) > len(orch_msgs)
     assert all(m["subagent"].startswith("writer:")
-               for m in all_msgs if m["subagent"])
+                for m in all_msgs if m["subagent"])
+
+
+async def test_delegation_inherits_an_uncapped_host(tmp_path):
+    """宿主不限步（``max_steps=None``）时委派也不限步：以前 None 会一路交给只认
+    整数的内核，委派一启动就崩。"""
+    transport = _chat_transport(
+        [{"choices": [{"message": {"content": "",
+                                   "tool_calls": [_tc("write", {"path": f"d{i}.txt"}, cid=f"w{i}")]}}]}
+         for i in range(3)]
+        + [{"choices": [{"message": {"content": "done"}}]}])
+    store = JsonlRunStore(tmp_path)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("write", "w", category=ToolCategory.WRITE),
+                 _make_writer(store))
+    host = AgentHost(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                    transport=transport),
+                     store, max_steps=None)
+    engine = SubagentEngine(host, SubagentRoster(
+        [SubagentSpec("writer", "写者", "写字", ["write"], "你是写者。")]))
+    store.create_run("r1", "u1", "t")
+    stats, sub_actions = await engine.run(
+        "writer", "write", AgentContext(run_id="r1", user_id="u1"))
+    assert stats.status == "done" and stats.last_step == 4
+    assert stats.final_text == "done" and len(sub_actions) == 3
+
+
+async def test_delegation_gets_the_time_left_on_the_run(tmp_path, monkeypatch):
+    """委派拿到的是本次运行剩余的时间预算（``max_duration``），和成本、token
+    一样是整轮的上限；已经用完的，委派不启动、不调模型。"""
+    from _fakes import Clock
+
+    clock = Clock(1000.0)
+    monkeypatch.setattr("lithe.bundles.subagents.time", clock)
+    monkeypatch.setattr("lithe.runtime.loop.time", clock)
+    calls: list[dict] = []
+
+    class _HalfMinute:
+        """每次模型调用 30 秒，并总要再写一个文件。"""
+
+        async def complete(self, client, **kw):
+            calls.append(kw)
+            clock.now += 30.0
+            n = len(calls)
+            return {"content": "never reached", "usage": {},
+                    "tool_calls": [_tc("write", {"path": f"d{n}.txt"}, cid=f"w{n}")]}
+
+    store = JsonlRunStore(tmp_path)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("write", "w", category=ToolCategory.WRITE),
+                 _make_writer(store))
+    host = AgentHost(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                    transport=_HalfMinute()),
+                     store, max_duration=100.0)
+    engine = SubagentEngine(host, SubagentRoster(
+        [SubagentSpec("writer", "写者", "写字", ["write"], "你是写者。")]))
+    ctx = AgentContext(run_id="r1", user_id="u1")
+    # 没有进行中的编排 run（直接调用 engine.run）：整段时间预算都归它
+    assert engine._remaining_time(ctx) == 100.0
+    # run 已进行 40 秒：剩 60 秒——两次 30 秒的调用刚好用完，第三次的工具不执行
+    ctx.shared["_runtime_started"] = 960.0
+    assert engine._remaining_time(ctx) == 60.0
+    store.create_run("r1", "u1", "t")
+    stats, sub_actions = await engine.run("writer", "write", ctx)
+    assert stats.status == "budget_exceeded" and stats.budget == "duration"
+    assert len(calls) == 3 and len(sub_actions) == 2
+
+    # 预算在委派开始前已用完：不调模型，直接如实报告
+    spent = AgentContext(run_id="r2", user_id="u1")
+    spent.shared["_runtime_started"] = clock.now - 100.0
+    stats, sub_actions = await engine.run("writer", "write", spent)
+    assert stats.status == "budget_exceeded" and stats.budget == "duration"
+    assert sub_actions == [] and len(calls) == 3
+
+
+async def test_delegation_gets_the_host_summarizer(tmp_path):
+    """宿主的 summarizer 也交给委派：子代理自己的上下文整轮丢弃时，同样有人写摘要。"""
+    seen: list[str] = []
+
+    async def summarizer(ctx, transcript):
+        seen.append(transcript)
+        return "RECAP"
+
+    class _Verbose:
+        """每次都写一个文件，正文很长：子代理的上下文到第四步就超预算。"""
+
+        def __init__(self):
+            self.n = 0
+
+        async def complete(self, client, **kw):
+            if "tools" not in kw:
+                return {"content": "RECAP", "usage": {}}
+            self.n += 1
+            if self.n >= 6:
+                return {"content": "done", "tool_calls": [], "usage": {}}
+            return {"content": "x" * 1500, "usage": {},
+                    "tool_calls": [_tc("write", {"path": f"d{self.n}.txt"},
+                                       cid=f"w{self.n}")]}
+
+    store = JsonlRunStore(tmp_path)
+    reg = ToolRegistry()
+    reg.register(ToolSpec("write", "w", category=ToolCategory.WRITE),
+                 _make_writer(store))
+    host = AgentHost(reg, LLMConfig(model="m", base_url="x", api_key="k",
+                                    transport=_Verbose()),
+                     store, context_budget=4500, summarizer=summarizer)
+    engine = SubagentEngine(host, SubagentRoster(
+        [SubagentSpec("writer", "写者", "写字", ["write"], "你是写者。")]))
+    store.create_run("r1", "u1", "t")
+    stats, _ = await engine.run("writer", "write",
+                                AgentContext(run_id="r1", user_id="u1"))
+    assert stats.status == "done"
+    assert seen and "[tool call] write(" in seen[0]
 
 
 async def test_engine_high_water_not_recounted(tmp_path):

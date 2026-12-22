@@ -166,6 +166,77 @@ async def test_host_run_envelope_persistence_replay(tmp_path, monkeypatch):
     assert replayed[0]["tool_calls"][0]["id"] == "c1"
 
 
+async def test_host_without_a_step_cap_reports_it_and_runs_past_35(tmp_path):
+    """宿主的 ``max_steps=None`` 是不限步：信封里报的是 ``None``（不是一个到不了的
+    数），40 步的一轮由模型的回答结束，而不是强制收尾。"""
+    store = JsonlRunStore(tmp_path)
+    rounds = 40
+    transport = _chat_transport(
+        [{"choices": [{"message": {"content": "",
+                                   "tool_calls": [_tc("read", {"path": "a.txt"}, f"r{i}")]}}]}
+         for i in range(rounds)]
+        + [{"choices": [{"message": {"content": "done"}}]}])
+    host = AgentHost(_registry({}),
+                     LLMConfig(model="m", base_url="x", api_key="k",
+                               transport=transport),
+                     store, max_steps=None)
+    events = [e async for e in host.run(AgentContext(run_id="r1", user_id="u1"), "go")]
+    assert events[0]["type"] == EventType.RUN_START
+    assert events[0]["max_steps"] is None
+    done = events[-1]
+    assert done["type"] == EventType.DONE
+    assert done["status"] == "done" and done["steps"] == rounds + 1
+    assert store.get_run("r1", "u1").status == "done"
+
+
+async def test_done_event_names_the_budget_that_cut(tmp_path, monkeypatch):
+    """哪一种预算截断的 run，``done`` 事件和 stats 字典说出来（``budget``）：
+    宿主据此提示该提高成本、token 还是时间预算。"""
+    from _fakes import Clock, ClockTransport
+
+    class _Spending:
+        """每个模型调用报 60 token，并总要再调一次工具。"""
+
+        def __init__(self):
+            self.calls = 0
+
+        async def complete(self, client, **kw):
+            self.calls += 1
+            if self.calls <= 3:
+                return {"content": "", "usage": {"total_tokens": 60},
+                        "tool_calls": [_tc("read", {"path": "a.txt"}, f"r{self.calls}")]}
+            return {"content": "never reached", "usage": {}}
+
+    def host_for(transport, dirname, **budgets):
+        return AgentHost(_registry({}),
+                         LLMConfig(model="m", base_url="x", api_key="k",
+                                   transport=transport),
+                         JsonlRunStore(tmp_path / dirname), **budgets)
+
+    transport = _Spending()
+    stats: dict = {}
+    events = [e async for e in host_for(transport, "tokens",
+                                         max_total_tokens=100).run(
+        AgentContext(run_id="r1", user_id="u1"), "go", stats=stats)]
+    assert events[-1]["status"] == "budget_exceeded"
+    assert events[-1]["budget"] == "tokens" and stats["budget"] == "tokens"
+    assert transport.calls == 2
+
+    clock = Clock()
+    monkeypatch.setattr("lithe.runtime.loop.time", clock)
+    transport = ClockTransport(
+        clock, 40.0,
+        [{"tool_calls": [_tc("read", {"path": "a.txt"}, f"r{i}")]} for i in range(3)]
+        + [{"content": "never reached"}])
+    stats = {}
+    events = [e async for e in host_for(transport, "duration",
+                                         max_duration=100.0).run(
+        AgentContext(run_id="r2", user_id="u1"), "go", stats=stats)]
+    assert events[-1]["status"] == "budget_exceeded"
+    assert events[-1]["budget"] == "duration" and stats["budget"] == "duration"
+    assert len(transport.calls) == 3
+
+
 async def test_host_run_error_funneled(tmp_path, monkeypatch):
     store = JsonlRunStore(tmp_path)
     host = AgentHost(_registry({}),

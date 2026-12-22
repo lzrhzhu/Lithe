@@ -20,18 +20,23 @@ import inspect
 import json
 import logging
 from dataclasses import replace
-from typing import Any
+from typing import Any, Literal
 from collections.abc import AsyncIterator, Callable, Collection
 
 from lithe import (
     DEFAULT_CONTEXT_BUDGET,
     DEFAULT_REPEAT_CALL_LIMIT,
+    EVENTS_VERSION,
     Action,
     AgentContext,
     AgentRuntime,
+    AfterModelCall,
+    BeforeModelCall,
+    ContextSummarizer,
     EventType,
     LLMConfig,
     RunStats,
+    StructuredAnswer,
     ToolCategory,
     ToolRegistry,
     ToolSpec,
@@ -277,15 +282,29 @@ class AgentHost:
         store,
         *,
         build_system_prompt: PromptBuilder | None = None,
-        max_steps: int = 35,
+        # Steps a run may take; None is no cap (AgentRuntime.max_steps).
+        max_steps: int | None = 35,
         context_budget: int | None = DEFAULT_CONTEXT_BUDGET,
         strict_records: bool = False,
         sinks: list | None = None,
         max_cost: float | None = None,
         max_total_tokens: int | None = None,
+        # Wall-clock seconds a run may take (AgentRuntime.max_duration); a
+        # delegation gets what is left of it.
+        max_duration: float | None = None,
         repeat_call_limit: int | None = DEFAULT_REPEAT_CALL_LIMIT,
         http_client=None,
         capture_actions: bool = True,
+        # Who writes the recap of exchanges a context trim drops
+        # (AgentRuntime.summarizer); a delegation gets the host's.
+        summarizer: ContextSummarizer | Literal["model"] | None = None,
+        # Hooks around every model call, and other endpoints for a call the
+        # primary cannot serve (AgentRuntime before_model_call /
+        # after_model_call / fallbacks / fallback_on).
+        before_model_call: BeforeModelCall | None = None,
+        after_model_call: AfterModelCall | None = None,
+        fallbacks: list[LLMConfig] | None = None,
+        fallback_on: Collection[int] | None = None,
     ):
         self.registry = registry
         self.llm_config = llm_config
@@ -298,6 +317,12 @@ class AgentHost:
         # this host builds (see AgentRuntime for semantics).
         self.max_cost = max_cost
         self.max_total_tokens = max_total_tokens
+        self.max_duration = max_duration
+        self.summarizer = summarizer
+        self.before_model_call = before_model_call
+        self.after_model_call = after_model_call
+        self.fallbacks = fallbacks
+        self.fallback_on = fallback_on
         self.repeat_call_limit = repeat_call_limit
         # Extra EventSinks attached to every run (metrics, action capture,
         # frontend fan-out); the store's own StoreSink is always attached.
@@ -342,6 +367,8 @@ class AgentHost:
                     "context_window": kstats.context_window,
                     "context_percent": kstats.context_percent,
                     "duration_s": kstats.duration_s,
+                    "budget": kstats.budget,
+                    "fallbacks": list(kstats.fallbacks),
                 }
             )
 
@@ -407,6 +434,9 @@ class AgentHost:
                 "model": self.llm_config.model,
                 "max_steps": self.max_steps,
                 "memory": memory_hint,
+                # Which event vocabulary the stream that follows speaks
+                # (lithe.events.EVENTS_VERSION).
+                "events_version": EVENTS_VERSION,
             }
             await _fanout(self.sinks, ctx, envelope)
             yield envelope
@@ -431,8 +461,14 @@ class AgentHost:
                 strict_records=self.strict_records,
                 max_cost=self.max_cost,
                 max_total_tokens=self.max_total_tokens,
+                max_duration=self.max_duration,
                 repeat_call_limit=self.repeat_call_limit,
                 http_client=self.http_client,
+                summarizer=self.summarizer,
+                before_model_call=self.before_model_call,
+                after_model_call=self.after_model_call,
+                fallbacks=self.fallbacks,
+                fallback_on=self.fallback_on,
             )
             try:
                 # aclosing: a disconnecting consumer must deterministically
@@ -505,12 +541,40 @@ class AgentHost:
             # front-ends and event-fed stores can surface the cause without
             # re-reading the run row.
             done["error"] = kstats.error
+        if kstats.budget:
+            # Which cap ended a budget_exceeded run: cost, tokens or duration.
+            done["budget"] = kstats.budget
+        if kstats.fallbacks:
+            # The endpoints the run was moved to, in order.
+            done["fallbacks"] = list(kstats.fallbacks)
         if sub.get("delegations"):
             done["subagent_delegations"] = int(sub["delegations"])
             done["subagent_cost"] = round(sub_cost, 6)
             done["subagent_tokens"] = sub_tokens
         await _fanout(self.sinks, ctx, done)
         yield done
+
+    async def ask_structured(
+        self, ctx: AgentContext, task: str, schema: Any, *,
+        system: str | None = None, repairs: int = 1,
+        stats: RunStats | None = None,
+    ) -> StructuredAnswer:
+        """One answer of a given JSON shape, outside any run
+        (:meth:`AgentRuntime.ask_structured`): on the host's model, under
+        the session id the host put on the context, through the host's
+        hooks and HTTP client. Nothing is stored — no run row, no message —
+        and the host's fallbacks are not consulted: a call that fails
+        raises, and the host decides what its answer is then.
+        """
+        runtime = AgentRuntime(
+            self.registry,
+            llm_config_for_run(self.llm_config, ctx),
+            before_model_call=self.before_model_call,
+            after_model_call=self.after_model_call,
+            http_client=self.http_client,
+        )
+        return await runtime.ask_structured(
+            ctx, task, schema, system=system, repairs=repairs, stats=stats)
 
 
 def _default_ctx_to_dict(ctx: AgentContext) -> dict:

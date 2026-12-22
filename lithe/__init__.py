@@ -25,13 +25,16 @@ Layout:
 """
 # Single source of truth for the package version; pyproject reads it via
 # [tool.setuptools.dynamic] (statically, without importing this module).
-__version__ = "0.4.6"
+__version__ = "0.4.7"
 
 from lithe.actions import (  # noqa: F401
     Action, Reverter, UndoEngine, UndoReport,
 )
 from lithe.context import AgentContext  # noqa: F401
-from lithe.events import Event, EventSink, EventType, to_sse  # noqa: F401
+from lithe.events import (  # noqa: F401
+    EVENTS_VERSION, Event, EventSink, EventType, RunEvent, to_sse,
+    validate_event,
+)
 from lithe.memory import (  # noqa: F401
     DEFAULT_REPLAY_LIMIT, DEFAULT_TOOL_RESULT_CAP, MemoryProvider,
     recap_text, replay_messages, reasoning_summary_text, run_timeline,
@@ -41,12 +44,13 @@ from lithe.modes import (  # noqa: F401
     AgentMode, ToolCategory, categories_for, register_mode,
 )
 from lithe.runtime import (  # noqa: F401
-    DEFAULT_CONTEXT_BUDGET, DEFAULT_REPEAT_CALL_LIMIT, AgentRuntime,
-    LLMConfig, RunStats, RunStatus,
+    AfterModelCall, BeforeModelCall, DEFAULT_CONTEXT_BUDGET,
+    DEFAULT_REPEAT_CALL_LIMIT, AgentRuntime, ContextSummarizer, LLMConfig,
+    ModelCall, RunBudget, RunStats, RunStatus, StructuredAnswer,
 )
 from lithe.tools import (  # noqa: F401
-    ToolHandler, ToolMiddleware, ToolRegistry, ToolResult, ToolSpec,
-    ToolTransform,
+    ToolAfterMiddleware, ToolHandler, ToolMiddleware, ToolRegistry,
+    ToolResult, ToolSpec, ToolTransform,
 )
 from lithe.transports import (  # noqa: F401
     ChatCompletionsTransport, LLMTransport, ResponsesTransport, make_transport,
@@ -58,18 +62,24 @@ from lithe.wire import bearer_headers, user_agent  # noqa: F401
 
 __all__ = [
     "Action", "AgentContext", "AgentMode", "AgentRuntime",
+    "AfterModelCall", "BeforeModelCall",
     "ChatCompletionsTransport",
+    "ContextSummarizer",
     "DEFAULT_CONTEXT_BUDGET", "DEFAULT_REPEAT_CALL_LIMIT",
     "DEFAULT_REPLAY_LIMIT", "DEFAULT_TOOL_RESULT_CAP",
+    "EVENTS_VERSION",
     "Event", "EventSink", "EventType", "LLMConfig", "LLMTransport",
-    "MemoryProvider",
+    "MemoryProvider", "ModelCall",
     "ResponsesTransport",
-    "Reverter", "RunStats", "RunStatus",
-    "ToolCategory", "ToolHandler", "ToolMiddleware", "ToolTransform",
+    "Reverter", "RunBudget", "RunEvent", "RunStats", "RunStatus",
+    "StructuredAnswer",
+    "ToolCategory", "ToolAfterMiddleware", "ToolHandler", "ToolMiddleware",
+    "ToolTransform",
     "ToolRegistry", "ToolResult", "ToolSpec", "UndoEngine", "UndoReport",
     "bearer_headers", "categories_for", "chat_completion", "first_content",
     "make_transport", "register_mode",
     "recap_text", "replay_messages", "reasoning_summary_text",
     "run_timeline", "strip_think",
-    "to_sse", "truncate_tool_result", "user_agent", "window_with_recap",
+    "to_sse", "truncate_tool_result", "user_agent", "validate_event",
+    "window_with_recap",
 ]

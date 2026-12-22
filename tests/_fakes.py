@@ -109,6 +109,35 @@ class KwTransport:
                 "finish_reason": r.get("finish_reason")}
 
 
+# -- the clock -------------------------------------------------------------------
+
+
+class Clock:
+    """A stand-in for the ``time`` module (``perf_counter`` only — all the
+    runtime reads) whose reading the test moves by hand: a time budget is
+    then tested against numbers, not against how fast the machine runs.
+    Install it on one module, e.g. ``monkeypatch.setattr("lithe.runtime.loop.time", clock)``."""
+
+    def __init__(self, now=1000.0):
+        self.now = now
+
+    def perf_counter(self):
+        return self.now
+
+
+class ClockTransport(KwTransport):
+    """A transport whose every model call takes ``seconds`` of ``clock``."""
+
+    def __init__(self, clock: Clock, seconds: float, results):
+        super().__init__(results)
+        self._clock = clock
+        self._seconds = seconds
+
+    async def complete(self, client, **kw):
+        self._clock.now += self._seconds
+        return await super().complete(client, **kw)
+
+
 # -- mocked httpx helpers (transport tests) ---------------------------------------
 
 

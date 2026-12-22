@@ -22,8 +22,13 @@ from lithe.bundles.host import (  # noqa: F401
 from lithe.bundles.images import (  # noqa: F401
     register_image_tools,
 )
+from lithe.bundles.jobs import (  # noqa: F401
+    Job, JobBoard, JobBoardFull, JobLauncher, JobStatus, register_job_tools,
+    snapshot,
+)
 from lithe.bundles.mcp import (  # noqa: F401
-    MCPServerConfig, MCPManager, parse_servers,
+    Authorizer, LoopbackAuthorizer, MCPServerConfig, MCPManager,
+    MemoryTokenStore, TokenStore, parse_servers,
 )
 from lithe.bundles.patch import (  # noqa: F401
     register_apply_patch_tool,
@@ -32,13 +37,19 @@ from lithe.bundles.providers import (  # noqa: F401
     EFFORT_KNOBS, EFFORT_TIERS, OFF_NEVER, PRESETS, apply_preset, effort_levels,
     get_preset, known_providers, register_preset,
 )
+from lithe.bundles.replay import (  # noqa: F401
+    Case, CaseReport, Check, NullRunStore, RECORDING_FORMAT, RECORDING_VERSION,
+    RecordingTransport, ReplayDrift, ReplayTransport, SuiteReport,
+    call_fingerprint, evaluate, evaluate_suite, load_recording,
+)
 from lithe.bundles.sandbox import CodeRunner, register_code_tools  # noqa: F401
 from lithe.bundles.skills import (  # noqa: F401
     PACKAGE_FILE, ROOT_PACKAGE, SKILL_MAIN, RemoteSkillSource, SkillLibrary,
     SkillPackages, register_skill_tool,
 )
 from lithe.bundles.store import (  # noqa: F401
-    BlobStore, ConversationStore, JsonlRunStore, RunStore, StoredAction,
+    BlobStore, ConversationStore, JsonlRunStore, RunStore, SqliteRunStore,
+    StoredAction,
     StoredMessage, StoredRun,
 )
 from lithe.bundles.subagents import (  # noqa: F401

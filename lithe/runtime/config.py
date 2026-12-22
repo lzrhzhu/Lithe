@@ -9,7 +9,7 @@ no loop machinery (that is :mod:`lithe.runtime.loop`).
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from lithe.transports import LLMTransport
@@ -160,15 +160,19 @@ class LLMConfig:
 
 # How a run ended. ``done`` / ``max_steps`` are completions; the rest are
 # cut short, each for a reason the host can show: ``cancelled`` (the stop
-# handle or a task cancellation), ``budget_exceeded`` (cost / token cap),
-# ``empty_response`` (nothing usable came back, including a content-filter
-# block), ``failed`` (a model call raised), ``abandoned`` (the consumer
-# walked away mid-run — set by AgentHost). Typed, so a host switching on it
-# gets exhaustiveness help instead of a silent typo.
+# handle or a task cancellation), ``budget_exceeded`` (a cost, token or time
+# cap — ``RunStats.budget`` says which), ``empty_response`` (nothing usable
+# came back, including a content-filter block), ``failed`` (a model call
+# raised), ``abandoned`` (the consumer walked away mid-run — set by
+# AgentHost). Typed, so a host switching on it gets exhaustiveness help
+# instead of a silent typo.
 RunStatus = Literal[
     "done", "max_steps", "cancelled", "budget_exceeded", "empty_response",
     "failed", "abandoned",
 ]
+
+# The run budget that ended a run as ``budget_exceeded``.
+RunBudget = Literal["cost", "tokens", "duration"]
 
 
 @dataclass
@@ -183,14 +187,21 @@ class RunStats:
     context length of the last call (what the model actually saw —
     the number to compare against ``context_window`` for a fullness gauge).
     ``duration_s`` is the wall-clock length of the run, stamped when it
-    ends (the DONE event carries it too). ``error`` carries the diagnostic
+    ends (the DONE event carries it too). ``budget`` names the cap that
+    ended a ``budget_exceeded`` run (``cost`` / ``tokens`` / ``duration``);
+    ``None`` on every other path. ``error`` carries the diagnostic
     of a failed call (exception class + message, capped) so hosts, stores
     and delegation summaries can show *why* a run failed — not only that
-    it did; ``None`` on every non-failed path.
+    it did;     ``None`` on every non-failed path. ``fallbacks`` names, in order, the
+    endpoints the run was moved to by ``AgentRuntime(fallbacks=)`` after a
+    call failed on the one before it — empty when the run stayed on its
+    primary.
     """
     final_text: str = ""
     status: RunStatus = "done"
     error: str | None = None
+    budget: RunBudget | None = None
+    fallbacks: list[str] = field(default_factory=list)
     last_step: int = 0
     duration_s: float = 0.0
     total_cost: float = 0.0

@@ -66,12 +66,20 @@ What a preset deliberately does and does not carry:
   - ``input`` — the modalities the model takes, for a host deciding what
     to send it. It goes on no wire itself.
 
-  A model no entry names keeps the platform's fields alone. A field to
-  be sent is written here only where a request of that shape was answered
-  by the live endpoint. Limits and modalities are the platform's own
-  catalog values, asked of the endpoint once on the day they were written
-  (the output limit as a request's ``max_tokens``, an image where
-  ``image`` is named), and expire like any preset.
+  A model no entry names keeps the platform's fields alone, save for its
+  effort table, which two more keys of a preset may still give it:
+  ``effort_by_family`` — ``(family, table)`` pairs, the first whose family
+  name the model's id contains winning, longest family first (Anthropic's
+  models differ by family, and an id a relay decorates still carries the
+  family's name) — and ``effort``, the platform's own table, for a gateway
+  that speaks one normalized vocabulary for every model behind it
+  (OpenRouter's). A field to be sent is written here only where a request
+  of that shape was answered by the live endpoint — or where the
+  platform's documentation states it, which is said where it is so.
+  Limits and modalities are the platform's own catalog values, asked of
+  the endpoint once on the day they were written (the output limit as a
+  request's ``max_tokens``, an image where ``image`` is named), and expire
+  like any preset.
 
   OpenCode Go's entries are two tables read side by side:
   :data:`_GO_CATALOG`, the catalog's line per model, and
@@ -91,6 +99,15 @@ is the catalog's limits per model — DeepSeek's says its output limit too
   endpoint: an image was sent to no model of either. Kimi Code's are the
   one table read of a documentation alone — the subscription's API, asked
   of no endpoint when it was written on 2026-12-13 — and its tables say so.
+
+  Read of a documentation alone on 2026-12-16, and asked of no endpoint
+  for it: the effort tables of Zhipu's and OpenAI's models (``zai``,
+  ``openai``), OpenRouter's platform table, Anthropic's family tables, and
+  Model Studio's for the models its catalog lists and its documentation
+  describes — beside what the endpoint had said of a model on 2026-12-10
+  where that is kept (the modes it does not read, the values it names in
+  a 400). Each such table says so where it stands. Six of Model Studio's
+  models have no table: their pages say nothing of a thinking mode.
 - ``max_tokens_by_model`` / ``context_window_by_model`` — the two knobs
   that are per-model by nature (and ``max_tokens`` is mandatory on one
   protocol), by model *family*: the fallback for an id a relay decorates
@@ -131,7 +148,7 @@ from typing import Any
 
 # Keys that are LLMConfig fields vs. this module's own metadata.
 _PRESET_META_KEYS = ("notes", "models", "max_tokens_by_model", "context_window_by_model",
-                     "adaptive_thinking")
+                     "effort_by_family", "effort")
 _PRESET_CONFIG_KEYS = ("base_url", "transport", "document_format",
                        "extra_body", "default_headers", "pricing", "max_tokens",
                        "context_window")
@@ -199,9 +216,9 @@ OFF_NEVER = "never"
 # platform — one per effort table — and what :func:`apply_preset` writes
 # for a tier's value through it. Each is a shape a live endpoint answered
 # with, the tables below naming where (``reasoning`` alone is a platform's
-# documentation, asked of no endpoint by this module yet); one is added
-# when an endpoint shows it, never ahead of it. A level is the platform's
-# own word unless the cell says otherwise.
+# documentation still — OpenRouter's — asked of no endpoint by this
+# module); one is added when an endpoint shows it, never ahead of it. A
+# level is the platform's own word unless the cell says otherwise.
 #
 # - ``reasoning_effort`` — the word, top-level (a Responses path's
 #   frontend spells it ``reasoning.effort`` itself); ``off`` is the word
@@ -218,19 +235,6 @@ OFF_NEVER = "never"
 #   ask for; ``off`` sends ``false``, or nothing where the cell is ``None``.
 EFFORT_KNOBS: tuple[str, ...] = (
     "reasoning_effort", "reasoning", "adaptive", "thinking", "enable_thinking")
-
-# The Messages protocol's adaptive thinking mode per model family. The
-# newest models take ONLY this mode (a manual ``type: "enabled"`` budget is
-# a 400 on them); on 4.6 it is the recommended one and the manual budget is
-# deprecated; older models do not know it. When the host turns thinking on
-# via ``reasoning_effort``, the preset names adaptive for these families in
-# ``extra_body["thinking"]["type"]`` (the transport reads it) — a host that
-# sets the thinking object itself keeps the last word per key.
-_ANTHROPIC_ADAPTIVE_THINKING: tuple[str, ...] = (
-    "claude-fable-5", "claude-mythos-5", "claude-mythos-preview",
-    "claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6",
-    "claude-sonnet-5", "claude-sonnet-4-6",
-)
 
 # The tables several models share, each flat as any entry's own: a cell
 # holds the model's word, so a tier keeps its own name wherever the
@@ -260,6 +264,65 @@ _LOW_HIGH_MAX = {"knob": "reasoning_effort", "off": "none",
 # default once it is on.
 _OFF_ALONE = {"knob": "reasoning_effort", "off": "none",
               "low": None, "medium": None, "high": None}
+# The levels a platform carries past the four, where the endpoint named
+# them: none to max, and none to xhigh where it has no max; the same for a
+# model that thinks only when asked.
+_EFFORT_FULL = {**_EFFORT_NONE, "minimal": "minimal", "xhigh": "xhigh", "max": "max"}
+_EFFORT_XHIGH = {**_EFFORT_NONE, "minimal": "minimal", "xhigh": "xhigh"}
+_EFFORT_ASKED_FULL = {**_EFFORT_DEFAULT_OFF, "minimal": "minimal",
+                      "xhigh": "xhigh", "max": "max"}
+# Nothing to ask for. The model does not think (``_NO_THINKING``), or
+# thinks always and reads no level (``_THINKING_ONLY``): every tier sends
+# nothing. A model that thinks by default at one setting and is switched
+# off by the ``thinking`` object alone (``_SWITCH_ALONE``).
+_NO_THINKING = {"knob": "enable_thinking", "off": None,
+                "low": None, "medium": None, "high": None}
+_THINKING_ONLY = {"knob": "reasoning_effort", "off": OFF_NEVER,
+                  "low": None, "medium": None, "high": None}
+_SWITCH_ALONE = {"knob": "thinking", "off": "disabled",
+                 "low": None, "medium": None, "high": None}
+
+# Anthropic's effort table per model family, read of the documentation on
+# 2026-12-16 and asked of no endpoint: three ways a Claude model thinks.
+# - Claude 5 and later, and Mythos Preview: thinking is on by default and
+#   adaptive is the only mode (a manual budget is a 400). Fable 5, Mythos 5,
+#   Opus 5.5, Sonnet 5.5 and Mythos Preview reject ``thinking.type:
+#   disabled`` — thinking cannot be turned off on them; Opus 5, Sonnet 5 and
+#   Haiku 5.5 take it (a 400 beside effort ``xhigh`` or ``max``, so ``off``
+#   is sent alone). The levels are low / medium / high / xhigh / max.
+# - Opus 4.8, 4.7, 4.6 and Sonnet 4.6: adaptive only, and thinking is off
+#   until a tier is asked for. (4.6 lists no ``xhigh``; the cell stays as
+#   it was, the kernel's word sent as given.)
+# - Opus 4.5, Sonnet 4.5, Haiku 4.5 and the earlier models that support
+#   thinking at all (4.1, 4, Sonnet 4, 3.7 Sonnet, 3.5): the manual budget
+#   is the only mode and thinking is off until asked; the transport maps a
+#   level onto a budget, so the cells are the kernel's words and ``off``
+#   sends nothing.
+# Matched as a substring of the model id, longest family first; a model
+# outside the table keeps nothing.
+_ANTHROPIC_EFFORT_BY_FAMILY: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("claude-opus-5-5", {**_ADAPTIVE, "off": OFF_NEVER}),
+    ("claude-sonnet-5-5", {**_ADAPTIVE, "off": OFF_NEVER}),
+    ("claude-fable-5", {**_ADAPTIVE, "off": OFF_NEVER}),
+    ("claude-mythos-5", {**_ADAPTIVE, "off": OFF_NEVER}),
+    ("claude-mythos-preview", {**_ADAPTIVE, "off": OFF_NEVER}),
+    ("claude-opus-5", _ADAPTIVE),
+    ("claude-sonnet-5", _ADAPTIVE),
+    ("claude-haiku-5", _ADAPTIVE),
+    ("claude-opus-4-8", {**_ADAPTIVE, "off": None}),
+    ("claude-opus-4-7", {**_ADAPTIVE, "off": None}),
+    ("claude-opus-4-6", {**_ADAPTIVE, "off": None}),
+    ("claude-sonnet-4-6", {**_ADAPTIVE, "off": None}),
+    ("claude-opus-4-5", _EFFORT_DEFAULT_OFF),
+    ("claude-opus-4-1", _EFFORT_DEFAULT_OFF),
+    ("claude-opus-4-2025", _EFFORT_DEFAULT_OFF),
+    ("claude-sonnet-4-5", _EFFORT_DEFAULT_OFF),
+    ("claude-sonnet-4-2025", _EFFORT_DEFAULT_OFF),
+    ("claude-haiku-4-5", _EFFORT_DEFAULT_OFF),
+    ("claude-3-7-sonnet", _EFFORT_DEFAULT_OFF),
+    ("claude-3-5-sonnet", _EFFORT_DEFAULT_OFF),
+    ("claude-3-5-haiku", _EFFORT_DEFAULT_OFF),
+)
 
 # What OpenCode Go's catalog (``GET {root}/v1/models``, no auth) said on
 # 2026-12-10 of each text model an account could call there, as
@@ -463,13 +526,17 @@ _DASHSCOPE_BEIJING_CATALOG: dict[str, tuple[int | None, int | None, tuple[str, .
 # kernel's own word, taken as given — each was asked, by name, of
 # qwen3.8-flash, qwen3.5-27b, kimi-k3 and deepseek-v4.1-flash. glm-5.3
 # names ``low`` / ``high`` / ``max`` in its 400 and no ``medium``, so its
-# ``medium`` asks for ``high``.
+# ``medium`` asks for ``high``. The levels past the four are the endpoint's
+# own list too, read of the 400 an unknown value earns
+# (``DASH_EFFORT_VOCABULARY`` in ``examples/verify_vendors.py``): sent by
+# name on the four models above alone. deepseek-v4.1-flash also names
+# ``ultra``, which no table can spell, so that one is left to the host.
 _DASHSCOPE_BEIJING_CHECKED: dict[str, dict[str, Any]] = {
     "MiniMax-M2.5": {"effort": _EFFORT_NEVER},
     "deepseek-v4-flash-0731": {"effort": _THINKING_OFF},
-    "deepseek-v4-pro": {"effort": _THINKING_OFF},
+    "deepseek-v4-pro": {"effort": {**_THINKING_OFF, "xhigh": "xhigh", "max": "max"}},
     "deepseek-v4-pro-0813": {"effort": _EFFORT_NONE},
-    "deepseek-v4.1-flash": {"effort": _EFFORT_NONE},
+    "deepseek-v4.1-flash": {"effort": _EFFORT_FULL},
     "deepseek-v4.1-flash-1017": {"effort": _EFFORT_NONE},
     "glm-5": {"effort": _EFFORT_NONE},
     "glm-5.1": {"effort": _EFFORT_NONE},
@@ -479,8 +546,8 @@ _DASHSCOPE_BEIJING_CHECKED: dict[str, dict[str, Any]] = {
     "glm-5.3-prime": {"effort": _EFFORT_NEVER},
     "glm-5.4": {"effort": _EFFORT_NEVER},
     "kimi-k2.7-code": {"effort": _EFFORT_NEVER},
-    "kimi-k3": {"effort": _EFFORT_NONE},
-    "kimi-k3.1-pro": {"effort": _EFFORT_NONE},
+    "kimi-k3": {"effort": _EFFORT_FULL},
+    "kimi-k3.1-pro": {"effort": _EFFORT_FULL},
     "qwen-flash": {"effort": _ENABLE_THINKING},
     "qwen-flash-2025-07-28": {"effort": _ENABLE_THINKING},
     "qwen-plus": {"effort": _ENABLE_THINKING},
@@ -488,7 +555,7 @@ _DASHSCOPE_BEIJING_CHECKED: dict[str, dict[str, Any]] = {
     "qwen-plus-2025-12-01": {"effort": _ENABLE_THINKING},
     "qwen-plus-latest": {"effort": _ENABLE_THINKING},
     "qwen3.5-122b-a10b": {"effort": _EFFORT_NONE},
-    "qwen3.5-27b": {"effort": _EFFORT_NONE},
+    "qwen3.5-27b": {"effort": _EFFORT_XHIGH},
     "qwen3.5-35b-a3b": {"effort": _EFFORT_NONE},
     "qwen3.5-397b-a17b": {"effort": _EFFORT_NONE},
     "qwen3.5-flash": {"effort": _EFFORT_NONE},
@@ -500,7 +567,7 @@ _DASHSCOPE_BEIJING_CHECKED: dict[str, dict[str, Any]] = {
     "qwen3.6-35b-a3b": {"effort": _EFFORT_NONE},
     "qwen3.6-flash": {"effort": _EFFORT_NONE},
     "qwen3.6-flash-2026-04-16": {"effort": _EFFORT_NONE},
-    "qwen3.6-plus": {"effort": _EFFORT_NONE},
+    "qwen3.6-plus": {"effort": _EFFORT_XHIGH},
     "qwen3.6-plus-2026-04-02": {"effort": _EFFORT_NONE},
     "qwen3.7-flash": {"effort": _EFFORT_NONE},
     "qwen3.7-flash-2026-07-15": {"effort": _EFFORT_NONE},
@@ -509,18 +576,66 @@ _DASHSCOPE_BEIJING_CHECKED: dict[str, dict[str, Any]] = {
     "qwen3.7-max-2026-05-20": {"effort": _EFFORT_NONE},
     "qwen3.7-max-2026-06-08": {"effort": _EFFORT_NONE},
     "qwen3.7-max-preview": {"effort": _EFFORT_NEVER},
-    "qwen3.7-plus": {"effort": _EFFORT_NONE},
+    "qwen3.7-plus": {"effort": _EFFORT_XHIGH},
     "qwen3.7-plus-2026-05-26": {"effort": _EFFORT_NONE},
     "qwen3.8-2.4t-a95b": {"effort": _EFFORT_NEVER},
     "qwen3.8-27b": {"effort": _EFFORT_NONE},
-    "qwen3.8-flash": {"effort": _EFFORT_NONE},
-    "qwen3.8-max": {"effort": _EFFORT_NONE},
+    "qwen3.8-flash": {"effort": _EFFORT_FULL},
+    "qwen3.8-max": {"effort": _EFFORT_FULL},
     "qwen3.8-max-0902": {"effort": _EFFORT_NONE},
     "qwen3.8-omni-flash": {"effort": _EFFORT_NONE},
     "qwen4-35b-a3b": {"effort": _EFFORT_NONE},
-    "qwen4-max": {"effort": _EFFORT_NONE},
+    "qwen4-max": {"effort": _EFFORT_FULL},
     "tongyi-xiaomi-analysis-pro": {"effort": _ENABLE_THINKING},
 }
+
+# What was read for a model on 2026-12-16 of Model Studio's documentation
+# (the deep-thinking guide, the OpenAI-compatible reference, the text
+# generation and omni model lists, the Kimi and GUI pages), beside what the
+# endpoint had said of it on 2026-12-10 (docs/plan-vendor-frontends.md,
+# 0.5), and asked of no endpoint for it. Four shapes:
+# - reads ``reasoning_effort``, none to max (the endpoint's own 400 named
+#   the values), and thinks only when asked: ``off`` sends nothing;
+# - hybrid, off by default and switched by ``enable_thinking`` alone — the
+#   endpoint: it reads no ``reasoning_effort`` — so every level asks for it;
+# - does not think: the documentation's own list says no thinking mode, and
+#   the endpoint saw none even with ``enable_thinking: true`` (the three
+#   qwen-plus snapshots, though the guide calls 2025-04-28 and later hybrid;
+#   the character models; qwen-mt; qwen-long; qwen-max; Qwen3.5-Omni; and
+#   ``gui-plus``, the GUI pages naming its dated snapshot alone as hybrid);
+# - thinking only, as the guide says of the distilled r1 models: no level
+#   to ask for and no way off.
+# Six models the catalog lists have no table, their pages saying nothing of
+# a thinking mode: qwen-doc-turbo, qwen-vl-ocr and its 2025-11-20 snapshot,
+# qwen3.5-ocr, tongyi-intent-detect-v3, tongyi-xiaomi-analysis-flash.
+_DASHSCOPE_BEIJING_READ: dict[str, dict[str, Any]] = {
+    "kimi-k2.5": {"effort": _EFFORT_ASKED_FULL},
+    "kimi-k2.6": {"effort": _EFFORT_ASKED_FULL},
+    "qwen3-vl-plus": {"effort": _EFFORT_ASKED_FULL},
+    "qwen3-coder-flash": {"effort": _ENABLE_THINKING},
+    "qwen3-coder-flash-2025-07-28": {"effort": _ENABLE_THINKING},
+    "qwen3-omni-flash": {"effort": _ENABLE_THINKING},
+    "gui-plus-2026-02-26": {"effort": _ENABLE_THINKING},
+    "deepseek-r1-distill-qwen-1.5b": {"effort": _THINKING_ONLY},
+    "gui-plus": {"effort": _NO_THINKING},
+    "qwen-long": {"effort": _NO_THINKING},
+    "qwen-max": {"effort": _NO_THINKING},
+    "qwen-max-longcontext": {"effort": _NO_THINKING},
+    "qwen-mt-flash": {"effort": _NO_THINKING},
+    "qwen-mt-lite": {"effort": _NO_THINKING},
+    "qwen-mt-plus": {"effort": _NO_THINKING},
+    "qwen-plus-2025-01-25": {"effort": _NO_THINKING},
+    "qwen-plus-2025-04-28": {"effort": _NO_THINKING},
+    "qwen-plus-2025-11-05": {"effort": _NO_THINKING},
+    "qwen-plus-character": {"effort": _NO_THINKING},
+    "qwen-flash-character": {"effort": _NO_THINKING},
+    "qwen-flash-character-2026-02-26": {"effort": _NO_THINKING},
+    "qwen3.5-omni-flash": {"effort": _NO_THINKING},
+    "qwen3.5-omni-flash-2026-03-15": {"effort": _NO_THINKING},
+    "qwen3.5-omni-plus": {"effort": _NO_THINKING},
+    "qwen3.5-omni-plus-2026-03-15": {"effort": _NO_THINKING},
+}
+_DASHSCOPE_BEIJING_ROWS = {**_DASHSCOPE_BEIJING_CHECKED, **_DASHSCOPE_BEIJING_READ}
 
 # What DeepSeek's official catalog (``GET /models``, with the key) said on
 # 2026-12-09 of each model it lists, as ``(context window, output limit,
@@ -553,13 +668,17 @@ _DEEPSEEK_CATALOG: dict[str, tuple[int, int, tuple[str, ...]]] = {
 # effort table. Both models think by default and are switched off by their
 # own ``reasoning_effort: "none"`` (``thinking: {"type": "disabled"}`` does
 # it too), asked through the runtime on 2026-12-10: switched off, a reply
-# carries no chain and no reasoning count. The other levels the endpoint
-# names — ``minimal``, ``low``, ``medium``, ``high``, ``xhigh``, ``ultra``,
-# ``max``, ``high`` the default — are the kernel's own words, taken as
-# given with thinking on, and any other value is a 422 naming them.
+# carries no chain and no reasoning count. The levels are the four the
+# documentation names (read on 2026-12-16: the API reference's enum is
+# ``none`` / ``low`` / ``high`` / ``max``, ``high`` the default; minimal,
+# medium, xhigh and ultra are aliases kept for older software, mapping to
+# low, high, high and max), so the tier between asks for ``high``. The
+# endpoint's 422 names those eight raw values, and a raw ``medium`` is what
+# the table sent until that day; ``ultra`` is no tier of the kernel's and
+# is left to the host's word.
 _DEEPSEEK_CHECKED: dict[str, dict[str, Any]] = {
-    "deepseek-flash": {"effort": _EFFORT_NONE},
-    "deepseek-v4-pro": {"effort": _EFFORT_NONE},
+    "deepseek-flash": {"effort": _LOW_HIGH_MAX},
+    "deepseek-v4-pro": {"effort": _LOW_HIGH_MAX},
 }
 
 # What Moonshot's mainland-China catalog (``GET /v1/models``, with the key)
@@ -652,6 +771,96 @@ _KIMI_CODE_CN_ROWS: dict[str, dict[str, Any]] = {
     "kimi-for-coding-highspeed": {"effort": _OFF_ALONE},
 }
 
+# OpenAI's reasoning models, read of the documentation on 2026-12-16
+# (developers.openai.com: the models catalog, each model's page and the
+# reasoning guide) and asked of no endpoint. An entry carries its effort
+# table alone: no limit is written, the kernel's spelling of an output
+# limit for a reasoning model not having been asked of this endpoint.
+# - gpt-6.1-terra, gpt-6-luna, gpt-5.6-sol, gpt-5.6 (an alias routing to
+#   gpt-5.6-sol), gpt-5.6-luna: none, low, medium (the default), high,
+#   xhigh, max. No current page lists ``minimal``.
+# - gpt-5.5 and gpt-5.4-mini (which defaults to none): no max.
+# - gpt-6.3-astra and gpt-6.2-sol: low to max and no none among their
+#   values — 6.2's page says a request setting it is rejected.
+# - gpt-6-astra, gpt-6.2-astra and gpt-6.1-sol (minimal too on the last):
+#   documented for rejecting none, and for no level; low / medium / high
+#   are the kernel's words, sent as given.
+# The models the catalog labels deprecated or shut down have no entry.
+_OPENAI_NONE_XHIGH = {"knob": "reasoning_effort", "off": "none", "low": "low",
+                      "medium": "medium", "high": "high", "xhigh": "xhigh"}
+_OPENAI_NONE_MAX = {**_OPENAI_NONE_XHIGH, "max": "max"}
+_OPENAI_EFFORT: dict[str, dict[str, Any]] = {
+    "gpt-6.3-astra": {"effort": {**_EFFORT_NEVER, "xhigh": "xhigh", "max": "max"}},
+    "gpt-6.2-sol": {"effort": {**_EFFORT_NEVER, "xhigh": "xhigh", "max": "max"}},
+    "gpt-6.2-astra": {"effort": _EFFORT_NEVER},
+    "gpt-6.1-terra": {"effort": _OPENAI_NONE_MAX},
+    "gpt-6-luna": {"effort": _OPENAI_NONE_MAX},
+    "gpt-6-astra": {"effort": _EFFORT_NEVER},
+    "gpt-6.1-sol": {"effort": _EFFORT_NEVER},
+    "gpt-5.6-sol": {"effort": _OPENAI_NONE_MAX},
+    "gpt-5.6": {"effort": _OPENAI_NONE_MAX},
+    "gpt-5.6-luna": {"effort": _OPENAI_NONE_MAX},
+    "gpt-5.5": {"effort": _OPENAI_NONE_XHIGH},
+    "gpt-5.4-mini": {"effort": _OPENAI_NONE_XHIGH},
+}
+
+# Zhipu's GLM models on BigModel, read of the documentation on 2026-12-16
+# (docs.bigmodel.cn: the deep-thinking guide, the thinking-mode page, the
+# model overview, the chat-completions reference and the pages of glm-5.4,
+# 5.3, 5.3-flash and 5.2) and asked of no endpoint. Every model from
+# GLM-4.5 on thinks by default. An entry carries its effort table alone:
+# the overview states its limits as 1M / 200K / 128K, which name no count.
+# - glm-5.4, glm-5.3, glm-5.3-flash and glm-5.3-flashx think always —
+#   ``thinking.type: disabled`` is an error — and take ``reasoning_effort``
+#   of low / high / max alone (the default max), every other value an
+#   error. The tier between asks for ``high``: the fold is the platform's
+#   own, written in the same guide for its Coding Plan.
+# - glm-5.2 is switched off by ``reasoning_effort: none`` and takes none /
+#   minimal / low / medium / high / xhigh / max (the default max), low and
+#   medium mapping to high and xhigh to max, as the guide says.
+# - the rest are switched off by ``thinking.type: disabled`` alone and
+#   read no level: ``reasoning_effort`` is for GLM-5.2 and later.
+# The guide's own example is headed "only GLM-5.2 supports disabling"; its
+# parameter text and the thinking-mode page exclude the thinking-only
+# models alone, and those are followed here.
+_ZAI_EFFORT: dict[str, dict[str, Any]] = {
+    "glm-5.4": {"effort": {**_LOW_HIGH_MAX, "off": OFF_NEVER}},
+    "glm-5.3": {"effort": {**_LOW_HIGH_MAX, "off": OFF_NEVER}},
+    "glm-5.3-flash": {"effort": {**_LOW_HIGH_MAX, "off": OFF_NEVER}},
+    "glm-5.3-flashx": {"effort": {**_LOW_HIGH_MAX, "off": OFF_NEVER}},
+    "glm-5.2": {"effort": {"knob": "reasoning_effort", "off": "none",
+                           "minimal": "minimal", "low": "high", "medium": "high",
+                           "high": "high", "xhigh": "max", "max": "max"}},
+    "glm-5.1": {"effort": _SWITCH_ALONE},
+    "glm-5": {"effort": _SWITCH_ALONE},
+    "glm-5-turbo": {"effort": _SWITCH_ALONE},
+    "glm-5v-turbo": {"effort": _SWITCH_ALONE},
+    "glm-4.7": {"effort": _SWITCH_ALONE},
+    "glm-4.7-flash": {"effort": _SWITCH_ALONE},
+    "glm-4.7-flashx": {"effort": _SWITCH_ALONE},
+    "glm-4.6": {"effort": _SWITCH_ALONE},
+    "glm-4.6v": {"effort": _SWITCH_ALONE},
+    "glm-4.5": {"effort": _SWITCH_ALONE},
+    "glm-4.5-air": {"effort": _SWITCH_ALONE},
+    "glm-4.5-flash": {"effort": _SWITCH_ALONE},
+}
+
+# OpenRouter's platform table, read of the documentation on 2026-12-16
+# (openrouter.ai/docs: the reasoning-tokens guide and the chat-completions
+# reference) and asked of no endpoint. The gateway normalizes the thinking
+# controls of every model behind it into one vocabulary —
+# ``reasoning.effort`` of none / minimal / low / medium / high / xhigh /
+# max — so the one table serves every model no entry names, the kernel's
+# tiers being its words as given. Which of them a model takes is the
+# catalog's to say (``supported_parameters`` naming ``reasoning``,
+# ``reasoning.supported_efforts``, ``reasoning.mandatory`` — such a model
+# rejects none), and a level a model lacks is mapped to the nearest one. A
+# top-level ``reasoning_effort`` is the same setting in shorthand.
+_OPENROUTER_EFFORT: dict[str, Any] = {"knob": "reasoning", "off": "none",
+                                      "minimal": "minimal", "low": "low",
+                                      "medium": "medium", "high": "high",
+                                      "xhigh": "xhigh", "max": "max"}
+
 
 def _copied(value: Any) -> Any:
     """The value, sharing no dict with the preset it was read from."""
@@ -690,10 +899,22 @@ PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://api.openai.com/v1",
         "transport": "chat",
         "document_format": "files-api",
+        "models": _OPENAI_EFFORT,
         "notes": "官方端点对未知参数严格：extra_body 里只放确定支持的字段"
                  "（top_p/seed/response_format 等）。推理模型可改用 responses "
                  "transport（base_url 需为完整 /responses 端点 URL）。文档输入走"
-                 "files-api 两步上传（先 POST /files 拿 file_id 再引用块）。",
+                 "files-api 两步上传（先 POST /files 拿 file_id 再引用块）。"
+                 "推理档位：条目读自 2026-12-16 的官方文档，没有向端点问过，"
+                 "只带档位表。gpt-6.1-terra、gpt-6-luna、gpt-5.6-sol、gpt-5.6"
+                 "（gpt-5.6-sol 的别名）、gpt-5.6-luna 取 none/low/medium/high/"
+                 "xhigh/max，默认 medium；gpt-5.5 与 gpt-5.4-mini 没有 max；"
+                 "gpt-6.3-astra、gpt-6.2-sol 取 low/medium/high/xhigh/max、"
+                 "没有 none；gpt-6-astra、gpt-6.2-astra、gpt-6.1-sol 拒绝 none，"
+                 "off 写 never（这三个的页面没有列档位，low/medium/high 是内核"
+                 "的词原样发）。目录里标成弃用或已停的模型没有条目。文档说"
+                 "gpt-6-luna 在 chat-completions 上只有 reasoning_effort 为 none "
+                 "时才能调用工具，gpt-6.1-terra 的工具调用只支持 Responses API："
+                 "带工具用 responses transport。",
     },
     "anthropic": {
         "base_url": "https://api.anthropic.com/v1",
@@ -704,10 +925,20 @@ PRESETS: dict[str, dict[str, Any]] = {
                  "默认值（opus-4/sonnet-4 系 32000，3.7 sonnet 与 4.5 haiku "
                  "64000，5 系 128000，3.5 系 8192），表外模型用传输层下限 4096；"
                  "超出所用模型上限时端点会 400 并说明上限，在档案里设 max_tokens 即可。"
-                 "推理强度 reasoning_effort 开启思考：老模型用手动预算（low/medium/high → "
-                 "2k/8k/16k，minimal 不开启）；只接受 adaptive thinking 的模型（5 系、"
-                 "opus-4.7/4.8、4.6 系）预设自动改用 adaptive 模式，等级经 "
-                 "output_config.effort 传；需精确预算经 extra_body 设 thinking 对象"
+                 "推理强度 reasoning_effort 选档位，档位表按模型族给（读自 "
+                 "2026-12-16 的官方文档，没有向端点问过）。opus-4.5、sonnet-4.5、"
+                 "haiku-4-5 及更早支持思考的模型只有手动预算一种模式、默认不思考，"
+                 "low/medium/high 由传输层译成 2k/8k/16k 的 budget_tokens（minimal "
+                 "不开启），off 什么都不发；opus-4.6、sonnet-4.6、opus-4.7/4.8 只走 "
+                 "adaptive 模式、默认不思考，要档位时预设写 thinking.type: adaptive，"
+                 "等级经 output_config.effort 传（4.6 的文档没列 xhigh，表里照旧有）；"
+                 "Claude 5 及之后的模型（opus-5、opus-5-5、sonnet-5、sonnet-5-5、"
+                 "haiku-5、fable-5 系、mythos-5 系、mythos-preview）默认就在思考、"
+                 "只走 adaptive 模式，档位 low/medium/high/xhigh/max（opus-5-5 与 "
+                 "haiku-5-5 默认 medium，其余默认 high）；opus-5、sonnet-5、haiku-5-5 "
+                 "的 off 是 thinking.type: disabled（带 xhigh/max 时是 400，所以单独"
+                 "发），fable/mythos 5 系、opus-5-5、sonnet-5-5、mythos-preview 关"
+                 "不掉，off 写 never；需精确预算经 extra_body 设 thinking 对象"
                  "（与 reasoning_effort 二选一）。开启思考时 temperature 自动省略；"
                  "Fable/Mythos 5、Opus 4.7/4.8、Sonnet 5 在每个请求上都拒绝非默认 "
                  "temperature/top_p/top_k，内核会去掉后重试并记住。"
@@ -718,16 +949,23 @@ PRESETS: dict[str, dict[str, Any]] = {
                  "支持 data:/https: URL。",
         "max_tokens_by_model": _ANTHROPIC_MAX_TOKENS,
         "context_window_by_model": _ANTHROPIC_CONTEXT_WINDOW,
-        "adaptive_thinking": _ANTHROPIC_ADAPTIVE_THINKING,
+        "effort_by_family": _ANTHROPIC_EFFORT_BY_FAMILY,
     },
     "zai": {
         "base_url": "https://open.bigmodel.cn/api/paas/v4",
         "transport": "chat",
         "document_format": "none",
-        "notes": "智谱开放平台。GLM 思考模型的 thinking 开关（如 "
-                  '{"thinking": {"type": "enabled"}}）经 extra_body 按需开启；'
-                  "非思考模型不要带。chat content 不收文档块，文档理解走"
-                  "run_code 提取文本。",
+        "models": _ZAI_EFFORT,
+        "notes": "智谱开放平台。GLM-4.5 起的模型都支持深度思考、默认开启"
+                 "（5.4、5.3 系和 4.7 强制思考，其余由模型自动判断）：关掉用 "
+                 "thinking.type: disabled（经 extra_body），条目的 off 一档写的就是"
+                 "它；glm-5.4、glm-5.3、glm-5.3-flash、glm-5.3-flashx 关不掉，off "
+                 "写 never。推理强度 reasoning_effort 只有 glm-5.2 及以上的模型读："
+                 "5.4 与 5.3 系只认 low/high/max，medium 要的是 high；glm-5.2 认 "
+                 "none/minimal/low/medium/high/xhigh/max，low 和 medium 都映射为 "
+                 "high、xhigh 映射为 max。条目读自 2026-12-16 的官方文档，没有向"
+                 "端点问过，只带档位表（文档的上限只写 1M、200K 这样的约数）。"
+                 "chat content 不收文档块，文档理解走 run_code 提取文本。",
     },
     "deepseek": {
         "base_url": "https://api.deepseek.com",
@@ -749,10 +987,12 @@ PRESETS: dict[str, dict[str, Any]] = {
                   "和端点自己说的；有了条目，这两个模型的每个请求都带 "
                   "max_tokens: 393216（12-10 实测两个模型都接受；宿主自己设的 "
                   "max_tokens 仍然优先；不设时端点"
-                  "默认 8K，思考模式 64K、effort 为 max 时 128K），上下文长度"
-                  "也让内核的中途裁剪按 token 校准。off 一档是模型自己的 "
-                  "reasoning_effort: none；文档给的映射是 minimal→low、"
-                  "medium/xhigh→high、ultra→max。"
+                   "默认 8K，思考模式 64K、effort 为 max 时 128K），上下文长度"
+                   "也让内核的中途裁剪按 token 校准。档位表是文档列的四个值"
+                   "（2026-12-16 读 API 参考）：off 一档是模型自己的 "
+                   "reasoning_effort: none，low/high/max 照发，medium 要的是 high；"
+                   "minimal、medium、xhigh、ultra 是为兼容旧软件留的别名，端点的 "
+                   "422 也列这八个原值（此前 medium 是原样发的）。"
                   "输入模态取目录的 input_modalities（2026-12-10 读文档，同日在线"
                   "核对，目录自己说的与条目一致；没有给模型发过图像）："
                   "deepseek-flash 收文本和图像（image_url 里放 base64 "
@@ -772,27 +1012,43 @@ PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://openrouter.ai/api/v1",
         "transport": "chat",
         "document_format": "inline-file",
+        "effort": _OPENROUTER_EFFORT,
         "notes": "归因头 HTTP-Referer / X-Title 经 default_headers 自带值设置；"
-                  "路由（route/provider 等字段）与用量统计字段按需经 extra_body。"
-                  "推理强度经 extra_body 的 reasoning 对象（如 "
-                  '{"reasoning": {"effort": "high"}}，预算制模型可用 '
-                  "max_tokens）；模型能力见 /models 的 supported_parameters。"
-                  "文档输入用内联 file 块（filename + file_data data-URL），"
-                  "自建的同格式路由同样适用，只需改 base_url。",
+                 "路由（route/provider 等字段）与用量统计字段按需经 extra_body。"
+                 "推理强度：平台把各家的写法归一成 reasoning.effort 一个词表"
+                 "（none/minimal/low/medium/high/xhigh/max），预设带一张平台级的"
+                 "档位表，没有条目的模型也按它把档位译成 reasoning 对象（如 "
+                 '{"reasoning": {"effort": "high"}}；读自 2026-12-16 的官方文档，'
+                 "没有向端点问过）；预算制模型可用 reasoning.max_tokens，它与 "
+                 "effort 不能同时给。哪些模型支持哪几档看 /models 的 "
+                 "supported_parameters 和 reasoning.supported_efforts："
+                 "reasoning.mandatory 为真的模型拒绝 none，模型没有的档位由 "
+                 "OpenRouter 就近映射。文档输入用内联 file 块"
+                 "（filename + file_data data-URL），"
+                 "自建的同格式路由同样适用，只需改 base_url。",
     },
     "qwen": {
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "transport": "chat",
         "document_format": "none",
-        "notes": "阿里云百炼 OpenAI 兼容模式。Qwen3 系列的 enable_thinking 等"
-                  "开关因模型而异，经 extra_body 按所用模型设置。chat content "
-                  "不收文档块。",
+        "models": _entries(_DASHSCOPE_BEIJING_CATALOG, _DASHSCOPE_BEIJING_ROWS),
+        "notes": "阿里云百炼 OpenAI 兼容模式，北京地域的根地址——与 "
+                 "dashscope_beijing 是同一个端点，这里用的是通用 chat 前端，"
+                 "所以条目是同一份平台事实：目录的上限和档位表（多数问过端点，"
+                 "2026-12-16 按文档补的那些没有）。思考开关因模型而异，由条目的"
+                 "档位表按 reasoning_effort 选出的档位给出。chat content "
+                 "不收文档块。",
     },
     "moonshot": {
         "base_url": "https://api.moonshot.cn/v1",
         "transport": "chat",
         "document_format": "none",
-        "notes": "Kimi 系列模型。chat content 不收文档块。",
+        "models": _entries(_MOONSHOT_CN_CATALOG, _MOONSHOT_CN_CHECKED),
+        "notes": "Kimi 开放平台中国大陆地域的根地址——与 moonshot_cn 是同一个"
+                 "端点，这里用的是通用 chat 前端，所以条目是同一份平台事实"
+                 "（问过端点的档位表、目录的上下文长度）。要前端按规则回传"
+                 "推理链、把上限写成 max_completion_tokens，用 moonshot_cn。"
+                 "chat content 不收文档块。",
     },
     "opencode_go": {
         "base_url": "https://opencode.ai/inference/go",
@@ -832,7 +1088,7 @@ PRESETS: dict[str, dict[str, Any]] = {
         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
         "transport": "dashscope_beijing",
         "document_format": "none",
-        "models": _entries(_DASHSCOPE_BEIJING_CATALOG, _DASHSCOPE_BEIJING_CHECKED),
+        "models": _entries(_DASHSCOPE_BEIJING_CATALOG, _DASHSCOPE_BEIJING_ROWS),
         "notes": "阿里云百炼（DashScope）OpenAI 兼容模式，华北2（北京）地域的共享域名。"
                  "只核对过这一地域：密钥按地域绑定，北京密钥在新加坡根地址上是 401，"
                  "其余地域与北京地域的业务空间专属域名"
@@ -868,8 +1124,26 @@ PRESETS: dict[str, dict[str, Any]] = {
                   "快照）、qwen-flash、tongyi-xiaomi-analysis-pro 默认不思考又不读 "
                   "reasoning_effort，任何档位都译成 enable_thinking: true（强度经 thinking_budget "
                   "调，多数模型遵守；kimi-k3 系列不支持）。其余模型 low/medium/high 是内核的词"
-                  "原样发（逐个问过的只有 qwen3.8-flash、qwen3.5-27b、kimi-k3、"
-                  "deepseek-v4.1-flash）。",
+                   "原样发（逐个问过的只有 qwen3.8-flash、qwen3.5-27b、kimi-k3、"
+                   "deepseek-v4.1-flash）。"
+                   "2026-12-16 读官方文档补上 25 个没有表的条目，没有为它们向端点"
+                   "问过：kimi-k2.5、kimi-k2.6、qwen3-vl-plus 默认不思考、读 "
+                   "reasoning_effort（none 到 max，端点 12-10 在 400 里列过），"
+                   "off 什么都不发；qwen3-omni-flash、gui-plus-2026-02-26、"
+                   "qwen3-coder-flash 两个是混合思考、默认关闭、只认 enable_thinking，"
+                   "各档都译成 enable_thinking: true；deepseek-r1-distill-qwen-1.5b "
+                   "只能思考，off 写 never；qwen-plus 的三个快照（2025-01-25、"
+                   "04-28、11-05）、两个角色模型、qwen-mt 三个、qwen-long、qwen-max "
+                   "两个、qwen3.5 的 omni 四个、gui-plus 不思考，各档什么都不发"
+                   "（qwen-plus-2025-04-28 及之后的快照文档说是混合思考，端点 12-10 "
+                   "实测连 enable_thinking: true 也不思考，以实测为准）。"
+                   "qwen-doc-turbo、qwen-vl-ocr 两个、qwen3.5-ocr、"
+                   "tongyi-intent-detect-v3、tongyi-xiaomi-analysis-flash 文档没说"
+                   "思考模式，没有档位表。qwen3.8 两个、qwen4-max、kimi-k3 两个、"
+                   "deepseek-v4.1-flash 的表补上了 minimal/xhigh/max，qwen3.7-plus、"
+                   "qwen3.6-plus、qwen3.5-27b 补上了 minimal/xhigh，deepseek-v4-pro "
+                   "补上了 xhigh/max：都是端点 12-10 在 400 里列过的值，"
+                   "逐个发过的只有前面点名的四个。",
     },
     "moonshot_cn": {
         "base_url": "https://api.moonshot.cn/v1",
@@ -1048,19 +1322,23 @@ def _entry(preset: dict, model: Any) -> dict:
 def _effort_table(preset: dict, entry: dict, model: Any) -> dict:
     """The effort table that applies to *model*.
 
-    The one in its entry; or, for a model no entry names, of a family the
-    preset lists as taking the Messages protocol's adaptive mode only: the
-    adaptive table, its ``off`` sending nothing (Anthropic's own endpoint
-    thinks only when asked).
+    The one in its entry; else the first family table whose family name the
+    model's id contains, longest family first (``effort_by_family`` — a
+    vendor whose models differ by family, where an id a relay decorates
+    still carries the family's name); else the platform's own table
+    (``effort`` — a gateway speaking one vocabulary for every model behind
+    it); else nothing.
     """
     if entry:
         table = entry.get("effort")
         return table if isinstance(table, dict) else {}
-    if isinstance(model, str) and any(
-            family in model.lower()
-            for family in preset.get("adaptive_thinking") or ()):
-        return {**_ADAPTIVE, "off": None}
-    return {}
+    name = model.lower() if isinstance(model, str) else ""
+    for family, table in sorted(preset.get("effort_by_family") or (),
+                                key=lambda item: -len(item[0])):
+        if family in name:
+            return table if isinstance(table, dict) else {}
+    platform = preset.get("effort")
+    return platform if isinstance(platform, dict) else {}
 
 
 def _effort_fields(knob: str, tier: str, value: Any) -> dict[str, Any]:
@@ -1108,7 +1386,8 @@ def apply_preset(provider: str, **overrides: Any) -> dict[str, Any]:
        only the family tables here (``max_tokens`` / ``context_window`` by
        family name, for an id a relay decorates), and only where the field
        is still unset.
-    3. **The effort** — the cell of the model's effort table named by
+    3. **The effort** — the cell of the model's effort table (its entry's,
+       else its family's, else the platform's) named by
        ``overrides["reasoning_effort"]``, written through the table's knob
        in the model's own spelling. A level the table does not name adds
        nothing; an ``off`` the table marks :data:`OFF_NEVER` raises.
@@ -1190,8 +1469,8 @@ def effort_levels(provider: str, model: str) -> tuple[str, ...]:
     wherever the table has something to send for them, with the levels the
     platform carries past them. An ``off`` marked :data:`OFF_NEVER` is not
     among them, nor a level whose cell sends nothing. Empty for a model no
-    entry and no family rule names: what it takes is then the endpoint's
-    to say, in its own error.
+    entry, no family table and no platform table names: what it takes is
+    then the endpoint's to say, in its own error.
     """
     preset = _raw_preset(provider)
     table = _effort_table(preset, _entry(preset, model), model)
@@ -1205,8 +1484,8 @@ def _table_problems(presets: dict[str, dict[str, Any]]) -> list[str]:
     A platform may carry only the config keys and the metadata this module
     reads, and a model entry only the keys of a model entry, so a misspelt
     key fails here rather than letting a model run without a default
-    nobody noticed being dropped. An entry's effort table is held to
-    :func:`_effort_problems`.
+    nobody noticed being dropped. An entry's effort table, a platform's own
+    and its family tables are held to :func:`_effort_problems`.
     """
     problems: list[str] = []
     for name, preset in presets.items():
@@ -1225,6 +1504,33 @@ def _table_problems(presets: dict[str, dict[str, Any]]) -> list[str]:
             bad.extend(_effort_problems(entry.get("effort")))
             if bad:
                 problems.append(f"{name} / {model}: {bad}")
+        if preset.get("effort") is not None:
+            platform = preset["effort"]
+            problems.extend(
+                f"{name}: platform effort table: {problem}"
+                for problem in (
+                    _effort_problems(platform) if isinstance(platform, dict)
+                    else ["expected a table"]))
+        problems.extend(_family_problems(name, preset.get("effort_by_family")))
+    return problems
+
+
+def _family_problems(name: str, families: Any) -> list[str]:
+    """What is wrong with a preset's ``effort_by_family``; nothing when all
+    is well: ``(family, table)`` pairs, each family a name and each table
+    whole like any other."""
+    if families is None:
+        return []
+    if not isinstance(families, (list, tuple)):
+        return [f"{name}: effort_by_family: expected (family, table) pairs"]
+    problems: list[str] = []
+    for item in families:
+        if not (isinstance(item, (list, tuple)) and len(item) == 2
+                and isinstance(item[0], str) and item[0]):
+            problems.append(f"{name}: effort_by_family: {item!r} is no (family, table) pair")
+            continue
+        problems.extend(f"{name}: effort_by_family {item[0]!r}: {problem}"
+                        for problem in _effort_problems(item[1]))
     return problems
 
 

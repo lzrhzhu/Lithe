@@ -13,13 +13,38 @@ how a host surfaces business-specific UI without the kernel knowing about it.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
-from dataclasses import dataclass, field
-from typing import Any
+import logging
+import time
+from dataclasses import dataclass, field, replace
+from typing import Any, Protocol, cast
 from collections.abc import Awaitable, Callable
 
 from lithe.context import AgentContext
 from lithe.modes import AgentMode, ToolCategory, categories_for
+
+log = logging.getLogger("lithe.tools")
+
+
+def _takes_keyword(fn: Any, name: str) -> bool:
+    """Whether callable *fn* takes a keyword argument *name*, named or
+    through ``**kwargs``. A signature that cannot be read is taken not to:
+    handing a keyword a callable cannot absorb is a ``TypeError`` in the
+    middle of a call."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    for param in params.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if (param.name == name and param.kind in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY)):
+            return True
+    return False
+
 
 # A tool handler runs against the context + parsed args and yields a result.
 ToolHandler = Callable[[AgentContext, dict], Awaitable["ToolResult"]]
@@ -34,6 +59,23 @@ ToolMiddleware = Callable[[AgentContext, str, dict], Awaitable["ToolResult | Non
 # it normalizes what the model sent (canonicalize paths, inject defaults,
 # redact secrets) so validation and the handler see corrected args.
 ToolTransform = Callable[[AgentContext, str, dict], Awaitable[dict]]
+
+
+class ToolAfterMiddleware(Protocol):
+    """An after-middleware sees every result of one tool call on its way
+    back to the model: ``async (ctx, name, args, result)``. Returning
+    ``None`` keeps the result; a :class:`ToolResult` replaces it.
+
+    A callable may declare one more, keyword-only, parameter with a
+    default — ``elapsed_ms=None`` — and is then handed how long the
+    handler phase took in milliseconds (the pre-middlewares and the
+    handler), or ``None`` when the call never got that far (an unknown
+    tool, a validation failure, a refused call).
+    """
+
+    async def __call__(self, ctx: AgentContext, name: str, args: dict,
+                       result: ToolResult) -> ToolResult | None: ...
+
 
 # JSON-Schema "type" names → python checks for minimal argument validation.
 # bool is excluded from number/integer (python bools are ints — a model passing
@@ -56,14 +98,95 @@ def _matches_type(value: Any, want: Any) -> bool:
     return check(value) if check else True  # unknown/missing type: don't guess
 
 
-def validate_args(parameters: dict, args: dict) -> str | None:
-    """Minimal JSON-Schema check of one tool call's arguments.
+def _json_equal(a: Any, b: Any) -> bool:
+    """JSON's equality: ``true`` is not ``1``, whatever Python thinks."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(
+            _json_equal(x, y) for x, y in zip(a, b, strict=True))
+    return bool(a == b)
 
-    Covers exactly the failure classes a model most often makes and can
+
+# How deep into a value's structure the argument check follows the schema:
+# a model's tool arguments are a few levels deep at most, and a bound keeps
+# a hostile nesting from being a recursion error.
+_VALIDATE_DEPTH = 32
+
+
+def _validate_at(value: Any, schema: dict, path: str, depth: int = 0) -> list[str]:
+    """Problems of ``value`` against ``schema`` at ``path``, following the
+    structure both have: an object's ``properties`` and ``required``, an
+    array's ``items`` (one schema for every element, or one per position),
+    and a union (``anyOf`` / ``oneOf``) whose branches must hold at least
+    one — a ``oneOf`` that fits several is let through: rejecting it would
+    break a tool whose schema was merely written loosely, and the endpoint
+    decides what it takes. Each problem names where it is
+    (``filters[0].path``), so the model can fix that one value. A keyword
+    not read here (``$ref``, ``format``, bounds, ...) checks nothing."""
+    if depth > _VALIDATE_DEPTH or not isinstance(schema, dict):
+        return []
+    problems: list[str] = []
+    label = f"参数 {path}"
+    want = schema.get("type")
+    if want is not None and not _matches_type(value, want):
+        # The wrong kind of value: nothing deeper can be checked sensibly.
+        return [f"{label} 应为 {want}，得到 {type(value).__name__}"]
+    const = schema.get("const")
+    if const is not None and not _json_equal(value, const):
+        problems.append(f"{label} 只能为 {const!r}，得到 {value!r}")
+    enum = schema.get("enum")
+    # Enum membership is listed with the allowed values: the model
+    # can act on "must be one of [a, b]" without another round trip
+    # through the schema.
+    if isinstance(enum, list) and not any(_json_equal(value, option)
+                                          for option in enum):
+        problems.append(f"{label} 只能取 {enum} 之一，得到 {value!r}")
+    for keyword in ("anyOf", "oneOf"):
+        branches = schema.get(keyword)
+        if isinstance(branches, list) and branches:
+            fits = any(not _validate_at(value, branch, path, depth + 1)
+                       for branch in branches if isinstance(branch, dict))
+            if not fits:
+                problems.append(f"{label} 不符合任何一种允许的形状（{keyword}）")
+    if isinstance(value, dict):
+        for name in schema.get("required") or ():
+            if isinstance(name, str) and name not in value:
+                problems.append(f"缺少必填参数 {path}.{name}")
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for name, decl in props.items():
+                if name in value and isinstance(decl, dict):
+                    problems.extend(_validate_at(value[name], decl,
+                                                 f"{path}.{name}", depth + 1))
+    elif isinstance(value, list):
+        items = schema.get("items")
+        if isinstance(items, dict):
+            for i, item in enumerate(value):
+                problems.extend(_validate_at(item, items, f"{path}[{i}]",
+                                             depth + 1))
+        elif isinstance(items, list):  # one schema per position (older drafts)
+            for i, (item, decl) in enumerate(zip(value, items, strict=False)):
+                if isinstance(decl, dict):
+                    problems.extend(_validate_at(item, decl, f"{path}[{i}]",
+                                                 depth + 1))
+    return problems
+
+
+def validate_args(parameters: dict, args: dict) -> str | None:
+    """JSON-Schema check of one tool call's arguments.
+
+    Covers the failure classes a model most often makes and can
     self-correct from feedback: a declared ``required`` property missing, a
-    top-level property whose declared ``type`` the value violates, and a
-    top-level property whose declared ``enum`` doesn't contain the value.
-    Anything subtler (nested schemas, refs, unions of shapes) is the
+    property whose declared ``type`` the value violates, and one whose
+    declared ``enum`` doesn't contain the value — at the top level, and
+    the same inside nested objects and arrays, where a wrong value used to
+    pass and surface as the handler's own exception (``KeyError`` in a
+    filter the schema had perfectly described). ``anyOf`` / ``oneOf`` must
+    be fit by at least one branch. Each problem names the exact spot
+    (``filters[0].path``). Anything else (refs, formats, bounds) is the
     handler's business.
 
     Returns a human-readable error for the model, or ``None`` when valid /
@@ -85,17 +208,7 @@ def validate_args(parameters: dict, args: dict) -> str | None:
         for name, decl in props.items():
             if name not in args or not isinstance(decl, dict):
                 continue
-            want = decl.get("type")
-            if want is not None and not _matches_type(args[name], want):
-                problems.append(f"参数 {name} 应为 {want}，"
-                                f"得到 {type(args[name]).__name__}")
-            enum = decl.get("enum")
-            # Enum membership is listed with the allowed values: the model
-            # can act on "must be one of [a, b]" without another round trip
-            # through the schema.
-            if isinstance(enum, list) and args[name] not in enum:
-                problems.append(f"参数 {name} 只能取 {enum} 之一，"
-                                f"得到 {args[name]!r}")
+            problems.extend(_validate_at(args[name], decl, str(name)))
     return "；".join(problems) if problems else None
 
 
@@ -107,9 +220,9 @@ class ToolSpec:
     parameters: dict = field(
         default_factory=lambda: {"type": "object", "properties": {}})
     category: ToolCategory = ToolCategory.READ
-    # Validate dispatched args against `parameters` (required present + declared
-    # top-level types) and feed violations back to the model. Set False for
-    # tools with deliberately loose/hostile schemas.
+    # Validate dispatched args against `parameters` (required present, declared
+    # types and enums — nested included) and feed violations back to the model.
+    # Set False for tools with deliberately loose/hostile schemas.
     validate: bool = True
     # Per-call execution timeout in seconds. None (default) waits forever —
     # set it on any tool that can hang (external services, MCP calls) so one
@@ -179,6 +292,8 @@ class ToolRegistry:
         self._entries: dict[str, _Entry] = {}
         self._middlewares: list[ToolMiddleware] = []
         self._transforms: list[ToolTransform] = []
+        # (after-middleware, whether its callable takes ``elapsed_ms``)
+        self._afters: list[tuple[ToolAfterMiddleware, bool]] = []
 
     def add_middleware(self, middleware: ToolMiddleware) -> None:
         """Install a pre-dispatch middleware: ``async (ctx, name, args)``.
@@ -225,6 +340,38 @@ class ToolRegistry:
             registry.add_transform(strip_dot_slash)
         """
         self._transforms.append(transform)
+
+    def add_after_middleware(self, after: ToolAfterMiddleware) -> None:
+        """Install a post-call middleware: ``async (ctx, name, args, result)``.
+
+        After-middlewares run in installation order after the call, on
+        every result the model is about to get — the handler's, and equally
+        a validation failure, a refused call or a timeout — so a host can
+        redact what a tool echoed, cap what it returned, or count calls and
+        time per tool. A returned :class:`ToolResult` replaces the result
+        (the next after-middleware sees the replacement); ``None`` keeps
+        it. ``args`` is what the handler was invoked with, after the
+        transforms. A callable may take one more, keyword-only, parameter
+        with a default — ``elapsed_ms=None`` — and is then handed the
+        length of the handler phase in milliseconds, or ``None`` when the
+        call never reached it. e.g.::
+
+            per_tool: dict[str, int] = {}
+
+            async def count_calls(ctx, name, args, result, *, elapsed_ms=None):
+                per_tool[name] = per_tool.get(name, 0) + 1
+
+            registry.add_after_middleware(count_calls)
+
+        Unlike a pre-middleware, one that raises does not fail the call:
+        the work is done, so the result stands and the failure is logged.
+        """
+        self._afters.append((after, _takes_keyword(after, "elapsed_ms")))
+
+    @property
+    def after_middlewares(self) -> tuple[ToolAfterMiddleware, ...]:
+        """The installed after-middleware chain in run order (read-only view)."""
+        return tuple(after for after, _timed in self._afters)
 
     def register(
         self,
@@ -291,6 +438,24 @@ class ToolRegistry:
                 if e.spec.category in allowed and name not in dis]
 
     async def dispatch(self, name: str, args: dict | Any, ctx: AgentContext) -> ToolResult:
+        """Resolve and run one tool call; the result is what the model gets.
+
+        Stages, in order: the argument transforms, validation, the
+        pre-middlewares, the handler (under the spec's ``timeout``), and
+        last the :meth:`add_after_middleware` chain, which sees the result
+        of every one of those stages — a handler's answer as much as a
+        validation failure, a refused call or a timeout.
+        """
+        timing: dict[str, Any] = {"elapsed_ms": None, "args": args}
+        result = await self._dispatch(name, args, ctx, timing)
+        return await self._after(name, timing["args"], ctx, result,
+                                 timing["elapsed_ms"])
+
+    async def _dispatch(self, name: str, args: dict | Any, ctx: AgentContext,
+                        timing: dict[str, Any]) -> ToolResult:
+        """The stages up to and including the handler (see :meth:`dispatch`);
+        what the handler was finally called with, and how long its phase
+        took, are left in ``timing`` for the after-middleware chain."""
         entry = self._entries.get(name)
         if entry is None:
             return _error_result(f"未知工具：{name}")
@@ -330,12 +495,15 @@ class ToolRegistry:
                 False, "参数校验失败",
                 f"工具 {name} 的参数变换产生了非对象结果"
                 f"（{type(args).__name__}），已拒绝执行。")
+        # From here on the after-middlewares see what the handler sees.
+        timing["args"] = args
         if entry.spec.validate:
             problem = validate_args(entry.spec.parameters, args)
             if problem is not None:
                 return ToolResult(False, "参数校验失败",
                                   f"工具 {name} 参数无效：{problem}。"
                                   f"请修正参数后重新调用。")
+        started = time.perf_counter()
         try:
             for mw in self._middlewares:
                 verdict = await mw(ctx, name, args)
@@ -356,12 +524,52 @@ class ToolRegistry:
             else:
                 result = await handler
         except asyncio.TimeoutError:
+            timing["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
             return ToolResult(
                 False, "执行超时",
                 f"工具 {name} 超过 {entry.spec.timeout:g}s 未返回，已被中止。"
                 f"请换一种做法或稍后重试。")
         except Exception as exc:  # noqa: BLE001
+            timing["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
             return _error_result(f"{name} 执行异常：{exc}")
+        timing["elapsed_ms"] = round((time.perf_counter() - started) * 1000)
         if isinstance(result, dict):
             result = ToolResult.from_dict(result)
+        return result
+
+    async def _after(self, name: str, args: Any, ctx: AgentContext,
+                     result: ToolResult, elapsed_ms: int | None) -> ToolResult:
+        """Run the after-middleware chain over one result.
+
+        Each in installation order sees the result the previous one left.
+        A returned :class:`ToolResult` (or a dict of one) replaces the
+        result; ``None`` keeps it. One that raises or answers anything else
+        is logged and skipped: the call is over and paid for, so a broken
+        after-middleware must neither fail the call nor hide what the
+        handler produced. A replacement carries the original's ``usage``
+        when it brings none of its own — what a side call cost is
+        accounting, not content, and a redactor rewriting the result must
+        not make that cost vanish from the budget.
+        """
+        for after, timed in self._afters:
+            call = cast("Callable[..., Awaitable[ToolResult | None]]", after)
+            try:
+                verdict = (await call(ctx, name, args, result, elapsed_ms=elapsed_ms)
+                           if timed else await call(ctx, name, args, result))
+            except Exception as exc:  # noqa: BLE001
+                log.warning("after-middleware %s failed on %s (result kept): %s",
+                            getattr(after, "__name__", type(after).__name__), name, exc)
+                continue
+            if verdict is None:
+                continue
+            if isinstance(verdict, dict):
+                verdict = ToolResult.from_dict(verdict)
+            if not isinstance(verdict, ToolResult):
+                log.warning("after-middleware %s returned %s on %s (result kept)",
+                            getattr(after, "__name__", type(after).__name__),
+                            type(verdict).__name__, name)
+                continue
+            if verdict.usage is None and result.usage is not None:
+                verdict = replace(verdict, usage=result.usage)
+            result = verdict
         return result

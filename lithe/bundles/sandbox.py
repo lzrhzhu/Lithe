@@ -267,7 +267,19 @@ class CodeRunner:
         a temp file outside every workspace, removed once the run returns.
         The workspace root is the cwd and is on ``sys.path``, so the root's
         modules import the way they did under ``-c``."""
-        script = await asyncio.to_thread(_write_inline, code)
+        # The thread that writes the script cannot be interrupted, and a run
+        # cancelled while it is at it — a background job cancelled right
+        # after it was started — never learned the file's name, so the file
+        # stayed in the temp dir. Shielded, the name is still collected
+        # below, and the file removed.
+        writing = asyncio.ensure_future(asyncio.to_thread(_write_inline, code))
+        try:
+            script = await asyncio.shield(writing)
+        except asyncio.CancelledError:
+            written = (await asyncio.gather(writing, return_exceptions=True))[0]
+            if isinstance(written, _InlineScript):
+                await asyncio.to_thread(_drop_inline, written)
+            raise
         token = _PENDING_INLINE.set(script)
         try:
             path = script.sandbox if self.backend == "bwrap" else script.host
@@ -372,16 +384,38 @@ class CodeRunner:
         writer = (asyncio.ensure_future(_write_stdin(proc.stdin, stdin))
                   if proc.stdin is not None else None)
         tasks = ([writer] if writer is not None else []) + readers
+        gathered = asyncio.gather(*tasks)
         try:
-            await asyncio.wait_for(asyncio.gather(*tasks), timeout=self.timeout)
-            await proc.wait()
-        except asyncio.TimeoutError:
-            timed_out = True
+            try:
+                await asyncio.wait_for(gathered, timeout=self.timeout)
+                await proc.wait()
+            except asyncio.TimeoutError:
+                timed_out = True
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                await _kill_tree(proc)
+                await proc.wait()
+        except asyncio.CancelledError:
+            # A cancelled run (a background job the user cancelled, the
+            # dispatch timeout) used to leave its child alive: wait_for()
+            # cancelled the readers with the run, and nothing stopped the
+            # process itself — on a passthrough backend it went on running
+            # with the host user's authority until it happened to finish.
+            # It ends the way a timed-out run does. The handler wraps the
+            # timeout branch too, so a cancellation landing while a timed-out
+            # run is being torn down still ends with the tree dead.
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
             await _kill_tree(proc)
             await proc.wait()
+            # wait_for() cancelled the gather without reading its outcome;
+            # unread, it would only surface as "exception was never
+            # retrieved" when it is collected.
+            with contextlib.suppress(asyncio.CancelledError, asyncio.InvalidStateError):
+                gathered.exception()
+            raise
 
         # Head+tail truncation, not head-only: Python prints tracebacks at the
         # END of stderr and results at the END of stdout — cutting the tail
@@ -409,6 +443,20 @@ def _under_downloads(rel: str, dirs: tuple[str, ...]) -> bool:
         norm = norm[2:]
     return any(norm == d.casefold() or norm.startswith(d.casefold() + "/")
                for d in dirs)
+
+
+def _isolation_note(runner: CodeRunner) -> str:
+    """The sentence a tool description opens with: what a run of *runner*
+    actually is. It follows the backend that will run — a passthrough runner
+    used to be described as "沙箱内，禁网" while it ran with full host-user
+    file and network access — and is the one copy the jobs bundle puts in
+    its own descriptions, where the same lie would cover a job's whole run
+    instead of a tool call's seconds."""
+    if runner.backend == "bwrap":
+        return ("沙箱内，禁网，" if runner.sandboxed
+                else "bwrap 沙箱未安装，调用会被拒绝；")
+    return ("注意：当前主机没有 bwrap 隔离，代码在普通子进程中以当前用户权限运行，"
+            "可访问网络和工作区之外的文件，等同于直接在主机上执行 Python；")
 
 
 def register_code_tools(
@@ -504,15 +552,7 @@ def register_code_tools(
     # other tool calls — two run_code invocations racing on the same output
     # file is exactly the write race the runtime's grouping prevents.
     #
-    # The isolation sentence follows the backend that will actually run: a
-    # passthrough runner used to be described as "沙箱内，禁网" while it ran
-    # with full host-user file and network access.
-    if runner.backend == "bwrap":
-        isolation = ("沙箱内，禁网，" if runner.sandboxed
-                     else "bwrap 沙箱未安装，调用会被拒绝；")
-    else:
-        isolation = ("注意：当前主机没有 bwrap 隔离，代码在普通子进程中以当前用户权限运行，"
-                     "可访问网络和工作区之外的文件，等同于直接在主机上执行 Python；")
+    isolation = _isolation_note(runner)
     # Both descriptions say the limit and where the code runs. Told only
     # "超时终止", a model planned a simulation for a 30 s tool (the timeouts
     # above); never told the cwd, one assumed another platform's paths —

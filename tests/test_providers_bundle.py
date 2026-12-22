@@ -90,29 +90,52 @@ def test_anthropic_preset_fills_context_window_per_model_family():
 
 
 def test_anthropic_preset_names_adaptive_thinking_for_the_models_that_take_it():
-    """只接受 adaptive thinking 的模型：宿主经 reasoning_effort 开启思考时，预设
-    在 extra_body 里指明模式（传输层读取）。老模型不指明，仍走手动预算；没开
-    思考、或等级是明确的 off（minimal）时什么都不加。"""
+    """只走 adaptive 模式的模型：宿主经 reasoning_effort 要档位时，预设在 extra_body
+    里指明模式（传输层读取）。手动预算的老模型不指明，档位词由传输层译成预算；
+    4.6–4.8 默认不思考，off 什么都不发。档位表按模型族给，读自 2026-12-16 的文档。"""
     def extra(model, effort):
         return apply_preset("anthropic", model=model, api_key="k",
                             reasoning_effort=effort).get("extra_body")
 
     for model in ("claude-sonnet-5-20260115", "claude-opus-4-8",
-                  "claude-opus-4-6-20260224", "claude-sonnet-4-6", "claude-fable-5"):
+                  "claude-opus-4-6-20260224", "claude-sonnet-4-6", "claude-fable-5",
+                  "claude-opus-5", "claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"):
         assert extra(model, "high") == {"thinking": {"type": "adaptive"}}, model
-    assert extra("claude-sonnet-4-5-20250929", "high") is None  # a manual-budget model
-    assert extra("claude-sonnet-5", None) is None                # thinking off
-    assert extra("claude-sonnet-5", "minimal") is None           # explicitly off
-    # ``off`` on the endpoint's own table: nothing is sent, and nothing is asked
-    off = apply_preset("anthropic", model="claude-sonnet-5", api_key="k", reasoning_effort="off")
-    assert off.get("extra_body") is None and "reasoning_effort" not in off
+    # a manual-budget model: the kernel's word, which the transport maps onto a budget
+    assert extra("claude-sonnet-4-5-20250929", "high") is None
+    for model in ("claude-opus-4-5-20251101", "claude-haiku-4-5", "claude-opus-4-1-20250805",
+                  "us.anthropic.claude-3-5-haiku-20241022-v1:0"):
+        low = apply_preset("anthropic", model=model, api_key="k", reasoning_effort="low")
+        assert low["reasoning_effort"] == "low" and "extra_body" not in low, model
+        assert effort_levels("anthropic", model) == ("high", "low", "medium", "off"), model
+    assert extra("claude-sonnet-5", None) is None                # nothing asked for
+    assert extra("claude-sonnet-5", "minimal") is None           # no tier of this table
+    # off where thinking is off until asked: nothing is sent, and nothing is asked
+    for model in ("claude-opus-4-8", "claude-opus-4-7", "claude-opus-4-6", "claude-sonnet-4-6",
+                  "claude-sonnet-4-5-20250929"):
+        off = apply_preset("anthropic", model=model, api_key="k", reasoning_effort="off")
+        assert off.get("extra_body") is None and "reasoning_effort" not in off, model
+    # off on a Claude 5 model that thinks by default and takes ``disabled``
+    for model in ("claude-opus-5", "claude-sonnet-5", "claude-haiku-5-5"):
+        off = apply_preset("anthropic", model=model, api_key="k", reasoning_effort="off")
+        assert off["extra_body"] == {"thinking": {"type": "disabled"}}, model
+        assert "reasoning_effort" not in off, model
+    # off on a Claude 5 model that cannot be turned off: refused, the model named
+    for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2",
+                  "claude-mythos-5", "claude-mythos-preview"):
+        with pytest.raises(ValueError, match=model):
+            apply_preset("anthropic", model=model, api_key="k", reasoning_effort="off")
+        assert "off" not in effort_levels("anthropic", model), model
+    # a model outside every family keeps nothing
+    assert extra("claude-3-opus-20240229", "high") is None
+    assert effort_levels("anthropic", "claude-3-opus-20240229") == ()
     # the host's own thinking keys sit under the mode the preset named
     merged = apply_preset("anthropic", model="claude-sonnet-5", api_key="k",
                           reasoning_effort="low",
                           extra_body={"thinking": {"display": "summarized"}})
     assert merged["extra_body"] == {"thinking": {"type": "adaptive",
                                                  "display": "summarized"}}
-    assert "adaptive_thinking" not in get_preset("anthropic")
+    assert not {"effort_by_family", "effort", "models"} & set(get_preset("anthropic"))
 
 
 def test_get_preset_unknown_raises_with_known_list():
@@ -512,7 +535,10 @@ def test_the_dashscope_entries_are_what_the_endpoint_was_asked():
         assert asked_for["extra_body"] == {"enable_thinking": True}, level
     plain = apply_preset("dashscope_beijing", model="qwen-plus", api_key="k")
     assert "extra_body" not in plain and plain["document_format"] == "none"
-    assert effort_levels("dashscope_beijing", "qwen3.8-flash") == ("high", "low", "medium", "off")
+    assert effort_levels("dashscope_beijing", "qwen3.8-flash") == (
+        "high", "low", "max", "medium", "minimal", "off", "xhigh")
+    assert effort_levels("dashscope_beijing", "qwen3.5-27b") == (
+        "high", "low", "medium", "minimal", "off", "xhigh")
     assert effort_levels("dashscope_beijing", "qwen-plus") == (
         "high", "low", "max", "medium", "minimal", "off", "xhigh")
 
@@ -550,8 +576,11 @@ def test_the_deepseek_entries_are_the_catalog_s_line_plus_what_was_asked():
         off = apply_preset("deepseek", model=model, api_key="k", reasoning_effort="off")
         assert off["reasoning_effort"] == "none" and "extra_body" not in off, model
         assert off["max_tokens"] == 393216, model
-        assert effort_levels("deepseek", model) == ("high", "low", "medium", "off"), model
-    # a level no row names is the host's word, passed as given
+        assert effort_levels("deepseek", model) == ("high", "low", "max", "medium", "off"), model
+    # the documentation's four values: the tier between asks for the model's high
+    said = apply_preset("deepseek", model="deepseek-flash", api_key="k", reasoning_effort="medium")
+    assert said["reasoning_effort"] == "high"
+    # a level the table does not name is the host's word, passed as given
     assert apply_preset("deepseek", model="deepseek-flash", api_key="k",
                         reasoning_effort="xhigh")["reasoning_effort"] == "xhigh"
     # the preset still names the fallback frontend: pointing it at its own
@@ -608,8 +637,10 @@ def test_the_moonshot_cn_entries_are_the_catalog_s_line_plus_what_was_asked():
         assert models[model]["effort"]["off"] == OFF_NEVER, model
         with pytest.raises(ValueError, match=model):
             apply_preset("moonshot_cn", model=model, api_key="k", reasoning_effort="off")
-    # the older preset is not this platform's table: an entry is never shared
-    assert "models" not in PRESETS["moonshot"]
+    # the older preset is the same endpoint under the generic chat frontend:
+    # the platform's table is true of it too, and it carries the same one
+    assert sorted(PRESETS["moonshot"]["models"]) == sorted(_MOONSHOT_CN_CATALOG)
+    assert PRESETS["moonshot"]["transport"] == "chat"
     assert "262144" in PRESETS["moonshot_cn"]["notes"]
     # the modalities say where they come from: no model was sent an image
     assert "没有给模型发过图像" in PRESETS["moonshot_cn"]["notes"]
@@ -643,11 +674,13 @@ def test_effort_levels_names_what_a_host_may_ask_for(demo):
     # levels taken as the kernel spells them, and no way found to switch off
     assert effort_levels("opencode_go", "glm-5.4") == ("high", "low", "medium")
     assert effort_levels("opencode_go", "a-model-no-entry-names") == ()
-    assert effort_levels("zai", "glm-4.6") == ()
-    # a family the preset lists as taking the adaptive mode only: that mode's levels
+    # switched off by the thinking object alone, and no level to ask for
+    assert effort_levels("zai", "glm-4.6") == ("off",)
+    # a family the preset gives an adaptive-only table, thinking off until asked
     assert effort_levels("anthropic", "claude-sonnet-5-20260115") == (
         "high", "low", "max", "medium", "off", "xhigh")
-    assert effort_levels("anthropic", "claude-3-5-haiku-20241022") == ()  # a manual-budget model
+    # a manual-budget model: the kernel's words, and off by sending nothing
+    assert effort_levels("anthropic", "claude-3-5-haiku-20241022") == ("high", "low", "medium", "off")
     with pytest.raises(ValueError, match="openai"):
         effort_levels("nonexistent", "m")
 
@@ -712,3 +745,129 @@ def test_a_host_s_own_preset_is_one_flat_table_per_model():
         assert effort_levels("relay", "m-relay") == ("high", "low", "medium", "off")
     finally:
         del PRESETS["relay"]
+
+
+def test_every_model_has_a_table_but_the_six_no_source_describes():
+    """补齐之后：每个预设的每个模型都有档位表，没有条目的预设也有一张族表或平台表。
+    唯独百炼的六个模型没有——文档对它们的思考模式一字未说（OCR、文档、意图、
+    对话分析），没有来源就不写；这张清单把它们钉住，新条目不能悄悄没有表。"""
+    unnamed = {"qwen-doc-turbo", "qwen-vl-ocr", "qwen-vl-ocr-2025-11-20", "qwen3.5-ocr",
+               "tongyi-intent-detect-v3", "tongyi-xiaomi-analysis-flash"}
+    for name, preset in PRESETS.items():
+        models = preset.get("models") or {}
+        lacking = {model for model, entry in models.items() if "effort" not in entry}
+        assert lacking == (unnamed if name in ("dashscope_beijing", "qwen") else set()), name
+        if not models:
+            # a platform with no model table gives one by family or as a whole
+            assert "effort_by_family" in preset or "effort" in preset, name
+    # the older presets are the same endpoints as their vendor frontends' presets
+    assert PRESETS["qwen"]["models"] == PRESETS["dashscope_beijing"]["models"]
+    assert PRESETS["moonshot"]["models"] == PRESETS["moonshot_cn"]["models"]
+    assert _table_problems(PRESETS) == []
+
+
+def test_the_tables_read_of_documentations_say_what_they_say():
+    """2026-12-16 读文档补的表（没有向端点问过）。智谱：5.4 与 5.3 系只认 low/high/max、
+    关不掉；glm-5.2 的 low 和 medium 都要 high；更早的只靠 thinking 对象关。OpenAI：
+    luna 与 sol 一系 none 到 max；astra 一系没有 none、拒绝的写 never。OpenRouter：一张
+    平台表，没有条目的模型也按它说话。"""
+    # Zhipu
+    for model in ("glm-5.4", "glm-5.3", "glm-5.3-flash", "glm-5.3-flashx"):
+        assert effort_levels("zai", model) == ("high", "low", "max", "medium"), model
+        medium = apply_preset("zai", model=model, api_key="k", reasoning_effort="medium")
+        assert medium["reasoning_effort"] == "high" and "extra_body" not in medium, model
+        with pytest.raises(ValueError, match=model):
+            apply_preset("zai", model=model, api_key="k", reasoning_effort="off")
+    for tier, said in (("off", "none"), ("low", "high"), ("medium", "high"), ("high", "high"),
+                       ("xhigh", "max"), ("max", "max"), ("minimal", "minimal")):
+        asked = apply_preset("zai", model="glm-5.2", api_key="k", reasoning_effort=tier)
+        assert asked["reasoning_effort"] == said and "extra_body" not in asked, tier
+    for model in ("glm-5.1", "glm-5", "glm-4.7", "glm-4.6", "glm-4.6v", "glm-4.5", "glm-4.5-flash"):
+        off = apply_preset("zai", model=model, api_key="k", reasoning_effort="off")
+        assert off["extra_body"] == {"thinking": {"type": "disabled"}} and (
+            "reasoning_effort" not in off), model
+        for tier in ("low", "medium", "high"):
+            quiet = apply_preset("zai", model=model, api_key="k", reasoning_effort=tier)
+            assert not {"reasoning_effort", "extra_body"} & set(quiet), (model, tier)
+    # OpenAI
+    for model in ("gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6", "gpt-5.6-luna"):
+        assert effort_levels("openai", model) == ("high", "low", "max", "medium", "off", "xhigh"), model
+        assert apply_preset("openai", model=model, api_key="k",
+                            reasoning_effort="off")["reasoning_effort"] == "none", model
+    for model in ("gpt-5.5", "gpt-5.4-mini"):
+        assert effort_levels("openai", model) == ("high", "low", "medium", "off", "xhigh"), model
+    for model in ("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol"):
+        with pytest.raises(ValueError, match=model):
+            apply_preset("openai", model=model, api_key="k", reasoning_effort="off")
+    assert "max" in effort_levels("openai", "gpt-6.2-sol")
+    assert effort_levels("openai", "gpt-6.2-astra") == ("high", "low", "medium")
+    # no limit was written for an OpenAI or Zhipu model, and an unknown one keeps nothing
+    for provider, model in (("openai", "gpt-6-luna"), ("openai", "gpt-5.1"),
+                            ("zai", "glm-4-flash-250414")):
+        plain = apply_preset(provider, model=model, api_key="k")
+        assert not {"context_window", "max_tokens", "extra_body"} & set(plain), model
+    assert effort_levels("openai", "gpt-5.1") == ()
+    # OpenRouter: one vocabulary for every model, entry or none
+    for model in ("anthropic/claude-haiku-5.5", "openai/gpt-6-luna", "a-model-no-entry-names"):
+        assert effort_levels("openrouter", model) == (
+            "high", "low", "max", "medium", "minimal", "off", "xhigh"), model
+        for tier, said in (("off", "none"), ("low", "low"), ("max", "max")):
+            asked = apply_preset("openrouter", model=model, api_key="k", reasoning_effort=tier)
+            assert asked["extra_body"] == {"reasoning": {"effort": said}}, (model, tier)
+            assert "reasoning_effort" not in asked, (model, tier)
+    assert "extra_body" not in apply_preset("openrouter", model="openai/gpt-6-luna", api_key="k")
+
+
+def test_the_dashscope_tables_read_of_the_documentation():
+    """百炼 2026-12-16 补的 25 个条目：读 reasoning_effort 的三个默认不思考；混合思考的
+    四个各档都要 enable_thinking；不思考的十七个各档什么都不发；蒸馏的 r1 只能思考。
+    问过端点的十个补上了 minimal/xhigh/max。"""
+    for model in ("kimi-k2.5", "kimi-k2.6", "qwen3-vl-plus"):
+        assert effort_levels("dashscope_beijing", model) == (
+            "high", "low", "max", "medium", "minimal", "off", "xhigh"), model
+        off = apply_preset("dashscope_beijing", model=model, api_key="k", reasoning_effort="off")
+        assert not {"reasoning_effort", "extra_body"} & set(off), model
+        high = apply_preset("dashscope_beijing", model=model, api_key="k", reasoning_effort="high")
+        assert high["reasoning_effort"] == "high" and "extra_body" not in high, model
+    for model in ("qwen3-omni-flash", "gui-plus-2026-02-26", "qwen3-coder-flash",
+                  "qwen3-coder-flash-2025-07-28"):
+        off = apply_preset("dashscope_beijing", model=model, api_key="k", reasoning_effort="off")
+        assert not {"reasoning_effort", "extra_body"} & set(off), model
+        for tier in ("low", "medium", "high", "max"):
+            asked = apply_preset("dashscope_beijing", model=model, api_key="k", reasoning_effort=tier)
+            assert asked["extra_body"] == {"enable_thinking": True}, (model, tier)
+            assert "reasoning_effort" not in asked, (model, tier)
+    no_thinking = {"gui-plus", "qwen-long", "qwen-max", "qwen-max-longcontext", "qwen-mt-flash",
+                   "qwen-mt-lite", "qwen-mt-plus", "qwen-plus-2025-01-25", "qwen-plus-2025-04-28",
+                   "qwen-plus-2025-11-05", "qwen-plus-character", "qwen-flash-character",
+                   "qwen-flash-character-2026-02-26", "qwen3.5-omni-flash",
+                   "qwen3.5-omni-flash-2026-03-15", "qwen3.5-omni-plus",
+                   "qwen3.5-omni-plus-2026-03-15"}
+    for model in no_thinking:
+        assert effort_levels("dashscope_beijing", model) == ("off",), model
+        for tier in ("off", "low", "medium", "high"):
+            quiet = apply_preset("dashscope_beijing", model=model, api_key="k", reasoning_effort=tier)
+            assert not {"reasoning_effort", "extra_body"} & set(quiet), (model, tier)
+    assert effort_levels("dashscope_beijing", "deepseek-r1-distill-qwen-1.5b") == ()
+    with pytest.raises(ValueError, match="deepseek-r1"):
+        apply_preset("dashscope_beijing", model="deepseek-r1-distill-qwen-1.5b", api_key="k",
+                     reasoning_effort="off")
+    # the catalog's limits ride along as for any entry
+    assert apply_preset("dashscope_beijing", model="qwen-max", api_key="k")["max_tokens"] == 8192
+
+
+def test_a_platform_or_family_table_is_held_to_what_a_table_must_be():
+    """平台表和族表在注册时就按别的档位表核对：四档写全、knob 是认识的、族是
+    (family, table) 对。"""
+    base = {"base_url": "https://relay.example/v1", "transport": "chat"}
+    whole = {"knob": "reasoning_effort", "off": None, "low": "low",
+             "medium": "medium", "high": "high"}
+    assert _table_problems({"p": {**base, "effort": {"knob": "reasoning", "off": "none"}}})
+    assert _table_problems({"p": {**base, "effort": "low"}})
+    assert _table_problems({"p": {**base, "effort": {
+        "knob": "reasoning", "off": "none", "low": "low", "medium": "medium", "high": "high"}}}) == []
+    assert _table_problems({"p": {**base, "effort_by_family": ("claude", whole)}})
+    assert _table_problems({"p": {**base, "effort_by_family": {"claude": whole}}})
+    assert _table_problems({"p": {**base, "effort_by_family": (("", whole),)}})
+    assert _table_problems({"p": {**base, "effort_by_family": (("claude", {"knob": "adaptive"}),)}})
+    assert _table_problems({"p": {**base, "effort_by_family": (("claude", whole),)}}) == []

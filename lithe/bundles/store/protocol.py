@@ -102,8 +102,11 @@ class RunStore(Protocol):
     Implementations decide the medium. The default :class:`JsonlRunStore`
     keeps four append-only JSONL streams under one root (runs, messages,
     actions, conversations) and spills large values to content-addressed
-    blob files — no database; each read scans the relevant stream, so high
-    volume hosts should back this Protocol with a real DB. All reads are
+    blob files — no database, and each read scans the relevant stream.
+    :class:`lithe.bundles.store.sqlite.SqliteRunStore` keeps the same
+    semantics in one indexed SQLite database file, for the volume at which
+    a scan per read is too slow; a host with a database of its own
+    implements this Protocol against it. All reads are
     scoped by ``user_id`` so a multi-tenant host never crosses users.
     """
 

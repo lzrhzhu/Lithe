@@ -170,6 +170,166 @@ def test_validate_args_non_dict_args_returns_message():
         "参数应为 JSON 对象，得到 list"
 
 
+# --- nested schemas: the check follows the structure ----------------------------
+
+_SEARCH_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "filters": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "op": {"type": "string", "enum": ["is", "has"]},
+                    "value": {"type": ["string", "number", "null"]},
+                },
+                "required": ["path", "op"],
+            },
+        },
+        "options": {
+            "type": "object",
+            "properties": {"depth": {"type": "integer"}},
+        },
+    },
+}
+
+
+def test_validate_args_follows_nested_objects_and_arrays():
+    """嵌套对象与数组里的必填、类型、枚举同样查：以前只查顶层，错到里面的值一路
+    进到处理函数，变成它自己的 KeyError / TypeError。"""
+    good = {"filters": [{"path": "a.py", "op": "is", "value": 3},
+                        {"path": "b.py", "op": "has"}]}
+    assert validate_args(_SEARCH_SCHEMA, good) is None
+    bad = {"filters": [{"path": "a.py", "op": "is", "value": True},
+                       {"op": "has", "value": None},
+                       {"path": 7, "op": "matches"}],
+           "options": {"depth": "two"}}
+    err = validate_args(_SEARCH_SCHEMA, bad)
+    # 每个问题说出确切位置，模型只改那一处
+    assert err == (
+        "参数 filters[0].value 应为 [\'string\', \'number\', \'null\']，得到 bool；"
+        "缺少必填参数 filters[1].path；"
+        "参数 filters[2].path 应为 string，得到 int；"
+        "参数 filters[2].op 只能取 ['is', 'has'] 之一，得到 'matches'；"
+        "参数 options.depth 应为 integer，得到 str")
+    # a null where the schema allows it, a missing optional, an empty array
+    assert validate_args(
+        _SEARCH_SCHEMA, {"filters": [{"path": "a", "op": "is", "value": None}],
+                         "options": {}}) is None
+    assert validate_args(_SEARCH_SCHEMA, {"filters": []}) is None
+
+
+_SHAPE_UNION = {
+    "type": "object",
+    "properties": {
+        # a string, or an array of strings
+        "tags": {"anyOf": [{"type": "string"},
+                           {"type": "array", "items": {"type": "string"}}]},
+        # a discriminated union: exactly by its ``shape``
+        "area": {"oneOf": [
+            {"type": "object",
+             "properties": {"shape": {"const": "circle"},
+                            "radius": {"type": "number"}},
+             "required": ["shape", "radius"]},
+            {"type": "object",
+             "properties": {"shape": {"const": "rect"},
+                            "w": {"type": "number"}, "h": {"type": "number"}},
+             "required": ["shape", "w", "h"]},
+        ]},
+    },
+}
+
+
+def test_validate_args_checks_unions_by_their_branches():
+    ok = {"type": "object", "properties": _SHAPE_UNION["properties"]}
+    for args in ({"tags": "one", "area": {"shape": "circle", "radius": 1}},
+                 {"tags": ["a", "b"], "area": {"shape": "rect", "w": 1, "h": 2}},
+                 {"tags": []},
+                 {"area": {"shape": "rect", "w": 1, "h": 2, "extra": True}}):
+        assert validate_args(ok, args) is None, args
+    err = validate_args(ok, {"tags": 5})
+    assert err == "参数 tags 不符合任何一种允许的形状（anyOf）"
+    # an array of the wrong element type fits neither branch
+    err = validate_args(ok, {"tags": ["a", 1]})
+    assert err == "参数 tags 不符合任何一种允许的形状（anyOf）"
+    # a rect without its height, and a shape the union does not know
+    assert validate_args(ok, {"area": {"shape": "rect", "w": 1}}) == \
+        "参数 area 不符合任何一种允许的形状（oneOf）"
+    assert validate_args(ok, {"area": {"shape": "triangle", "a": 1}}) == \
+        "参数 area 不符合任何一种允许的形状（oneOf）"
+
+
+def test_validate_args_one_of_fitting_several_branches_is_let_through():
+    """写得松的 oneOf（两个分支都符合）不算错：宁可放过，不把一个本来能用的工具
+    拒掉；端点自己决定收不收。"""
+    schema = {"type": "object", "properties": {
+        "x": {"oneOf": [{"type": "integer"}, {"type": "number"}]}}}
+    assert validate_args(schema, {"x": 1}) is None
+
+
+def test_validate_args_const_and_bool_are_jsons_not_pythons():
+    schema = {"type": "object", "properties": {
+        "flag": {"const": True}, "count": {"enum": [0, 1]}}}
+    assert validate_args(schema, {"flag": True, "count": 1}) is None
+    # Python says True == 1; the schema's ``1`` is not ``true``
+    assert validate_args(schema, {"flag": 1}) == "参数 flag 只能为 True，得到 1"
+    assert validate_args(schema, {"count": True}) == \
+        "参数 count 只能取 [0, 1] 之一，得到 True"
+
+
+def test_validate_args_positional_items_and_unread_keywords():
+    legacy = {"type": "object", "properties": {
+        "pair": {"type": "array",
+                 "items": [{"type": "string"}, {"type": "integer"}]}}}
+    assert validate_args(legacy, {"pair": ["a", 1]}) is None
+    assert validate_args(legacy, {"pair": ["a", "b"]}) == \
+        "参数 pair[1] 应为 integer，得到 str"
+    # unread keywords check nothing: a $ref, a format, bounds
+    loose = {"type": "object", "properties": {
+        "when": {"type": "string", "format": "date-time"},
+        "n": {"type": "integer", "minimum": 1, "maximum": 10},
+        "ref": {"$ref": "#/$defs/thing"}},
+        "$defs": {"thing": {"type": "object", "required": ["id"]}}}
+    assert validate_args(loose, {"when": "not a date", "n": 99, "ref": {}}) is None
+
+
+def test_validate_args_stops_descending_at_a_bound():
+    schema: dict = {"type": "object", "required": ["next"],
+                    "properties": {"next": {}}}
+    node = schema["properties"]["next"]
+    for _ in range(200):
+        node["type"] = "object"
+        node["required"] = ["next"]
+        node["properties"] = {"next": {}}
+        node = node["properties"]["next"]
+    value: dict = {}
+    for _ in range(200):
+        value["next"] = dict(value)
+    assert validate_args(schema, value) is None, "很深的嵌套不报递归错误"
+    del value["next"]
+    assert validate_args(schema, {"next": {}}) == "缺少必填参数 next.next"
+
+
+async def test_nested_violation_is_a_failed_result_and_never_reaches_the_handler():
+    ran = {"tool": 0}
+
+    async def search(ctx, args):
+        ran["tool"] += 1
+        return ToolResult(True, "searched", "ok")
+
+    reg = ToolRegistry()
+    reg.register(ToolSpec("search", "s", category=ToolCategory.READ,
+                          parameters=_SEARCH_SCHEMA), search)
+    res = await reg.dispatch("search", {"filters": [{"path": "a.py", "op": "is"},
+                                                    {"op": "has"}]},
+                             _ctx())
+    assert res.ok is False and ran["tool"] == 0
+    assert "缺少必填参数 filters[1].path" in res.content
+    assert (await reg.dispatch("search", {"filters": [{"path": "a.py", "op": "is"}]},
+                              _ctx())).ok and ran["tool"] == 1
+
+
 # -- a broken transform / middleware is a failed tool result, never a dead run --
 
 
