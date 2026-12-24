@@ -530,24 +530,32 @@ def test_the_preset_s_address_is_the_frontend_s():
 
 
 def test_the_entries_are_what_the_documentation_says_of_each_model():
-    """条目读自 2026-12-13 的官方文档，没有向端点问过：四个不在一周内下线的模型 ID
-    各一条；effort 表四档写全：minimal 端点不认，说成 low，medium 要的是 high；K3.1 Pro
-    关不掉思考，off 写 never；上下文长度取能调用该模型的档位都有的那一个；不写输出上限。"""
+    """条目读自 2026-12-13 的官方文档（k3.2-flash 一条读自 2026-12-24），没有向端点问过：
+    五个不下线的模型 ID 各一条；effort 表四档写全：minimal 端点不认，说成 low，medium 要的
+    是 high；K3.1 Pro 两个和 K3.2 Flash 关不掉思考，off 写 never；上下文长度取能调用该模型
+    的档位都有的那一个；不写输出上限。"""
     def entry(model):
         return LLMConfig(**apply_preset("kimi_code_cn", model=model, api_key="k"))
 
     assert effort_levels("kimi_code_cn", "k3.1-pro") == (
         "high", "low", "max", "medium", "minimal", "xhigh")
-    for model in ("k3.1-pro", "k3.1-pro-highspeed"):
-        assert entry(model).context_window == 262144 and entry(model).max_tokens is None
+    # K3.2 Flash takes the K3.1 Pro pair's table, read of the page on 2026-12-24
+    assert effort_levels("kimi_code_cn", "k3.2-flash") == effort_levels("kimi_code_cn", "k3.1-pro")
+    for model in ("k3.1-pro", "k3.1-pro-highspeed", "k3.2-flash"):
+        assert entry(model).max_tokens is None
         for asked, said in (("minimal", "low"), ("low", "low"), ("medium", "high"),
                             ("high", "high"), ("max", "max"), ("xhigh", "max")):
             word = apply_preset("kimi_code_cn", model=model, api_key="k",
                                 reasoning_effort=asked)
             assert word["reasoning_effort"] == said and "extra_body" not in word, (model, asked)
-        # thinking cannot be switched off on this pair: refused here, naming the model
+        # thinking cannot be switched off on the pair nor on K3.2 Flash: refused here, naming
+        # the model
         with pytest.raises(ValueError, match=model):
             apply_preset("kimi_code_cn", model=model, api_key="k", reasoning_effort="off")
+    # the million is the Pro pair's on Pro and above alone, K3.2 Flash's on every plan that
+    # has the model
+    assert entry("k3.1-pro").context_window == entry("k3.1-pro-highspeed").context_window == 262144
+    assert entry("k3.2-flash").context_window == 1048576
     coding = entry("kimi-for-coding")
     assert coding.context_window == 1048576 and coding.max_tokens is None
     assert effort_levels("kimi_code_cn", "kimi-for-coding") == (
@@ -562,7 +570,8 @@ def test_the_entries_are_what_the_documentation_says_of_each_model():
         nothing = apply_preset("kimi_code_cn", model="kimi-for-coding-highspeed",
                                api_key="k", reasoning_effort=asked)
         assert "reasoning_effort" not in nothing and "extra_body" not in nothing, asked
-    # the pair that retires on 2026-12-18, and a mistyped id: the platform's fields alone
+    # the pair that is retiring (still listed on 2026-12-24, with no date), and a mistyped
+    # id: the platform's fields alone
     for model in ("k3", "k3-256k", "k3.1pro"):
         bare = apply_preset("kimi_code_cn", model=model, api_key="k")
         assert not {"context_window", "max_tokens", "reasoning_effort"} & set(bare)
@@ -573,8 +582,8 @@ def test_the_entries_are_what_the_documentation_says_of_each_model():
 @BOTH
 async def test_through_the_runtime_the_preset_s_entries_reach_the_wire(stream):
     """条目经预设到达线路：minimal 说成模型自己的 low，medium 要的是 high，kimi-for-coding
-    的 off 说成 reasoning_effort: none；K3.1 Pro 的 off 写 never，宿主要它时 apply_preset
-    报错，到不了线路。"""
+    的 off 说成 reasoning_effort: none；K3.1 Pro 和 K3.2 Flash 的 off 写 never，宿主要它时
+    apply_preset 报错，到不了线路。"""
     seen: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -587,6 +596,7 @@ async def test_through_the_runtime_the_preset_s_entries_reach_the_wire(stream):
         return _streamed(message) if body.get("stream") else _plain(message)
 
     for model, effort, expected in (("k3.1-pro", "minimal", "low"), ("k3.1-pro", "medium", "high"),
+                                    ("k3.2-flash", "medium", "high"), ("k3.2-flash", "max", "max"),
                                     ("kimi-for-coding", "minimal", "low"),
                                     ("kimi-for-coding", "off", "none"), ("kimi-for-coding", None, None)):
         kwargs = apply_preset("kimi_code_cn", model=model, api_key="k", stream=stream,

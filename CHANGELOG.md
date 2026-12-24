@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.8 (2026-12-24)
+
+- **Kimi Code: `k3.2-flash` has an entry in `kimi_code_cn`.** Kimi Code
+  launched K3.2 Flash, its first Flash model, on 2026-12-21; the preset
+  had the four model IDs its documentation listed on 2026-12-13. The
+  entry was read of the model configuration page on 2026-12-24 and asked
+  of no endpoint, as the four were: a context window of 1048576 — the one
+  every plan that can call the model has, as with K2.8 Preview — no
+  output limit, images and video in, and the K3.1 Pro pair's effort
+  table: `low` / `high` / `max` (the default `high`), `minimal` said as
+  `low`, and `off` `OFF_NEVER`, since thinking cannot be switched off
+  there (400). `k3` and `k3-256k` still have no entry: the page on
+  2026-12-24 still lists them, "retiring soon", where on 2026-12-13 it
+  said they retire on 2026-12-18.
+
 ## 0.4.7 (2026-12-22)
 
 Three rounds in one release: the effort tables completed from the

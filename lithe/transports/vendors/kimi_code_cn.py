@@ -31,9 +31,10 @@ What Kimi Code adds to the chat-completions protocol is all this file is:
   history without a tools list. The generic chat frontend never sends a
   chain back, so through it a tool loop is the documented 400.
 - **Thinking is on, and nothing here switches it.** The models think unless
-  asked not to, and the K3.1 Pro pair takes no asking-not-to (400 ``K3.1 Pro
-  does not support disabled thinking mode``). The switch and the levels are
-  the host's, through fields the protocol already carries —
+  asked not to, and the K3.1 Pro pair and K3.2 Flash take no asking-not-to
+  (400; the error reference's words for the pair are ``K3.1 Pro does not
+  support disabled thinking mode``). The switch and the levels are the
+  host's, through fields the protocol already carries —
   ``reasoning_effort`` (``LLMConfig.reasoning_effort``) and anything in
   ``extra_body`` — and go out as given; which level is which model's to take
   is that model's entry in :mod:`lithe.bundles.providers`.
@@ -51,12 +52,15 @@ What Kimi Code adds to the chat-completions protocol is all this file is:
   every frontend does (:func:`lithe.wire.name_request`); a host that names
   itself puts its real name in ``default_headers``.
 
-**Read of Kimi Code's documentation on 2026-12-13 and asked of no
-endpoint.** The pages are the overview, the model configuration, the error
-reference and the community guidelines under
-``https://www.kimi.com/code/docs/``. No Kimi Code key was at hand when this
-was written, and the subscription is for interactive use — its guidelines
-rule out scripted, non-interactive calls — so no check of it is scripted in
+**Read of Kimi Code's documentation on 2026-12-13, and again on
+2026-12-24 for K3.2 Flash, and asked of no endpoint either day.** The
+pages of the first day are the overview, the model configuration, the
+error reference and the community guidelines under
+``https://www.kimi.com/code/docs/``; of the second, the model
+configuration page in both its languages, the what's-new page and the
+membership page. No Kimi Code key was at hand when this was written, and
+the subscription is for interactive use — its guidelines rule out
+scripted, non-interactive calls — so no check of it is scripted in
 ``examples/verify_vendors.py``, which names it under ``UNASKED``. Three
 things here are therefore the protocol's own reading and not the endpoint's
 answer: the spellings named above; an empty ``reasoning_content`` for a turn
