@@ -33,7 +33,7 @@ EFFORT = {"knob": "reasoning_effort", "off": "none",
 PUBLIC_HOSTS = {
     "api.openai.com", "api.anthropic.com", "open.bigmodel.cn", "api.deepseek.com",
     "openrouter.ai", "dashscope.aliyuncs.com", "api.moonshot.cn", "opencode.ai",
-    "api.kimi.com",
+    "api.kimi.com", "api.nano-gpt.com",
 }
 
 
@@ -128,7 +128,7 @@ def test_a_preset_needs_a_name():
 def test_the_built_in_table_names_public_vendors_alone():
     """内置的表只收录公开的厂商：每个预设的地址都在各厂商自己的域名下。宿主自己的端点——
     自建的中转、代理——由宿主注册，不随内核发布。"""
-    assert len(providers._BUILT_IN) >= 11
+    assert len(providers._BUILT_IN) >= 12
     for name in providers._BUILT_IN:
         host = urlsplit(PRESETS[name]["base_url"]).hostname
         assert host in PUBLIC_HOSTS, (name, host)
@@ -201,3 +201,42 @@ async def test_through_the_runtime_a_registered_preset_reaches_its_endpoint(mine
 
     assert kinds(first) == ["user"]
     assert kinds(second) == ["user", "reasoning", "function_call", "function_call_output"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["plain", "stream"])
+async def test_a_builtin_preset_with_no_frontend_goes_out_the_same_way(stream):
+    """内置的 nanogpt 预设没有厂商前端，经运行时走通用 chat 前端：两次请求都发到 api 主机的
+    /chat/completions，Bearer 认证，模型 ID 带厂商前缀，档位是顶层 reasoning_effort，没有
+    max_tokens；工具循环的第二个请求里，助手轮不带推理内容（通用 chat 前端不回传）。放在
+    这里，是因为替身端点和上面登记预设的那条用的是同一套。"""
+    replies = synthetic("chat")
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        step = "step1" if len(seen) == 1 else "step2"
+        if stream:
+            return httpx.Response(200, text=replies[f"{step}_sse"],
+                                  headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json=replies[step])
+
+    reg = _registry()
+    entry = "https://api.nano-gpt.com/api/v1/chat/completions"
+    kwargs = apply_preset("nanogpt", model="openai/gpt-6-luna", api_key="k-nano", stream=stream,
+                          reasoning_effort="off")
+    stats = RunStats()
+    async with mock_client(handler) as client:
+        runtime = AgentRuntime(reg, LLMConfig(**kwargs), http_client=client)
+        async for _ in runtime.run(AgentContext(run_id="run-n", user_id="u"),
+                                   [{"role": "user", "content": ASK}], reg.specs_for_mode(),
+                                   stats=stats):
+            pass
+    assert stats.status == "done" and stats.final_text == "完成", stats.error
+    assert [str(r.url) for r in seen] == [entry, entry]
+    first, second = (json.loads(r.content) for r in seen)
+    for body in (first, second):
+        assert body["model"] == "openai/gpt-6-luna" and body["reasoning_effort"] == "none"
+        assert "max_tokens" not in body and body.get("stream", False) is stream
+    assert seen[0].headers["authorization"] == "Bearer k-nano"
+    assert [m["role"] for m in second["messages"]] == ["user", "assistant", "tool"]
+    assert not {"reasoning", "reasoning_content"} & set(second["messages"][1])

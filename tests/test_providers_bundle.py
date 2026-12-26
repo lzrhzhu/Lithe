@@ -15,7 +15,7 @@ from lithe.bundles.providers import (
 def test_known_providers_cover_documented_set():
     names = known_providers()
     for expected in ("openai", "anthropic", "zai", "deepseek", "openrouter",
-                     "qwen", "moonshot", "kimi_code_cn"):
+                     "qwen", "moonshot", "kimi_code_cn", "nanogpt"):
         assert expected in names
     assert names == sorted(names)
 
@@ -854,6 +854,63 @@ def test_the_dashscope_tables_read_of_the_documentation():
                      reasoning_effort="off")
     # the catalog's limits ride along as for any entry
     assert apply_preset("dashscope_beijing", model="qwen-max", api_key="k")["max_tokens"] == 8192
+
+
+def test_the_nanogpt_entries_are_the_catalog_s_line_plus_its_efforts():
+    """nanogpt：条目读自 2026-12-26 的公开目录，同日经内核在线核对（20 个条目都应答，Luna、
+    Helium 逐档问过）；没有厂商前端，走通用 chat 前端。只收 GPT-6 系 15 个和 Gemini 4 系
+    5 个，ID 照目录带厂商前缀；上下文长度和输入模态是目录的，输出上限不写（只单独问过
+    两次，理由在预设的 notes）。档位是目录的 supported_efforts：off 只在列了 none 的 GPT-6
+    Luna、Sol、6.1 Terra 上是 none，其余写 never；目录没列的档位不写。"""
+    assert get_preset("nanogpt") == {
+        "base_url": "https://api.nano-gpt.com/api/v1", "transport": "chat",
+        "document_format": "none"}
+    models = PRESETS["nanogpt"]["models"]
+    switchable = {"openai/gpt-6-luna", "openai/gpt-6-sol", "openai/gpt-6.1-terra"}
+    gpt6 = {"openai/gpt-6-astra", "openai/gpt-6-astra-pro", "openai/gpt-6-luna",
+            "openai/gpt-6-luna-pro", "openai/gpt-6-sol", "openai/gpt-6-sol-pro",
+            "openai/gpt-6.1-terra", "openai/gpt-6.1-terra-pro", "openai/gpt-6.1-sol",
+            "openai/gpt-6.1-sol-pro", "openai/gpt-6.2-astra", "openai/gpt-6.2-astra-pro",
+            "openai/gpt-6.2-sol", "openai/gpt-6.2-sol-pro", "openai/gpt-6.3-astra"}
+    gemini = {"google/gemini-4-argon", "google/gemini-4-carbon", "google/gemini-4-helium",
+              "google/gemini-4-hydrogen", "google/gemini-4-neon"}
+    assert set(models) == gpt6 | gemini
+    narrow = {"openai/gpt-6.2-astra", "openai/gpt-6.2-astra-pro", "openai/gpt-6.2-sol",
+              "openai/gpt-6.2-sol-pro", "openai/gpt-6.3-astra"}
+    for model, entry in models.items():
+        window = (922000 if model in narrow else 983040 if model == "google/gemini-4-neon"
+                  else 1048576 if model in gemini else 1050000)
+        assert entry["context_window"] == window, model
+        assert entry["input"] == (("text", "image") if model in gpt6
+                                  or model == "google/gemini-4-neon"
+                                  else ("text", "image", "video", "audio")), model
+        assert not {"max_tokens", "protocol", "document_format", "extra_body"} & set(entry), model
+    # the efforts are the catalog's: none to max where the model can be switched off
+    for model in switchable:
+        assert effort_levels("nanogpt", model) == ("high", "low", "max", "medium", "off", "xhigh"), model
+        off = apply_preset("nanogpt", model=model, api_key="k", reasoning_effort="off")
+        assert off["reasoning_effort"] == "none" and "extra_body" not in off, model
+        assert "minimal" not in models[model]["effort"], model
+    for model in gpt6 - switchable:
+        assert effort_levels("nanogpt", model) == ("high", "low", "max", "medium", "xhigh"), model
+        with pytest.raises(ValueError, match=model):
+            apply_preset("nanogpt", model=model, api_key="k", reasoning_effort="off")
+    for model, levels in (("google/gemini-4-argon", ("high", "low", "medium")),
+                          ("google/gemini-4-carbon", ("high", "low", "medium")),
+                          ("google/gemini-4-helium", ("high", "low", "medium", "minimal", "xhigh")),
+                          ("google/gemini-4-hydrogen", ("high", "low", "medium", "xhigh")),
+                          ("google/gemini-4-neon", ("high", "low", "medium", "xhigh"))):
+        assert effort_levels("nanogpt", model) == levels, model
+        with pytest.raises(ValueError, match=model):
+            apply_preset("nanogpt", model=model, api_key="k", reasoning_effort="off")
+        high = apply_preset("nanogpt", model=model, api_key="k", reasoning_effort="high")
+        assert high["reasoning_effort"] == "high" and "extra_body" not in high, model
+    # an id the catalog does not list keeps nothing, and the host's word still wins
+    assert effort_levels("nanogpt", "gpt-6-luna") == ()
+    bare = apply_preset("nanogpt", model="gpt-6-luna", api_key="k")
+    assert not {"context_window", "max_tokens", "reasoning_effort", "extra_body"} & set(bare)
+    capped = apply_preset("nanogpt", model="openai/gpt-6-luna", api_key="k", max_tokens=32768)
+    assert capped["max_tokens"] == 32768 and capped["context_window"] == 1050000
 
 
 def test_a_platform_or_family_table_is_held_to_what_a_table_must_be():

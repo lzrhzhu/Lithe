@@ -1,5 +1,105 @@
 # Changelog
 
+## 0.4.9 (2026-12-26)
+
+Two things: a preset for NanoGPT, read of its public catalog and its
+documentation and then asked of the endpoint the same day; and two files
+that had grown long split along their own seams, nothing changed but where
+each statement lives. For a host that sets nothing, nothing changes.
+
+- **A preset for NanoGPT (`nanogpt`): Gemini 4 and GPT-6.** NanoGPT
+  (nano-gpt.com) is an OpenAI-compatible gateway, served by the generic
+  `chat` frontend — no frontend of its own, and nothing in the transports
+  moved. Its address is the one its documentation gives OpenAI-compatible
+  clients, `https://api.nano-gpt.com/api/v1` (the website's
+  `https://nano-gpt.com/api/v1` keeps working, under a smaller
+  request-body limit), with a Bearer key. **Read of the platform's public
+  catalog and its documentation on 2026-12-26, and the same day asked of
+  the endpoint through the kernel**, on a key the maintainer supplied for
+  it — each table saying what was read and what was asked:
+  - Twenty entries under the catalog's vendor-prefixed ids: fifteen
+    GPT-6 models (`openai/gpt-6-astra`, `-luna` and `-sol`, the 6.1
+    `terra` and `sol`, the 6.2 `astra` and `sol`, `6.3-astra`, and seven
+    `-pro` ids — a separate id each, the same model in Pro reasoning
+    mode) and five Gemini 4 (`google/gemini-4-argon`, `-carbon`,
+    `-helium`, `-hydrogen`, `-neon`). The context window and the input
+    modalities are the catalog's, so the mid-run trim is token-calibrated
+    there. Each entry was asked as a plain run and answered on the chat
+    path; the tool loop — one tool call, the reply to its result, the
+    chain left out of the second request as the chat frontend leaves it —
+    ran plain and streamed on GPT-6 Luna and on Gemini 4 Carbon.
+  - The output limit is written nowhere: the catalog's
+    `max_output_tokens` is in no GPT-6 entry's `supported_parameters`,
+    and Helium's and Neon's declare a `max_tokens` maximum of 32768 and
+    of 8192 under it — a host that wants one sets `max_tokens` itself.
+    Asked once: Luna took `max_tokens: 128000`, and Helium 32768, the
+    maximum it declares, and 65536 alike (whether a route trims a value
+    past its declared maximum was not measured).
+  - The effort tables are the catalog's `supported_efforts`, the kernel's
+    own words in the top-level `reasoning_effort`: `off` is the model's
+    `none` on GPT-6 Luna, Sol and 6.1 Terra alone, and `OFF_NEVER` on the
+    seventeen others, whose efforts do not name `none`;
+    `effort_levels` names `xhigh` and `max` where the catalog lists them
+    and `minimal` on Helium alone. Asked: every tier of Luna and of
+    Helium answered, Luna's `none` with no reasoning token counted and no
+    chain in the reply; and `none` on Helium is a 400 naming its efforts
+    (`Invalid value for reasoning_effort … Supported values are:
+    minimal, low, medium, high, xhigh`), so the tables write no level
+    past the catalog's list. The tiers of the other eighteen models were
+    not asked one by one.
+  - The notes say what the documentation says and what was asked of the
+    endpoint: a stream ends with `[DONE]` and needs no `Accept:
+    text/event-stream` — which, sent on a plain request, leaves the reply
+    a JSON body; an id resolves without its vendor prefix (`gpt-6-luna`
+    answered), the entries keeping the catalog's spelling all the same;
+    reasoning comes back in `message.reasoning`, a string, on Luna's
+    `high` tier and not on its lower ones (the chat frontend shows it and
+    replays nothing); no shape is given for a file block on
+    chat-completions, so `document_format` is `none`; `usage` carries
+    several vendors' spellings beside `cost` and `currency` (USD for the
+    account asked; XNO is documented), and the kernel accounts the number
+    without looking at the currency; and a request in flight holds its
+    estimated cost against the balance, so a small balance spread over
+    concurrent requests meets `402 Insufficient balance` — sent one at a
+    time, the same requests answer.
+  - `examples/verify_vendors.py` has a section for NanoGPT (`nanogpt`,
+    key `NANOGPT_API_KEY`): the catalog the entries were read of, the
+    documentation's facts, each entry a runnable configuration, the rows
+    of the models standing for each table, and the gate. It was run
+    against a stand-in endpoint before the key was used.
+
+  Tests: `tests/test_providers_bundle.py` holds the entries to the
+  catalog's line and the catalog's efforts;
+  `tests/test_register_preset.py` runs the preset through the runtime to
+  its address, plain and streamed, and lets the built-in table point at
+  `api.nano-gpt.com`. lithe-cli needs nothing for it, reading the table
+  through the kernel.
+
+- **Two long files split along their own seams — nothing changed but
+  where each statement lives.**
+  - `lithe.bundles.providers` is a package. Its `__init__.py` keeps the
+    module's docstring, the keys, the registry (`PRESETS`), the merge and
+    the checks of a table; `_effort.py` holds the effort vocabulary and
+    the tables several models share, `_tables.py` the two readers of a
+    catalog, and one module per platform (`_openai`, `_anthropic`,
+    `_zai`, `_deepseek`, `_openrouter`, `_dashscope` with `qwen`,
+    `_moonshot` with `moonshot`, `_opencode_go`, `_kimi`, `_nanogpt`) its
+    tables and its preset. `PRESETS` has the same entries in the same
+    order, and every name the module exported is importable from the
+    package as before, the private tables the tests and
+    `examples/opencode_catalog.py` read included.
+  - `examples/verify_vendors.py`, 4 675 lines, is a 151-line entry script
+    over the new `examples/vendor_checks/` package: `common` (the
+    endpoint and the report, the probe set, the gate's registry and tap,
+    the checks of a preset's entries), one module per vendor
+    (`opencode_go`, `deepseek`, `dashscope_beijing`, `moonshot_cn`),
+    `recorders` (the sample packs), `presets` (a host's own and
+    NanoGPT's) and `cli`. The command is unchanged, and the tests that
+    load the script as a module still find every name on it.
+  - Held to the files they came from: `PRESETS` equal and in the same
+    order; `apply_preset` asked 2 592 times on both sides with the same
+    answers; the script's 168 functions with the bytecode they had.
+
 ## 0.4.8 (2026-12-24)
 
 - **Kimi Code: `k3.2-flash` has an entry in `kimi_code_cn`.** Kimi Code
